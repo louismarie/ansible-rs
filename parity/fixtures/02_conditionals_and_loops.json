@@ -1,0 +1,16 @@
+{
+  "inventory": "[db]\ndb1 role=primary\ndb2 role=replica\n",
+  "playbook": "- name: DB setup\n  hosts: db\n  tasks:\n    - name: Init primary\n      command: initdb\n      when: role == 'primary'\n    - name: Create dirs\n      file:\n        path: \"/var/lib/{{ item }}\"\n        state: directory\n      loop:\n        - data\n        - wal\n",
+  "expected_hosts": [
+    "db1",
+    "db2"
+  ],
+  "expected_vars": {
+    "db1": {
+      "role": "primary"
+    },
+    "db2": {
+      "role": "replica"
+    }
+  }
+}

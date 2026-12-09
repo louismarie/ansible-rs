@@ -1,0 +1,17 @@
+{
+  "repo": "ansible-rs",
+  "upstream": "ansible/ansible (`ansible-playbook`, Python)",
+  "oracle_cmd": "ansible-playbook -i inventory.ini playbook.yml --check --diff",
+  "cases": [
+    {
+      "id": "01_inventory_and_vars",
+      "description": "INI inventory with groups, children, host vars, and template rendering",
+      "fixture": "fixtures/01_inventory_and_vars.json"
+    },
+    {
+      "id": "02_conditionals_and_loops",
+      "description": "Playbook task filtering with tags, when conditions, and loops",
+      "fixture": "fixtures/02_conditionals_and_loops.json"
+    }
+  ]
+}
