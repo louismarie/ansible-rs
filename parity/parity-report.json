@@ -1,24 +1,174 @@
 {
   "repo": "ansible-rs",
   "upstream": "ansible/ansible (`ansible-playbook`, Python)",
-  "passed": 2,
-  "total": 2,
+  "oracle_cmd": "ansible-playbook -i inventory.ini playbook.yml --check --diff",
+  "passed": 16,
+  "total": 16,
   "pass_rate_pct": 100.0,
-  "live_oracle": false,
+  "checks_passed": 255,
+  "checks_total": 255,
+  "live_oracle_requested": false,
+  "live_oracle_status": "not requested (unavailable (host `ansible-playbook` not installed; Docker available (set ANSIBLE_ORACLE_IMAGE=<image> with ansible-core to enable live comparison)))",
   "cases": [
     {
       "id": "01_inventory_and_vars",
-      "description": "INI inventory with groups, children, host vars, and template rendering",
+      "category": "inventory",
+      "description": "INI inventory with groups, children, host vars override, inventory JSON, and template rendering",
       "passed": true,
-      "elapsed_us": 46,
-      "detail": "2 hosts resolved"
+      "elapsed_us": 5254,
+      "checks_passed": 21,
+      "checks_total": 21,
+      "detail": "21/21 checks (2 hosts, 2 tasks, idempotent (run2=0 changed))"
     },
     {
       "id": "02_conditionals_and_loops",
-      "description": "Playbook task filtering with tags, when conditions, and loops",
+      "category": "playbook",
+      "description": "Playbook when conditions, loop/with_items expansion, ansible_loop metadata, and registered results",
       "passed": true,
-      "elapsed_us": 14,
-      "detail": "2 hosts resolved"
+      "elapsed_us": 4379,
+      "checks_passed": 19,
+      "checks_total": 19,
+      "detail": "19/19 checks (2 hosts, 6 tasks)"
+    },
+    {
+      "id": "03_ini_host_ranges",
+      "category": "inventory",
+      "description": "INI numeric, stride, alphabetic, and Cartesian host ranges with implicit all/ungrouped groups",
+      "passed": true,
+      "elapsed_us": 1405,
+      "checks_passed": 46,
+      "checks_total": 46,
+      "detail": "46/46 checks (18 hosts)"
+    },
+    {
+      "id": "04_yaml_inventory_hierarchy",
+      "category": "inventory",
+      "description": "YAML inventory with nested children groups, host ranges, and ansible-inventory --list JSON parity",
+      "passed": true,
+      "elapsed_us": 892,
+      "checks_passed": 24,
+      "checks_total": 24,
+      "detail": "24/24 checks (4 hosts)"
+    },
+    {
+      "id": "05_variable_precedence",
+      "category": "precedence",
+      "description": "7-level Ansible variable precedence from all -> parent -> child -> host -> play -> task -> extra_vars",
+      "passed": true,
+      "elapsed_us": 3117,
+      "checks_passed": 4,
+      "checks_total": 4,
+      "detail": "4/4 checks (1 hosts, 1 tasks)"
+    },
+    {
+      "id": "06_host_pattern_algebra",
+      "category": "patterns",
+      "description": "Host pattern algebra (union :, intersection :&, exclusion :!, wildcards, regex, subscripts, --limit)",
+      "passed": true,
+      "elapsed_us": 4216,
+      "checks_passed": 17,
+      "checks_total": 17,
+      "detail": "17/17 checks (5 hosts, 2 tasks)"
+    },
+    {
+      "id": "07_jinja2_ansible_filters",
+      "category": "templates",
+      "description": "Ansible Jinja2 filters (default, to_json, to_nice_json, to_yaml, b64encode/decode, regex_replace, combine, bool, case, join/split, basename/dirname)",
+      "passed": true,
+      "elapsed_us": 3473,
+      "checks_passed": 13,
+      "checks_total": 13,
+      "detail": "13/13 checks (1 hosts)"
+    },
+    {
+      "id": "08_set_fact_and_register",
+      "category": "playbook",
+      "description": "set_fact persistence, register inspection, changed_when/failed_when overrides, and assert validation",
+      "passed": true,
+      "elapsed_us": 1885,
+      "checks_passed": 6,
+      "checks_total": 6,
+      "detail": "6/6 checks (1 hosts, 3 tasks)"
+    },
+    {
+      "id": "09_handlers_dedup_and_order",
+      "category": "handlers",
+      "description": "Handler deduplication, definition-order flush, listen topics, meta flush_handlers, and 0-handler second run",
+      "passed": true,
+      "elapsed_us": 2696,
+      "checks_passed": 7,
+      "checks_total": 7,
+      "detail": "7/7 checks (1 hosts, 3 tasks, 3 handlers, idempotent (run2=0 changed))"
+    },
+    {
+      "id": "10_tags_and_skip_tags",
+      "category": "playbook",
+      "description": "Tag filtering with --tags, --skip-tags, always, never, play-level inherited tags, and untagged tasks",
+      "passed": true,
+      "elapsed_us": 2527,
+      "checks_passed": 8,
+      "checks_total": 8,
+      "detail": "8/8 checks (1 hosts, 2 tasks)"
+    },
+    {
+      "id": "11_block_rescue_always",
+      "category": "playbook",
+      "description": "block/rescue/always error recovery, ignore_errors handling, and PLAY RECAP rescued/ignored counts",
+      "passed": true,
+      "elapsed_us": 2841,
+      "checks_passed": 7,
+      "checks_total": 7,
+      "detail": "7/7 checks (1 hosts, 6 tasks)"
+    },
+    {
+      "id": "12_module_file_states",
+      "category": "modules",
+      "description": "Local file module states (directory, file, link, absent, octal mode) with real filesystem idempotency",
+      "passed": true,
+      "elapsed_us": 3697,
+      "checks_passed": 14,
+      "checks_total": 14,
+      "detail": "14/14 checks (1 hosts, 5 tasks, idempotent (run2=0 changed))"
+    },
+    {
+      "id": "13_module_copy_check_diff",
+      "category": "modules",
+      "description": "Local copy module (content & src) with --check --diff dry-run verification and 0-changed second run",
+      "passed": true,
+      "elapsed_us": 10545,
+      "checks_passed": 21,
+      "checks_total": 21,
+      "detail": "21/21 checks (1 hosts, check+diff clean, 2 tasks, idempotent (run2=0 changed))"
+    },
+    {
+      "id": "14_module_template_check_diff",
+      "category": "modules",
+      "description": "Local template module Jinja2 rendering with --check --diff unified diff and 0-changed second run",
+      "passed": true,
+      "elapsed_us": 3686,
+      "checks_passed": 18,
+      "checks_total": 18,
+      "detail": "18/18 checks (1 hosts, check+diff clean, 1 tasks, idempotent (run2=0 changed))"
+    },
+    {
+      "id": "15_module_lineinfile_idempotent",
+      "category": "modules",
+      "description": "Local lineinfile module (regexp replace, absent, insertafter, create) with --check --diff and idempotency",
+      "passed": true,
+      "elapsed_us": 15021,
+      "checks_passed": 16,
+      "checks_total": 16,
+      "detail": "16/16 checks (1 hosts, check+diff clean, 4 tasks, idempotent (run2=0 changed))"
+    },
+    {
+      "id": "16_module_stat_command_e2e",
+      "category": "idempotency",
+      "description": "End-to-end local multi-phase playbook (pre_tasks, tasks, post_tasks, stat, template, lineinfile, command creates, handlers) + idempotency",
+      "passed": true,
+      "elapsed_us": 15845,
+      "checks_passed": 14,
+      "checks_total": 14,
+      "detail": "14/14 checks (1 hosts, 7 tasks, 1 handlers, idempotent (run2=0 changed))"
     }
   ]
 }

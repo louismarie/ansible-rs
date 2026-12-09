@@ -5,13 +5,99 @@
   "cases": [
     {
       "id": "01_inventory_and_vars",
-      "description": "INI inventory with groups, children, host vars, and template rendering",
+      "category": "inventory",
+      "description": "INI inventory with groups, children, host vars override, inventory JSON, and template rendering",
       "fixture": "fixtures/01_inventory_and_vars.json"
     },
     {
       "id": "02_conditionals_and_loops",
-      "description": "Playbook task filtering with tags, when conditions, and loops",
+      "category": "playbook",
+      "description": "Playbook when conditions, loop/with_items expansion, ansible_loop metadata, and registered results",
       "fixture": "fixtures/02_conditionals_and_loops.json"
+    },
+    {
+      "id": "03_ini_host_ranges",
+      "category": "inventory",
+      "description": "INI numeric, stride, alphabetic, and Cartesian host ranges with implicit all/ungrouped groups",
+      "fixture": "fixtures/03_ini_host_ranges.json"
+    },
+    {
+      "id": "04_yaml_inventory_hierarchy",
+      "category": "inventory",
+      "description": "YAML inventory with nested children groups, host ranges, and ansible-inventory --list JSON parity",
+      "fixture": "fixtures/04_yaml_inventory_hierarchy.json"
+    },
+    {
+      "id": "05_variable_precedence",
+      "category": "precedence",
+      "description": "7-level Ansible variable precedence from all -> parent -> child -> host -> play -> task -> extra_vars",
+      "fixture": "fixtures/05_variable_precedence.json"
+    },
+    {
+      "id": "06_host_pattern_algebra",
+      "category": "patterns",
+      "description": "Host pattern algebra (union :, intersection :&, exclusion :!, wildcards, regex, subscripts, --limit)",
+      "fixture": "fixtures/06_host_pattern_algebra.json"
+    },
+    {
+      "id": "07_jinja2_ansible_filters",
+      "category": "templates",
+      "description": "Ansible Jinja2 filters (default, to_json, to_nice_json, to_yaml, b64encode/decode, regex_replace, combine, bool, case, join/split, basename/dirname)",
+      "fixture": "fixtures/07_jinja2_ansible_filters.json"
+    },
+    {
+      "id": "08_set_fact_and_register",
+      "category": "playbook",
+      "description": "set_fact persistence, register inspection, changed_when/failed_when overrides, and assert validation",
+      "fixture": "fixtures/08_set_fact_and_register.json"
+    },
+    {
+      "id": "09_handlers_dedup_and_order",
+      "category": "handlers",
+      "description": "Handler deduplication, definition-order flush, listen topics, meta flush_handlers, and 0-handler second run",
+      "fixture": "fixtures/09_handlers_dedup_and_order.json"
+    },
+    {
+      "id": "10_tags_and_skip_tags",
+      "category": "playbook",
+      "description": "Tag filtering with --tags, --skip-tags, always, never, play-level inherited tags, and untagged tasks",
+      "fixture": "fixtures/10_tags_and_skip_tags.json"
+    },
+    {
+      "id": "11_block_rescue_always",
+      "category": "playbook",
+      "description": "block/rescue/always error recovery, ignore_errors handling, and PLAY RECAP rescued/ignored counts",
+      "fixture": "fixtures/11_block_rescue_always.json"
+    },
+    {
+      "id": "12_module_file_states",
+      "category": "modules",
+      "description": "Local file module states (directory, file, link, absent, octal mode) with real filesystem idempotency",
+      "fixture": "fixtures/12_module_file_states.json"
+    },
+    {
+      "id": "13_module_copy_check_diff",
+      "category": "modules",
+      "description": "Local copy module (content & src) with --check --diff dry-run verification and 0-changed second run",
+      "fixture": "fixtures/13_module_copy_check_diff.json"
+    },
+    {
+      "id": "14_module_template_check_diff",
+      "category": "modules",
+      "description": "Local template module Jinja2 rendering with --check --diff unified diff and 0-changed second run",
+      "fixture": "fixtures/14_module_template_check_diff.json"
+    },
+    {
+      "id": "15_module_lineinfile_idempotent",
+      "category": "modules",
+      "description": "Local lineinfile module (regexp replace, absent, insertafter, create) with --check --diff and idempotency",
+      "fixture": "fixtures/15_module_lineinfile_idempotent.json"
+    },
+    {
+      "id": "16_module_stat_command_e2e",
+      "category": "idempotency",
+      "description": "End-to-end local multi-phase playbook (pre_tasks, tasks, post_tasks, stat, template, lineinfile, command creates, handlers) + idempotency",
+      "fixture": "fixtures/16_module_stat_command_e2e.json"
     }
   ]
 }

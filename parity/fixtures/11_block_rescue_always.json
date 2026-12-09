@@ -1,0 +1,14 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Block rescue always and ignore_errors\n  hosts: localhost\n  tasks:\n    - name: Ignored failure task\n      assert:\n        that:\n          - \"1 == 2\"\n        fail_msg: ignored-boom\n      ignore_errors: true\n    - name: Protected block\n      block:\n        - name: Step before failure\n          set_fact:\n            started: true\n        - name: Trigger failure\n          assert:\n            that:\n              - \"false\"\n            fail_msg: block-boom\n        - name: Skipped after failure\n          set_fact:\n            unreachable_step: true\n      rescue:\n        - name: Rescue handler\n          set_fact:\n            rescued_ok: true\n      always:\n        - name: Always cleanup\n          set_fact:\n            cleanup_done: true\n    - name: Verify state after rescue\n      assert:\n        that:\n          - started\n          - rescued_ok\n          - cleanup_done\n          - unreachable_step is undefined\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "failed": 0, "rescued": 1, "ignored": 1 }
+  },
+  "expected_facts": {
+    "localhost": {
+      "started": true,
+      "rescued_ok": true,
+      "cleanup_done": true
+    }
+  }
+}

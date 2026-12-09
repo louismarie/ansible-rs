@@ -1,0 +1,26 @@
+{
+  "inventory": "[web]\nweb01\nweb02\nweb03\n\n[db]\ndb01\ndb02\n\n[prod]\nweb01\nweb02\ndb01\n\n[canary]\nweb02\n",
+  "options": {
+    "limit": "prod:!canary"
+  },
+  "playbook": "- name: Run on limited subset\n  hosts: web:db\n  tasks:\n    - name: Ping matched hosts\n      debug:\n        msg: \"ok-{{ inventory_hostname }}\"\n",
+  "pattern_checks": {
+    "all": ["db01", "db02", "web01", "web02", "web03"],
+    "web:db": ["db01", "db02", "web01", "web02", "web03"],
+    "web:&prod": ["web01", "web02"],
+    "web:&prod:!canary": ["web01"],
+    "web:!canary": ["web01", "web03"],
+    "web*": ["web01", "web02", "web03"],
+    "~^db0[12]$": ["db01", "db02"],
+    "web[0]": ["web01"],
+    "web[-1]": ["web03"]
+  },
+  "expected_recap": {
+    "db01": { "ok": 1, "failed": 0 },
+    "web01": { "ok": 1, "failed": 0 }
+  },
+  "expected_tasks": [
+    { "task": "Ping matched hosts", "host": "db01", "status": "ok", "msg": "ok-db01" },
+    { "task": "Ping matched hosts", "host": "web01", "status": "ok", "msg": "ok-web01" }
+  ]
+}

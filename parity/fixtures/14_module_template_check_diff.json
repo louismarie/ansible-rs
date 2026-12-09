@@ -1,0 +1,38 @@
+{
+  "inventory": "[web]\nweb01 app_env=production port=8443\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/nginx/app.conf": "# outdated\nlisten 80;\n"
+  },
+  "inline_files": {
+    "nginx.conf.j2": "# {{ app_env | upper }} ({{ inventory_hostname }})\nserver {\n  listen {{ port }};\n  server_name {{ inventory_hostname }}.example.com;\n  {% for h in extra_headers %}add_header {{ h }};\n  {% endfor %}\n}\n"
+  },
+  "playbook": "- name: Template deployment\n  hosts: web\n  vars:\n    extra_headers:\n      - \"X-Frame-Options DENY\"\n      - \"X-Content-Type-Options nosniff\"\n  tasks:\n    - name: Render nginx config\n      template:\n        src: nginx.conf.j2\n        dest: /etc/nginx/app.conf\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "web01": { "ok": 1, "changed": 1, "failed": 0 }
+  },
+  "expected_tasks": [
+    {
+      "task": "Render nginx config",
+      "host": "web01",
+      "status": "changed",
+      "diff_contains": "+  listen 8443;"
+    }
+  ],
+  "expected_files": {
+    "etc/nginx/app.conf": {
+      "exists": true,
+      "contains": [
+        "# PRODUCTION (web01)",
+        "listen 8443;",
+        "add_header X-Frame-Options DENY;",
+        "add_header X-Content-Type-Options nosniff;"
+      ],
+      "mode": "0644"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

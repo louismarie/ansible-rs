@@ -1,0 +1,1165 @@
+use ansible_rs_core::{
+    expand_host_range, parse_extra_var, parse_ini_inventory, parse_ini_inventory_full,
+    parse_inventory, parse_inventory_file, parse_playbook, parse_yaml_inventory, run_playbook,
+    should_run_tags, RunOptions, TaskStatus, TemplateEngine,
+};
+use proptest::prelude::*;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs;
+use tempfile::TempDir;
+
+// =========================================================================
+// 1. Inventory & Host Range Unit Tests
+// =========================================================================
+
+#[test]
+fn ini_host_vars_override_group_vars() {
+    let inv = parse_ini_inventory("[web]\nw1 port=8080\nw2\n[web:vars]\nport=80\n").expect("parse");
+    assert_eq!(inv.host_vars["w1"]["port"], json!(8080));
+    assert_eq!(inv.host_vars["w2"]["port"], json!(80));
+}
+
+#[test]
+fn ini_implicit_all_and_ungrouped() {
+    let inv = parse_ini_inventory_full(
+        "bastion ansible_host=10.0.0.1\n\n[web]\nweb1\nweb2\n\n[all:vars]\nregion=eu-west\n",
+    )
+    .expect("parse");
+    assert!(inv.hosts_in_group("ungrouped").contains("bastion"));
+    assert!(!inv.hosts_in_group("ungrouped").contains("web1"));
+    assert_eq!(inv.hosts_in_group("all").len(), 3);
+    assert_eq!(
+        inv.inventory_vars_for_host("bastion")["region"],
+        json!("eu-west")
+    );
+    assert_eq!(
+        inv.inventory_vars_for_host("web1")["region"],
+        json!("eu-west")
+    );
+}
+
+#[test]
+fn host_range_expansions_numeric_stride_alpha_and_cartesian() {
+    assert_eq!(
+        expand_host_range("web[01:05].example.com").expect("range"),
+        vec![
+            "web01.example.com",
+            "web02.example.com",
+            "web03.example.com",
+            "web04.example.com",
+            "web05.example.com",
+        ]
+    );
+    assert_eq!(
+        expand_host_range("app[1:7:2]").expect("stride"),
+        vec!["app1", "app3", "app5", "app7"]
+    );
+    assert_eq!(
+        expand_host_range("db-[a:d].int").expect("alpha"),
+        vec!["db-a.int", "db-b.int", "db-c.int", "db-d.int"]
+    );
+    assert_eq!(
+        expand_host_range("n[01:02]-[a:b]").expect("cartesian"),
+        vec!["n01-a", "n01-b", "n02-a", "n02-b"]
+    );
+    // IPv6 literal passthrough
+    assert_eq!(expand_host_range("[::1]").expect("ipv6"), vec!["[::1]"]);
+    // Invalid ranges return typed errors
+    assert!(expand_host_range("x[5:1]").is_err());
+    assert!(expand_host_range("x[1:5:0]").is_err());
+    assert!(expand_host_range("x[0:999999]").is_err());
+}
+
+#[test]
+fn ini_children_hierarchy_and_cycle_detection() {
+    let inv = parse_ini_inventory_full(
+        r#"
+[all:vars]
+tier=global
+port=80
+
+[prod:children]
+web
+db
+
+[prod:vars]
+tier=prod
+port=443
+
+[web]
+web[01:02]
+
+[web:vars]
+port=8080
+
+[db]
+db01 port=5432
+"#,
+    )
+    .expect("parse");
+
+    assert_eq!(inv.hosts_in_group("prod").len(), 3);
+    assert_eq!(inv.inventory_vars_for_host("web01")["tier"], json!("prod"));
+    assert_eq!(inv.inventory_vars_for_host("web01")["port"], json!(8080));
+    assert_eq!(inv.inventory_vars_for_host("db01")["port"], json!(5432));
+
+    let cyclic = parse_ini_inventory_full("[a:children]\nb\n[b:children]\na\n");
+    assert!(cyclic.is_err());
+}
+
+#[test]
+fn yaml_inventory_parsing_and_auto_detect() {
+    let yaml = r#"
+all:
+  vars:
+    env: staging
+    timeout: 30
+  hosts:
+    jump.internal:
+      role: bastion
+  children:
+    web:
+      vars:
+        http_port: 8080
+      hosts:
+        web[01:03].internal:
+          worker_procs: 4
+      children:
+        canary:
+          vars:
+            http_port: 9090
+          hosts:
+            web03.internal:
+              canary: true
+"#;
+    let inv = parse_inventory(yaml).expect("auto-detect yaml");
+    assert_eq!(inv.hosts.len(), 4);
+    assert!(inv.hosts_in_group("ungrouped").contains("jump.internal"));
+    assert_eq!(
+        inv.inventory_vars_for_host("web01.internal")["http_port"],
+        json!(8080)
+    );
+    assert_eq!(
+        inv.inventory_vars_for_host("web03.internal")["http_port"],
+        json!(9090)
+    );
+    assert_eq!(
+        inv.inventory_vars_for_host("web03.internal")["canary"],
+        json!(true)
+    );
+}
+
+#[test]
+fn host_pattern_algebra_and_limit() {
+    let inv = parse_ini_inventory_full(
+        r#"
+[web]
+web01
+web02
+web03
+
+[db]
+db01
+db02
+
+[prod]
+web01
+web02
+db01
+
+[canary]
+web02
+"#,
+    )
+    .expect("parse");
+
+    assert_eq!(
+        inv.match_hosts("all").expect("all"),
+        vec!["db01", "db02", "web01", "web02", "web03"]
+    );
+    assert_eq!(
+        inv.match_hosts("web:db").expect("union"),
+        vec!["db01", "db02", "web01", "web02", "web03"]
+    );
+    assert_eq!(
+        inv.match_hosts("web:&prod").expect("intersect"),
+        vec!["web01", "web02"]
+    );
+    assert_eq!(
+        inv.match_hosts("web:&prod:!canary").expect("exclude"),
+        vec!["web01"]
+    );
+    assert_eq!(
+        inv.match_hosts("web*").expect("wildcard"),
+        vec!["web01", "web02", "web03"]
+    );
+    assert_eq!(
+        inv.match_hosts("~^db0[12]$").expect("regex"),
+        vec!["db01", "db02"]
+    );
+    assert_eq!(inv.match_hosts("web[0]").expect("index"), vec!["web01"]);
+    assert_eq!(
+        inv.match_hosts("web[-1]").expect("neg index"),
+        vec!["web03"]
+    );
+    assert_eq!(
+        inv.match_hosts_with_limit("all", Some("web:!canary"))
+            .expect("limit"),
+        vec!["web01", "web03"]
+    );
+}
+
+#[test]
+fn ansible_inventory_json_structure() {
+    let inv = parse_ini_inventory_full(
+        "solo\n[web]\nw1 port=8080\n[prod:children]\nweb\n[prod:vars]\nenv=prod\n",
+    )
+    .expect("parse");
+    let json_val = inv.to_ansible_inventory_json();
+    assert_eq!(json_val["_meta"]["hostvars"]["w1"]["port"], json!(8080));
+    assert_eq!(json_val["_meta"]["hostvars"]["w1"]["env"], json!("prod"));
+    assert_eq!(json_val["web"]["hosts"], json!(["w1"]));
+    assert_eq!(json_val["prod"]["children"], json!(["web"]));
+    assert_eq!(json_val["ungrouped"]["hosts"], json!(["solo"]));
+    assert_eq!(json_val["all"]["children"], json!(["prod", "ungrouped"]));
+}
+
+#[test]
+fn inventory_file_loads_adjacent_group_and_host_vars() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv_path = tmp.path().join("hosts.ini");
+    fs::write(&inv_path, "[web]\nweb1\n").expect("write inv");
+    fs::create_dir_all(tmp.path().join("group_vars")).expect("mkdir");
+    fs::create_dir_all(tmp.path().join("host_vars")).expect("mkdir");
+    fs::write(
+        tmp.path().join("group_vars/web.yml"),
+        "app_port: 8080\nenv: prod\n",
+    )
+    .expect("write gv");
+    fs::write(tmp.path().join("host_vars/web1.yml"), "app_port: 9000\n").expect("write hv");
+
+    let inv = parse_inventory_file(&inv_path).expect("load");
+    let vars = inv.inventory_vars_for_host("web1");
+    assert_eq!(vars["env"], json!("prod"));
+    assert_eq!(vars["app_port"], json!(9000));
+}
+
+#[test]
+fn full_variable_precedence_chain() {
+    let inv = parse_ini_inventory_full(
+        r#"
+[all:vars]
+v_all=from_all
+v_parent=from_all
+v_child=from_all
+v_host=from_all
+v_play=from_all
+v_task=from_all
+v_extra=from_all
+
+[parent:children]
+child
+
+[parent:vars]
+v_parent=from_parent
+v_child=from_parent
+v_host=from_parent
+v_play=from_parent
+v_task=from_parent
+v_extra=from_parent
+
+[child]
+h1 v_host=from_host v_play=from_host v_task=from_host v_extra=from_host
+
+[child:vars]
+v_child=from_child
+v_host=from_child
+v_play=from_child
+v_task=from_child
+v_extra=from_child
+"#,
+    )
+    .expect("parse");
+
+    let mut play_vars = BTreeMap::new();
+    play_vars.insert("v_play".into(), json!("from_play"));
+    play_vars.insert("v_task".into(), json!("from_play"));
+    play_vars.insert("v_extra".into(), json!("from_play"));
+
+    let mut task_vars = BTreeMap::new();
+    task_vars.insert("v_task".into(), json!("from_task"));
+    task_vars.insert("v_extra".into(), json!("from_task"));
+
+    let mut extra_vars = BTreeMap::new();
+    extra_vars.insert("v_extra".into(), json!("from_extra"));
+
+    let resolved = inv.resolve_vars("h1", &play_vars, &BTreeMap::new(), &task_vars, &extra_vars);
+    assert_eq!(resolved["v_all"], json!("from_all"));
+    assert_eq!(resolved["v_parent"], json!("from_parent"));
+    assert_eq!(resolved["v_child"], json!("from_child"));
+    assert_eq!(resolved["v_host"], json!("from_host"));
+    assert_eq!(resolved["v_play"], json!("from_play"));
+    assert_eq!(resolved["v_task"], json!("from_task"));
+    assert_eq!(resolved["v_extra"], json!("from_extra"));
+}
+
+// =========================================================================
+// 2. Jinja2 Template Engine & Ansible Filters Unit Tests
+// =========================================================================
+
+#[test]
+fn jinja2_default_bool_case_join_split_path_filters() {
+    let eng = TemplateEngine::new();
+    let mut vars = BTreeMap::new();
+    vars.insert("empty".into(), json!(""));
+    vars.insert("flag_str".into(), json!("yes"));
+    vars.insert("false_str".into(), json!("off"));
+    vars.insert("name".into(), json!("Hello World"));
+    vars.insert("items".into(), json!(["a", "b", "c"]));
+    vars.insert("path".into(), json!("/etc/nginx/conf.d/site.conf"));
+
+    assert_eq!(
+        eng.render_str("{{ missing | default('fb') }}", &vars)
+            .expect("default"),
+        "fb"
+    );
+    assert_eq!(
+        eng.render_str("{{ empty | default('fb', true) }}", &vars)
+            .expect("default bool"),
+        "fb"
+    );
+    assert_eq!(
+        eng.eval_expr("flag_str | bool", &vars).expect("bool true"),
+        json!(true)
+    );
+    assert_eq!(
+        eng.eval_expr("false_str | bool", &vars)
+            .expect("bool false"),
+        json!(false)
+    );
+    assert_eq!(
+        eng.render_str("{{ name | lower }}|{{ name | upper }}", &vars)
+            .expect("case"),
+        "hello world|HELLO WORLD"
+    );
+    assert_eq!(
+        eng.render_str("{{ items | join(',') }}", &vars)
+            .expect("join"),
+        "a,b,c"
+    );
+    assert_eq!(
+        eng.eval_expr("'a:b:c' | split(':')", &vars).expect("split"),
+        json!(["a", "b", "c"])
+    );
+    assert_eq!(
+        eng.render_str("{{ path | basename }}", &vars)
+            .expect("basename"),
+        "site.conf"
+    );
+    assert_eq!(
+        eng.render_str("{{ path | dirname }}", &vars)
+            .expect("dirname"),
+        "/etc/nginx/conf.d"
+    );
+}
+
+#[test]
+fn jinja2_json_yaml_base64_regex_and_combine_filters() {
+    let eng = TemplateEngine::new();
+    let mut vars = BTreeMap::new();
+    vars.insert("d1".into(), json!({"a": 1, "nested": {"x": 1, "y": 2}}));
+    vars.insert("d2".into(), json!({"b": 2, "nested": {"y": 99, "z": 3}}));
+    vars.insert("raw".into(), json!("secret-token"));
+    vars.insert("host".into(), json!("web-01.prod.example.com"));
+
+    assert_eq!(
+        eng.render_str("{{ raw | b64encode | b64decode }}", &vars)
+            .expect("b64"),
+        "secret-token"
+    );
+    assert_eq!(
+        eng.render_str("{{ raw | b64encode }}", &vars)
+            .expect("b64enc"),
+        "c2VjcmV0LXRva2Vu"
+    );
+    assert_eq!(
+        eng.render_str(
+            r#"{{ host | regex_replace('^web-([0-9]+)\..*$', 'node-\\1') }}"#,
+            &vars
+        )
+        .expect("regex_replace"),
+        "node-01"
+    );
+
+    let shallow = eng.eval_expr("d1 | combine(d2)", &vars).expect("combine");
+    assert_eq!(shallow["a"], json!(1));
+    assert_eq!(shallow["b"], json!(2));
+    assert_eq!(shallow["nested"], json!({"y": 99, "z": 3}));
+
+    let deep = eng
+        .eval_expr("d1 | combine(d2, recursive=true)", &vars)
+        .expect("combine recursive");
+    assert_eq!(deep["nested"], json!({"x": 1, "y": 99, "z": 3}));
+
+    let compact = eng
+        .render_str("{{ {'k': 1} | to_json }}", &vars)
+        .expect("to_json");
+    assert_eq!(compact, r#"{"k":1}"#);
+
+    let nice = eng
+        .render_str("{{ {'k': 1} | to_nice_json(indent=2) }}", &vars)
+        .expect("to_nice_json");
+    assert!(nice.contains("  \"k\": 1"));
+
+    let yaml = eng
+        .render_str("{{ {'k': 1} | to_yaml }}", &vars)
+        .expect("to_yaml");
+    assert!(yaml.contains("k: 1"));
+}
+
+#[test]
+fn parse_extra_vars_kv_and_json() {
+    let kv = parse_extra_var("env=prod port=9090 debug=true").expect("kv");
+    assert_eq!(kv["env"], json!("prod"));
+    assert_eq!(kv["port"], json!(9090));
+    assert_eq!(kv["debug"], json!(true));
+
+    let js = parse_extra_var(r#"{"tags":["a","b"],"replicas":3}"#).expect("json");
+    assert_eq!(js["replicas"], json!(3));
+    assert_eq!(js["tags"], json!(["a", "b"]));
+}
+
+// =========================================================================
+// 3. Playbook Planner, Control Flow, Tags, Handlers, Blocks
+// =========================================================================
+
+#[test]
+fn playbook_when_loop_register_set_fact_assert() {
+    let inv =
+        parse_ini_inventory_full("[app]\napp1 role=primary\napp2 role=replica\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Control flow test
+  hosts: app
+  vars:
+    items_list:
+      - alpha
+      - beta
+  tasks:
+    - name: Set derived fact
+      set_fact:
+        greeting: "hi-{{ inventory_hostname }}-{{ role }}"
+    - name: Only primary
+      debug:
+        msg: "{{ greeting }}"
+      when: role == 'primary'
+      register: dbg_out
+    - name: Loop over items
+      debug:
+        msg: "{{ item }}-{{ ansible_loop.index }}"
+      loop: "{{ items_list }}"
+      register: loop_res
+    - name: Assert registered loop results
+      assert:
+        that:
+          - loop_res.results | length == 2
+          - not (dbg_out is skipped)
+      when: role == 'primary'
+"#,
+    )
+    .expect("pb");
+
+    let report = run_playbook(&inv, &pb, &RunOptions::default()).expect("run");
+    assert!(report.succeeded());
+    assert_eq!(report.recap["app1"].ok, 4);
+    assert_eq!(report.recap["app1"].skipped, 0);
+    assert_eq!(report.recap["app2"].ok, 2);
+    assert_eq!(report.recap["app2"].skipped, 2);
+    assert_eq!(
+        report.host_facts["app1"]["greeting"],
+        json!("hi-app1-primary")
+    );
+}
+
+#[test]
+fn playbook_tags_and_skip_tags_rules() {
+    assert!(should_run_tags(&["web".into()], &["web".into()], &[]));
+    assert!(!should_run_tags(&["db".into()], &["web".into()], &[]));
+    assert!(should_run_tags(&["always".into()], &["web".into()], &[]));
+    assert!(!should_run_tags(
+        &["always".into()],
+        &[],
+        &["always".into()]
+    ));
+    assert!(!should_run_tags(&["never".into()], &[], &[]));
+    assert!(should_run_tags(
+        &["never".into(), "debug".into()],
+        &["debug".into()],
+        &[]
+    ));
+    assert!(!should_run_tags(&[], &[], &["untagged".into()]));
+
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Tag filtering
+  hosts: localhost
+  tasks:
+    - name: Always runs
+      debug:
+        msg: always
+      tags: [always]
+    - name: Web task
+      debug:
+        msg: web
+      tags: [web]
+    - name: DB task
+      debug:
+        msg: db
+      tags: [db]
+    - name: Never task
+      debug:
+        msg: never
+      tags: [never, danger]
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        tags: vec!["web".to_string()],
+        ..Default::default()
+    };
+    let report = run_playbook(&inv, &pb, &opts).expect("run");
+    let names: Vec<&str> = report.tasks.iter().map(|t| t.task.as_str()).collect();
+    assert_eq!(names, vec!["Always runs", "Web task"]);
+}
+
+#[test]
+fn playbook_block_rescue_always() {
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Block rescue always
+  hosts: localhost
+  tasks:
+    - name: Risky block
+      block:
+        - name: Will fail
+          assert:
+            that:
+              - "1 == 2"
+            fail_msg: "boom"
+        - name: Never reached
+          debug:
+            msg: skipped-after-fail
+      rescue:
+        - name: Handle error
+          set_fact:
+            recovered: true
+      always:
+        - name: Cleanup always
+          set_fact:
+            cleaned: true
+    - name: Post block task still runs because rescued
+      debug:
+        msg: "recovered={{ recovered }} cleaned={{ cleaned }}"
+"#,
+    )
+    .expect("pb");
+
+    let report = run_playbook(&inv, &pb, &RunOptions::default()).expect("run");
+    assert!(report.succeeded());
+    assert_eq!(report.recap["localhost"].rescued, 1);
+    assert_eq!(report.recap["localhost"].failed, 0);
+    assert_eq!(report.host_facts["localhost"]["recovered"], json!(true));
+    assert_eq!(report.host_facts["localhost"]["cleaned"], json!(true));
+    assert!(!report.tasks.iter().any(|t| t.task == "Never reached"));
+    assert!(report
+        .tasks
+        .iter()
+        .any(|t| t.task == "Post block task still runs because rescued"));
+}
+
+#[test]
+fn playbook_ignore_errors_and_changed_failed_when() {
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Overrides
+  hosts: localhost
+  tasks:
+    - name: Ignored failure
+      assert:
+        that:
+          - "false"
+      ignore_errors: true
+    - name: Force changed via changed_when
+      debug:
+        msg: hello
+      changed_when: true
+    - name: Custom failed_when
+      debug:
+        msg: "ERROR: bad state"
+      register: res
+      failed_when: "'ERROR' in res.msg"
+      ignore_errors: true
+"#,
+    )
+    .expect("pb");
+
+    let report = run_playbook(&inv, &pb, &RunOptions::default()).expect("run");
+    assert!(report.succeeded());
+    assert_eq!(report.recap["localhost"].ignored, 2);
+    assert_eq!(report.recap["localhost"].changed, 1);
+}
+
+#[test]
+fn handler_deduplication_definition_order_and_change_gating() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[web]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Handler semantics
+  hosts: localhost
+  tasks:
+    - name: First config
+      copy:
+        content: "a=1\n"
+        dest: /etc/a.conf
+      notify:
+        - reload second
+        - restart first
+    - name: Second config notifies same handler again
+      copy:
+        content: "b=2\n"
+        dest: /etc/b.conf
+      notify:
+        - restart first
+  handlers:
+    - name: restart first
+      debug:
+        msg: first
+    - name: reload second
+      debug:
+        msg: second
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    // Run 1: both files change, handlers execute ONCE each in definition order!
+    let r1 = run_playbook(&inv, &pb, &opts).expect("run 1");
+    assert!(r1.succeeded());
+    let h1: Vec<&str> = r1
+        .handlers_executed
+        .iter()
+        .map(|h| h.task.as_str())
+        .collect();
+    assert_eq!(h1, vec!["restart first", "reload second"]);
+
+    // Run 2: converged -> 0 changed -> 0 handlers executed!
+    let r2 = run_playbook(&inv, &pb, &opts).expect("run 2");
+    assert!(r2.succeeded());
+    assert_eq!(r2.total_changed(), 0);
+    assert!(r2.handlers_executed.is_empty());
+}
+
+#[test]
+fn pre_tasks_tasks_post_tasks_and_meta_flush_handlers() {
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Play phases
+  hosts: localhost
+  pre_tasks:
+    - name: Pre step
+      debug:
+        msg: pre
+      changed_when: true
+      notify: ping
+  tasks:
+    - name: Main step 1
+      debug:
+        msg: main1
+      changed_when: true
+      notify: ping
+    - meta: flush_handlers
+    - name: Main step 2
+      debug:
+        msg: main2
+  post_tasks:
+    - name: Post step
+      debug:
+        msg: post
+  handlers:
+    - name: ping
+      debug:
+        msg: pong
+"#,
+    )
+    .expect("pb");
+
+    let report = run_playbook(&inv, &pb, &RunOptions::default()).expect("run");
+    assert!(report.succeeded());
+    // Handler flushed once after pre_tasks and once at meta: flush_handlers = 2 total
+    assert_eq!(report.handlers_executed.len(), 2);
+}
+
+// =========================================================================
+// 4. Local Modules, --check --diff, Sandbox Safety, Idempotency
+// =========================================================================
+
+#[test]
+fn module_file_directory_touch_link_mode_absent_idempotent() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: File states
+  hosts: localhost
+  tasks:
+    - name: Create dir
+      file:
+        path: /srv/app
+        state: directory
+        mode: "0755"
+    - name: Copy target file
+      copy:
+        content: "hello\n"
+        dest: /srv/app/data.txt
+        mode: "0644"
+    - name: Ensure file mode
+      file:
+        path: /srv/app/data.txt
+        state: file
+        mode: "0644"
+    - name: Create symlink
+      file:
+        src: /srv/app/data.txt
+        path: /srv/app/current.txt
+        state: link
+    - name: Ensure absent path stays absent
+      file:
+        path: /srv/app/does-not-exist
+        state: absent
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let r1 = run_playbook(&inv, &pb, &opts).expect("run1");
+    assert!(r1.succeeded());
+    assert_eq!(r1.total_changed(), 3); // dir, copy, link
+
+    let r2 = run_playbook(&inv, &pb, &opts).expect("run2");
+    assert!(r2.succeeded());
+    assert_eq!(r2.total_changed(), 0);
+}
+
+#[test]
+fn module_copy_and_template_check_diff_and_idempotency() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[web]\nweb1 port=8080 app=demo\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Render template
+  hosts: web
+  tasks:
+    - name: Deploy nginx config
+      template:
+        src: app.conf.j2
+        dest: /etc/app/app.conf
+        mode: "0644"
+"#,
+    )
+    .expect("pb");
+
+    let mut inline = BTreeMap::new();
+    inline.insert(
+        "app.conf.j2".to_string(),
+        "server {{ app | upper }} {\n  listen {{ port }};\n}\n".to_string(),
+    );
+
+    // Check + diff mode: predicts change with unified diff, does NOT write file!
+    let check_opts = RunOptions {
+        check_mode: true,
+        diff_mode: true,
+        target_root: Some(tmp.path().to_path_buf()),
+        inline_files: inline.clone(),
+        ..Default::default()
+    };
+    let check_rep = run_playbook(&inv, &pb, &check_opts).expect("check");
+    assert!(check_rep.succeeded());
+    assert_eq!(check_rep.total_changed(), 1);
+    let diff = check_rep.tasks[0].diff.as_deref().unwrap_or("");
+    assert!(diff.contains("+server DEMO {"));
+    assert!(diff.contains("+  listen 8080;"));
+    assert!(!tmp.path().join("etc/app/app.conf").exists());
+
+    // Real apply run 1
+    let apply_opts = RunOptions {
+        check_mode: false,
+        diff_mode: true,
+        target_root: Some(tmp.path().to_path_buf()),
+        inline_files: inline,
+        ..Default::default()
+    };
+    let r1 = run_playbook(&inv, &pb, &apply_opts).expect("apply 1");
+    assert_eq!(r1.total_changed(), 1);
+    let on_disk = fs::read_to_string(tmp.path().join("etc/app/app.conf")).expect("read");
+    assert_eq!(on_disk, "server DEMO {\n  listen 8080;\n}\n");
+
+    // Real apply run 2: completely idempotent
+    let r2 = run_playbook(&inv, &pb, &apply_opts).expect("apply 2");
+    assert_eq!(r2.total_changed(), 0);
+    assert!(r2.tasks[0].diff.is_none());
+}
+
+#[test]
+fn module_lineinfile_present_regexp_absent_idempotent() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Lineinfile workflow
+  hosts: localhost
+  tasks:
+    - name: Seed config
+      copy:
+        content: |
+          # config
+          PORT=80
+          DEBUG=true
+        dest: /etc/service.env
+      when: false
+    - name: Ensure setting with regexp
+      lineinfile:
+        path: /etc/service.env
+        regexp: "^PORT="
+        line: "PORT=8443"
+    - name: Remove DEBUG line
+      lineinfile:
+        path: /etc/service.env
+        regexp: "^DEBUG="
+        state: absent
+    - name: Add Workers line
+      lineinfile:
+        path: /etc/service.env
+        line: "WORKERS=4"
+"#,
+    )
+    .expect("pb");
+
+    fs::create_dir_all(tmp.path().join("etc")).expect("mkdir");
+    fs::write(
+        tmp.path().join("etc/service.env"),
+        "# config\nPORT=80\nDEBUG=true\n",
+    )
+    .expect("seed");
+
+    let opts = RunOptions {
+        diff_mode: true,
+        target_root: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+    assert!(r1.succeeded());
+    assert_eq!(r1.total_changed(), 3);
+    let final_text = fs::read_to_string(tmp.path().join("etc/service.env")).expect("read");
+    assert_eq!(final_text, "# config\nPORT=8443\nWORKERS=4\n");
+
+    let r2 = run_playbook(&inv, &pb, &opts).expect("r2");
+    assert!(r2.succeeded());
+    assert_eq!(r2.total_changed(), 0);
+}
+
+#[test]
+fn module_stat_and_conditional_workflow() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Stat check
+  hosts: localhost
+  tasks:
+    - name: Check missing
+      stat:
+        path: /var/app/flag
+      register: before_stat
+    - name: Create flag if missing
+      copy:
+        content: "ready\n"
+        dest: /var/app/flag
+      when: not before_stat.stat.exists
+    - name: Check present
+      stat:
+        path: /var/app/flag
+      register: after_stat
+    - name: Verify stat fields
+      assert:
+        that:
+          - after_stat.stat.exists
+          - after_stat.stat.isreg
+          - after_stat.stat.size == 6
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+    assert!(r1.succeeded());
+    assert_eq!(r1.total_changed(), 1);
+
+    let r2 = run_playbook(&inv, &pb, &opts).expect("r2");
+    assert!(r2.succeeded());
+    assert_eq!(r2.total_changed(), 0);
+}
+
+#[test]
+fn module_command_with_creates_and_check_mode() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Local command
+  hosts: localhost
+  tasks:
+    - name: Echo greeting
+      command: echo hello-ansible-rs
+      register: out
+      changed_when: false
+    - name: Verify stdout
+      assert:
+        that:
+          - out.rc == 0
+          - out.stdout == 'hello-ansible-rs'
+    - name: Guarded by creates
+      shell: "echo ok > marker.txt"
+      args:
+        creates: /marker.txt
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        allow_commands: true,
+        ..Default::default()
+    };
+    let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+    assert!(r1.succeeded());
+    assert_eq!(r1.total_changed(), 1);
+    assert!(tmp.path().join("marker.txt").exists());
+
+    let r2 = run_playbook(&inv, &pb, &opts).expect("r2");
+    assert!(r2.succeeded());
+    assert_eq!(r2.total_changed(), 0);
+    assert_eq!(r2.tasks[2].status, TaskStatus::Skipped);
+}
+
+#[test]
+fn sandbox_blocks_parent_directory_escape() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Escape attempt
+  hosts: localhost
+  tasks:
+    - name: Bad path
+      copy:
+        content: evil
+        dest: /../../outside.txt
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    assert!(run_playbook(&inv, &pb, &opts).is_err());
+}
+
+#[test]
+fn fqcn_module_names_and_free_form_args() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: FQCN and free-form
+  hosts: localhost
+  tasks:
+    - name: Create directory via FQCN free-form
+      ansible.builtin.file: path=/opt/demo state=directory mode=0755
+    - name: Copy file via FQCN
+      ansible.builtin.copy:
+        content: "fqcn-ok\n"
+        dest: /opt/demo/status.txt
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+    assert!(r1.succeeded());
+    assert_eq!(r1.total_changed(), 2);
+
+    let r2 = run_playbook(&inv, &pb, &opts).expect("r2");
+    assert_eq!(r2.total_changed(), 0);
+}
+
+#[test]
+fn handler_listen_topic_works() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Listen topic
+  hosts: localhost
+  tasks:
+    - name: Change file
+      copy:
+        content: "v1\n"
+        dest: /etc/app.cfg
+      notify: "restart web stack"
+  handlers:
+    - name: restart nginx
+      listen: "restart web stack"
+      debug:
+        msg: nginx restarted
+    - name: restart php-fpm
+      listen: "restart web stack"
+      debug:
+        msg: php restarted
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+    assert_eq!(r1.handlers_executed.len(), 2);
+}
+
+// =========================================================================
+// 5. Proptest Fuzzing & Idempotency Invariants
+// =========================================================================
+
+proptest! {
+    #[test]
+    fn fuzz_ini_inventory_never_panics(s in ".*") {
+        let _ = parse_ini_inventory_full(&s);
+    }
+
+    #[test]
+    fn fuzz_yaml_inventory_never_panics(s in ".*") {
+        let _ = parse_yaml_inventory(&s);
+    }
+
+    #[test]
+    fn fuzz_host_range_never_panics(s in "[a-z0-9\\[\\]:._-]{0,40}") {
+        let _ = expand_host_range(&s);
+    }
+
+    #[test]
+    fn fuzz_jinja_template_never_panics(s in ".*") {
+        let eng = TemplateEngine::new();
+        let vars = BTreeMap::new();
+        let _ = eng.render_str(&s, &vars);
+    }
+
+    #[test]
+    fn fuzz_playbook_yaml_never_panics(s in ".*") {
+        let _ = parse_playbook(&s);
+    }
+
+    #[test]
+    fn prop_host_range_count_matches_bounds(start in 0u32..50, len in 0u32..50, stride in 1u32..5) {
+        let end = start + len;
+        let spec = format!("srv[{start}:{end}:{stride}].local");
+        let expanded = expand_host_range(&spec).expect("valid range");
+        let expected_len = ((end - start) / stride + 1) as usize;
+        prop_assert_eq!(expanded.len(), expected_len);
+    }
+
+    #[test]
+    fn prop_converged_local_playbook_is_always_idempotent(
+        dir_name in "[a-z]{2,8}",
+        file_name in "[a-z]{2,8}",
+        body in "[a-zA-Z0-9 _=-]{1,40}",
+        extra_key in "[A-Z]{2,6}",
+        extra_val in "[a-z0-9]{1,12}",
+        remove_absent in any::<bool>(),
+    ) {
+        let tmp = TempDir::new().expect("tmp");
+        let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+        let pb_yaml = format!(
+r#"- name: Generated idempotent playbook
+  hosts: localhost
+  vars:
+    cfg_val: "{extra_val}"
+  tasks:
+    - name: Ensure dir
+      file:
+        path: "/{dir_name}"
+        state: directory
+        mode: "0755"
+    - name: Copy file
+      copy:
+        content: "{body}\n"
+        dest: "/{dir_name}/{file_name}.txt"
+        mode: "0644"
+    - name: Render template
+      template:
+        src: "cfg.j2"
+        dest: "/{dir_name}/rendered.conf"
+    - name: Manage line
+      lineinfile:
+        path: "/{dir_name}/settings.env"
+        regexp: "^{extra_key}="
+        line: "{extra_key}={extra_val}"
+        create: true
+        state: {line_state}
+"#,
+            line_state = if remove_absent { "absent" } else { "present" }
+        );
+
+        let pb = parse_playbook(&pb_yaml).expect("valid generated playbook");
+        let mut inline_files = BTreeMap::new();
+        inline_files.insert("cfg.j2".to_string(), "BASE={{ cfg_val | upper }}\n".to_string());
+
+        let opts = RunOptions {
+            target_root: Some(tmp.path().to_path_buf()),
+            inline_files,
+            ..Default::default()
+        };
+
+        let run1 = run_playbook(&inv, &pb, &opts).expect("run 1");
+        prop_assert!(run1.succeeded());
+
+        // Invariant: running any converged local playbook a second time ALWAYS yields changed == 0!
+        let run2 = run_playbook(&inv, &pb, &opts).expect("run 2");
+        prop_assert!(run2.succeeded());
+        prop_assert_eq!(run2.total_changed(), 0);
+    }
+}

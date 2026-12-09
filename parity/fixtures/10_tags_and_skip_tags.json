@@ -1,0 +1,15 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "tags": ["deploy"],
+    "skip_tags": ["slow"]
+  },
+  "playbook": "- name: Tag filtering parity\n  hosts: localhost\n  tasks:\n    - name: Always runs\n      debug:\n        msg: always-ok\n      tags: [always]\n    - name: Fast deploy\n      debug:\n        msg: fast-deploy\n      tags: [deploy, fast]\n    - name: Slow deploy skipped\n      debug:\n        msg: slow-deploy\n      tags: [deploy, slow]\n    - name: Unrelated maintenance\n      debug:\n        msg: maint\n      tags: [maintenance]\n    - name: Never tag stays skipped\n      debug:\n        msg: danger\n      tags: [never, dangerous]\n",
+  "expected_recap": {
+    "localhost": { "ok": 2, "changed": 0, "failed": 0, "skipped": 0 }
+  },
+  "expected_tasks": [
+    { "task": "Always runs", "status": "ok", "msg": "always-ok" },
+    { "task": "Fast deploy", "status": "ok", "msg": "fast-deploy" }
+  ]
+}

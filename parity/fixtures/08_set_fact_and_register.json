@@ -1,0 +1,13 @@
+{
+  "inventory": "[app]\napp1 env=prod base_port=8000\n",
+  "playbook": "- name: Facts and register\n  hosts: app\n  tasks:\n    - name: Compute derived facts\n      set_fact:\n        listen_port: \"{{ base_port + 80 }}\"\n        banner: \"{{ env | upper }}-{{ inventory_hostname }}\"\n    - name: Emit message and override changed\n      debug:\n        msg: \"ready:{{ banner }}:{{ listen_port }}\"\n      register: msg_out\n      changed_when: \"'PROD' in msg_out.msg\"\n    - name: Validate facts and registered state\n      assert:\n        that:\n          - msg_out is changed\n          - not (msg_out is failed)\n          - banner == 'PROD-app1'\n          - listen_port == 8080\n",
+  "expected_recap": {
+    "app1": { "ok": 3, "changed": 1, "failed": 0, "skipped": 0 }
+  },
+  "expected_facts": {
+    "app1": {
+      "banner": "PROD-app1",
+      "listen_port": 8080
+    }
+  }
+}

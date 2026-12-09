@@ -1,0 +1,17 @@
+{
+  "inventory_format": "yaml",
+  "inventory": "---\nall:\n  vars:\n    datacenter: eu-central-1\n    http_port: 80\n  hosts:\n    bastion.prod:\n      role: jump\n  children:\n    web:\n      vars:\n        http_port: 8080\n      hosts:\n        web[01:03].prod:\n          tls: true\n      children:\n        canary:\n          vars:\n            http_port: 9090\n          hosts:\n            web03.prod:\n              canary_weight: 10\n",
+  "expected_hosts": ["bastion.prod", "web01.prod", "web02.prod", "web03.prod"],
+  "expected_groups": {
+    "ungrouped": ["bastion.prod"],
+    "web": ["web01.prod", "web02.prod", "web03.prod"],
+    "canary": ["web03.prod"],
+    "all": ["bastion.prod", "web01.prod", "web02.prod", "web03.prod"]
+  },
+  "expected_vars": {
+    "bastion.prod": { "datacenter": "eu-central-1", "http_port": 80, "role": "jump" },
+    "web01.prod": { "datacenter": "eu-central-1", "http_port": 8080, "tls": true },
+    "web03.prod": { "datacenter": "eu-central-1", "http_port": 9090, "tls": true, "canary_weight": 10 }
+  },
+  "verify_inventory_json": true
+}

@@ -1,0 +1,36 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/motd": "Old Banner\n"
+  },
+  "inline_files": {
+    "banner.txt": "Welcome to ansible-rs\nManaged cleanly\n"
+  },
+  "playbook": "- name: Copy module with check and diff\n  hosts: localhost\n  tasks:\n    - name: Update motd from src\n      copy:\n        src: banner.txt\n        dest: /etc/motd\n        mode: \"0644\"\n    - name: Write inline health file\n      copy:\n        content: \"status=healthy\\n\"\n        dest: /etc/health.txt\n",
+  "expected_recap": {
+    "localhost": { "ok": 2, "changed": 2, "failed": 0 }
+  },
+  "expected_tasks": [
+    {
+      "task": "Update motd from src",
+      "status": "changed",
+      "changed": true,
+      "diff_contains": "-Old Banner"
+    },
+    {
+      "task": "Write inline health file",
+      "status": "changed",
+      "changed": true,
+      "diff_contains": "+status=healthy"
+    }
+  ],
+  "expected_files": {
+    "etc/motd": { "exists": true, "content": "Welcome to ansible-rs\nManaged cleanly\n", "mode": "0644" },
+    "etc/health.txt": { "exists": true, "content": "status=healthy\n" }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

@@ -1,0 +1,17 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "srv/legacy.tmp": "old data\n"
+  },
+  "playbook": "- name: Local file module states\n  hosts: localhost\n  tasks:\n    - name: Create app directory\n      file:\n        path: /srv/app/releases\n        state: directory\n        mode: \"0755\"\n    - name: Create config file\n      copy:\n        content: \"version=1\\n\"\n        dest: /srv/app/releases/v1.conf\n        mode: \"0640\"\n    - name: Verify mode with file state=file\n      file:\n        path: /srv/app/releases/v1.conf\n        state: file\n        mode: \"0640\"\n    - name: Point current symlink\n      file:\n        src: /srv/app/releases/v1.conf\n        path: /srv/app/current.conf\n        state: link\n    - name: Remove legacy temp file\n      file:\n        path: /srv/legacy.tmp\n        state: absent\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 4, "failed": 0 }
+  },
+  "expected_files": {
+    "srv/app/releases": { "exists": true, "mode": "0755" },
+    "srv/app/releases/v1.conf": { "exists": true, "content": "version=1\n", "mode": "0640" },
+    "srv/app/current.conf": { "exists": true, "is_symlink": true },
+    "srv/legacy.tmp": { "exists": false }
+  },
+  "verify_idempotent": true
+}

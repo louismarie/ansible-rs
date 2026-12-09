@@ -1,0 +1,30 @@
+{
+  "inventory": "[nodes]\nlocalhost service_name=payments port=9091\n",
+  "options": {
+    "diff_mode": true,
+    "allow_commands": true
+  },
+  "inline_files": {
+    "service.ini.j2": "[service]\nname={{ service_name }}\nport={{ port }}\n"
+  },
+  "playbook": "- name: Full end-to-end local provisioning\n  hosts: nodes\n  pre_tasks:\n    - name: Ensure base directories\n      file:\n        path: \"/opt/{{ service_name }}/{{ item }}\"\n        state: directory\n        mode: \"0755\"\n      loop:\n        - config\n        - data\n  tasks:\n    - name: Render service config\n      template:\n        src: service.ini.j2\n        dest: \"/opt/{{ service_name }}/config/service.ini\"\n      notify: reload service\n    - name: Check bootstrap marker\n      stat:\n        path: \"/opt/{{ service_name }}/data/bootstrapped\"\n      register: marker\n    - name: Run one-time bootstrap command\n      shell: \"echo bootstrapped > opt/{{ service_name }}/data/bootstrapped\"\n      args:\n        creates: \"/opt/{{ service_name }}/data/bootstrapped\"\n      when: not marker.stat.exists\n    - name: Ensure audit line\n      lineinfile:\n        path: \"/opt/{{ service_name }}/config/audit.log\"\n        line: \"provisioned=true\"\n        create: true\n  post_tasks:\n    - name: Stat final config\n      stat:\n        path: \"/opt/{{ service_name }}/config/service.ini\"\n      register: cfg_stat\n    - name: Assert service config exists and non-empty\n      assert:\n        that:\n          - cfg_stat.stat.exists\n          - cfg_stat.stat.isreg\n          - cfg_stat.stat.size > 0\n  handlers:\n    - name: reload service\n      debug:\n        msg: \"reloaded {{ service_name }}\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 8, "changed": 4, "failed": 0, "skipped": 0 }
+  },
+  "expected_handlers": ["reload service"],
+  "expected_files": {
+    "opt/payments/config/service.ini": {
+      "exists": true,
+      "content": "[service]\nname=payments\nport=9091\n"
+    },
+    "opt/payments/data/bootstrapped": {
+      "exists": true,
+      "contains": ["bootstrapped"]
+    },
+    "opt/payments/config/audit.log": {
+      "exists": true,
+      "content": "provisioned=true\n"
+    }
+  },
+  "verify_idempotent": true
+}

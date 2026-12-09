@@ -1,16 +1,23 @@
 {
   "inventory": "[db]\ndb1 role=primary\ndb2 role=replica\n",
-  "playbook": "- name: DB setup\n  hosts: db\n  tasks:\n    - name: Init primary\n      command: initdb\n      when: role == 'primary'\n    - name: Create dirs\n      file:\n        path: \"/var/lib/{{ item }}\"\n        state: directory\n      loop:\n        - data\n        - wal\n",
-  "expected_hosts": [
-    "db1",
-    "db2"
-  ],
+  "playbook": "- name: DB setup\n  hosts: db\n  tasks:\n    - name: Init primary\n      debug:\n        msg: \"init-{{ inventory_hostname }}\"\n      when: role == 'primary'\n      register: init_out\n    - name: Create dirs\n      file:\n        path: \"/var/lib/{{ inventory_hostname }}/{{ item }}\"\n        state: directory\n      loop:\n        - data\n        - wal\n      register: dir_res\n    - name: Verify loop results\n      assert:\n        that:\n          - dir_res.results | length == 2\n          - dir_res.changed\n",
+  "expected_hosts": ["db1", "db2"],
   "expected_vars": {
-    "db1": {
-      "role": "primary"
-    },
-    "db2": {
-      "role": "replica"
-    }
+    "db1": { "role": "primary" },
+    "db2": { "role": "replica" }
+  },
+  "expected_recap": {
+    "db1": { "ok": 3, "changed": 1, "skipped": 0, "failed": 0 },
+    "db2": { "ok": 2, "changed": 1, "skipped": 1, "failed": 0 }
+  },
+  "expected_tasks": [
+    { "task": "Init primary", "host": "db1", "status": "ok", "msg": "init-db1" },
+    { "task": "Init primary", "host": "db2", "status": "skipped" }
+  ],
+  "expected_files": {
+    "var/lib/db1/data": { "exists": true },
+    "var/lib/db1/wal": { "exists": true },
+    "var/lib/db2/data": { "exists": true },
+    "var/lib/db2/wal": { "exists": true }
   }
 }

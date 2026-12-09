@@ -1,0 +1,48 @@
+{
+  "inventory": "bastion.example.com role=jump\n\n[web]\nweb[01:05].example.com tier=frontend\n\n[workers]\nwrk[01:09:2].example.com\n\n[db]\ndb-[a:c].internal engine=postgres\n\n[mesh]\nn[01:02]-[a:b].mesh\n",
+  "expected_hosts": [
+    "bastion.example.com",
+    "web01.example.com",
+    "web02.example.com",
+    "web03.example.com",
+    "web04.example.com",
+    "web05.example.com",
+    "wrk01.example.com",
+    "wrk03.example.com",
+    "wrk05.example.com",
+    "wrk07.example.com",
+    "wrk09.example.com",
+    "db-a.internal",
+    "db-b.internal",
+    "db-c.internal",
+    "n01-a.mesh",
+    "n01-b.mesh",
+    "n02-a.mesh",
+    "n02-b.mesh"
+  ],
+  "expected_groups": {
+    "ungrouped": ["bastion.example.com"],
+    "web": [
+      "web01.example.com",
+      "web02.example.com",
+      "web03.example.com",
+      "web04.example.com",
+      "web05.example.com"
+    ],
+    "workers": [
+      "wrk01.example.com",
+      "wrk03.example.com",
+      "wrk05.example.com",
+      "wrk07.example.com",
+      "wrk09.example.com"
+    ],
+    "db": ["db-a.internal", "db-b.internal", "db-c.internal"],
+    "mesh": ["n01-a.mesh", "n01-b.mesh", "n02-a.mesh", "n02-b.mesh"]
+  },
+  "expected_vars": {
+    "web03.example.com": { "tier": "frontend" },
+    "db-b.internal": { "engine": "postgres" },
+    "bastion.example.com": { "role": "jump" }
+  },
+  "verify_inventory_json": true
+}

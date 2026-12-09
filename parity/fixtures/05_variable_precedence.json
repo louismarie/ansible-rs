@@ -1,0 +1,13 @@
+{
+  "inventory": "[all:vars]\nv_all=all\nv_parent=all\nv_child=all\nv_host=all\nv_play=all\nv_task=all\nv_extra=all\n\n[parent:children]\nchild\n\n[parent:vars]\nv_parent=parent\nv_child=parent\nv_host=parent\nv_play=parent\nv_task=parent\nv_extra=parent\n\n[child]\nhost1 v_host=host v_play=host v_task=host v_extra=host\n\n[child:vars]\nv_child=child\nv_host=child\nv_play=child\nv_task=child\nv_extra=child\n",
+  "options": {
+    "extra_vars": {
+      "v_extra": "extra"
+    }
+  },
+  "playbook": "- name: Verify 7-level precedence\n  hosts: host1\n  vars:\n    v_play: play\n    v_task: play\n    v_extra: play\n  tasks:\n    - name: Check precedence inside task\n      vars:\n        v_task: task\n        v_extra: task\n      assert:\n        that:\n          - v_all == 'all'\n          - v_parent == 'parent'\n          - v_child == 'child'\n          - v_host == 'host'\n          - v_play == 'play'\n          - v_task == 'task'\n          - v_extra == 'extra'\n",
+  "expected_hosts": ["host1"],
+  "expected_recap": {
+    "host1": { "ok": 1, "failed": 0, "changed": 0 }
+  }
+}

@@ -1,18 +1,36 @@
 {
-  "inventory": "[web]\nweb1 ansible_host=10.0.0.1 http_port=8080\nweb2 ansible_host=10.0.0.2\n\n[web:vars]\nhttp_port=80\nenv=prod\n",
-  "playbook": "- name: Configure web\n  hosts: web\n  vars:\n    app_name: demo\n  tasks:\n    - name: Render config\n      template:\n        src: app.conf.j2\n        dest: /etc/app.conf\n",
-  "expected_hosts": [
-    "web1",
-    "web2"
-  ],
+  "inventory": "[prod:children]\nweb\n\n[prod:vars]\nenv=prod\nhttp_port=80\n\n[web]\nweb1 ansible_host=10.0.0.1 http_port=8080\nweb2 ansible_host=10.0.0.2\n\n[web:vars]\nworker_procs=4\n",
+  "playbook": "- name: Configure web\n  hosts: web\n  vars:\n    app_name: demo\n  tasks:\n    - name: Render config\n      template:\n        src: app.conf.j2\n        dest: \"/etc/{{ inventory_hostname }}-app.conf\"\n",
+  "inline_files": {
+    "app.conf.j2": "app={{ app_name }}\nhost={{ inventory_hostname }}\nport={{ http_port }}\nenv={{ env }}\nworkers={{ worker_procs }}\n"
+  },
+  "expected_hosts": ["web1", "web2"],
+  "expected_groups": {
+    "prod": ["web1", "web2"],
+    "web": ["web1", "web2"]
+  },
   "expected_vars": {
     "web1": {
-      "http_port": "8080",
-      "env": "prod"
+      "http_port": 8080,
+      "env": "prod",
+      "worker_procs": 4
     },
     "web2": {
-      "http_port": "80",
-      "env": "prod"
+      "http_port": 80,
+      "env": "prod",
+      "worker_procs": 4
     }
-  }
+  },
+  "verify_inventory_json": true,
+  "expected_files": {
+    "etc/web1-app.conf": {
+      "exists": true,
+      "content": "app=demo\nhost=web1\nport=8080\nenv=prod\nworkers=4\n"
+    },
+    "etc/web2-app.conf": {
+      "exists": true,
+      "content": "app=demo\nhost=web2\nport=80\nenv=prod\nworkers=4\n"
+    }
+  },
+  "verify_idempotent": true
 }

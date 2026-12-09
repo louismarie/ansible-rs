@@ -1,0 +1,65 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "template_checks": [
+    {
+      "template": "{{ missing_var | default('fallback') }}",
+      "expected": "fallback"
+    },
+    {
+      "template": "{{ empty_str | default('empty_fb', true) }}",
+      "vars": { "empty_str": "" },
+      "expected": "empty_fb"
+    },
+    {
+      "template": "{{ payload | to_json }}",
+      "vars": { "payload": { "b": 2, "a": 1 } },
+      "expected": "{\"a\":1,\"b\":2}"
+    },
+    {
+      "template": "{{ payload | to_nice_json(indent=2) }}",
+      "vars": { "payload": { "k": "v" } },
+      "expected": "{\n  \"k\": \"v\"\n}"
+    },
+    {
+      "template": "{{ payload | to_yaml | trim }}",
+      "vars": { "payload": { "port": 8080 } },
+      "expected": "port: 8080"
+    },
+    {
+      "template": "{{ 'ansible-rs' | b64encode }}",
+      "expected": "YW5zaWJsZS1ycw=="
+    },
+    {
+      "template": "{{ 'YW5zaWJsZS1ycw==' | b64decode }}",
+      "expected": "ansible-rs"
+    },
+    {
+      "template": "{{ 'web-04.prod.local' | regex_replace('^web-([0-9]+)\\..*$', 'node-\\\\1') }}",
+      "expected": "node-04"
+    },
+    {
+      "template": "{{ (base | combine(over, recursive=true)) | to_json }}",
+      "vars": {
+        "base": { "a": 1, "nested": { "x": 1, "y": 2 } },
+        "over": { "b": 3, "nested": { "y": 9 } }
+      },
+      "expected": "{\"a\":1,\"b\":3,\"nested\":{\"x\":1,\"y\":9}}"
+    },
+    {
+      "template": "{{ ('yes' | bool) }}|{{ ('off' | bool) }}",
+      "expected": "True|False"
+    },
+    {
+      "template": "{{ 'MixedCase' | lower }}:{{ 'MixedCase' | upper }}",
+      "expected": "mixedcase:MIXEDCASE"
+    },
+    {
+      "template": "{{ ('a:b:c' | split(':')) | join('-') }}",
+      "expected": "a-b-c"
+    },
+    {
+      "template": "{{ '/etc/nginx/sites-enabled/default.conf' | basename }}|{{ '/etc/nginx/sites-enabled/default.conf' | dirname }}",
+      "expected": "default.conf|/etc/nginx/sites-enabled"
+    }
+  ]
+}

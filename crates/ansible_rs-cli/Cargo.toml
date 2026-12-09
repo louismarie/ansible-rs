@@ -10,4 +10,9 @@ name = "ansible-rs"
 path = "src/main.rs"
 
 [dependencies]
+ansible_rs-core = { path = "../ansible_rs-core" }
 clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

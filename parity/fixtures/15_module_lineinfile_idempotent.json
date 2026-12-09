@@ -1,0 +1,32 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/sshd_config": "# sshd config\nPort 22\nPermitRootLogin yes\nPasswordAuthentication yes\n"
+  },
+  "playbook": "- name: Harden sshd_config with lineinfile\n  hosts: localhost\n  tasks:\n    - name: Disable root login\n      lineinfile:\n        path: /etc/sshd_config\n        regexp: \"^PermitRootLogin\"\n        line: \"PermitRootLogin no\"\n    - name: Remove password auth line\n      lineinfile:\n        path: /etc/sshd_config\n        regexp: \"^PasswordAuthentication\"\n        state: absent\n    - name: Append MaxAuthTries\n      lineinfile:\n        path: /etc/sshd_config\n        line: \"MaxAuthTries 3\"\n        insertafter: \"^Port \"\n    - name: Create new env file via lineinfile\n      lineinfile:\n        path: /etc/app.env\n        line: \"APP_MODE=strict\"\n        create: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 4, "changed": 4, "failed": 0 }
+  },
+  "expected_tasks": [
+    {
+      "task": "Disable root login",
+      "status": "changed",
+      "diff_contains": "+PermitRootLogin no"
+    }
+  ],
+  "expected_files": {
+    "etc/sshd_config": {
+      "exists": true,
+      "content": "# sshd config\nPort 22\nMaxAuthTries 3\nPermitRootLogin no\n"
+    },
+    "etc/app.env": {
+      "exists": true,
+      "content": "APP_MODE=strict\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

@@ -1,0 +1,13 @@
+{
+  "inventory": "[web]\nlocalhost\n",
+  "playbook": "- name: Handlers deduplication and definition order\n  hosts: localhost\n  tasks:\n    - name: Deploy site A\n      copy:\n        content: \"site=a\\n\"\n        dest: /etc/sites/a.conf\n      notify:\n        - reload nginx\n        - restart app\n    - name: Deploy site B notifies same handler again\n      copy:\n        content: \"site=b\\n\"\n        dest: /etc/sites/b.conf\n      notify:\n        - restart app\n        - notify web tier\n    - name: Unchanged task never triggers handler\n      debug:\n        msg: noop\n      notify:\n        - never triggered\n  handlers:\n    - name: restart app\n      debug:\n        msg: app-restarted\n    - name: reload nginx\n      listen: notify web tier\n      debug:\n        msg: nginx-reloaded\n    - name: flush cache\n      listen: notify web tier\n      debug:\n        msg: cache-flushed\n    - name: never triggered\n      debug:\n        msg: should-not-run\n",
+  "expected_recap": {
+    "localhost": { "ok": 6, "changed": 2, "failed": 0 }
+  },
+  "expected_handlers": [
+    "restart app",
+    "reload nginx",
+    "flush cache"
+  ],
+  "verify_idempotent": true
+}
