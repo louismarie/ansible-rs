@@ -261,16 +261,16 @@ pub fn resolve_target_path(
     Ok(out)
 }
 
-fn read_source_content(
+fn read_source_bytes(
     src: &str,
     subdir: &str,
     ctx: &ModuleContext<'_>,
-) -> Result<String, AnsibleError> {
+) -> Result<Vec<u8>, AnsibleError> {
     // 1. Check role-scoped inline files first when executing inside a role.
     if let Some(role) = ctx.role_name {
         let role_inline = format!("roles/{role}/{subdir}/{src}");
         if let Some(inline) = ctx.inline_files.get(&role_inline) {
-            return Ok(inline.clone());
+            return Ok(inline.as_bytes().to_vec());
         }
         let alt_subdir = if subdir == "templates" {
             "files"
@@ -279,64 +279,76 @@ fn read_source_content(
         };
         let role_alt = format!("roles/{role}/{alt_subdir}/{src}");
         if let Some(inline) = ctx.inline_files.get(&role_alt) {
-            return Ok(inline.clone());
+            return Ok(inline.as_bytes().to_vec());
         }
     }
 
     // 2. Check playbook-level inline files.
     if let Some(inline) = ctx.inline_files.get(src) {
-        return Ok(inline.clone());
+        return Ok(inline.as_bytes().to_vec());
     }
     let prefixed = format!("{subdir}/{src}");
     if let Some(inline) = ctx.inline_files.get(&prefixed) {
-        return Ok(inline.clone());
+        return Ok(inline.as_bytes().to_vec());
     }
 
     // 3. Check filesystem paths (role search paths first, then base_dir).
     let src_path = Path::new(src);
     if src_path.is_absolute() {
-        return fs::read_to_string(src_path)
-            .map_err(|e| AnsibleError::io(src_path.display().to_string(), e));
+        return fs::read(src_path).map_err(|e| AnsibleError::io(src_path.display().to_string(), e));
     }
 
     if let Some(base) = ctx.base_dir {
         if let Some(role) = ctx.role_name {
             let role_candidate = base.join("roles").join(role).join(subdir).join(src_path);
             if role_candidate.exists() {
-                return fs::read_to_string(&role_candidate)
+                return fs::read(&role_candidate)
                     .map_err(|e| AnsibleError::io(role_candidate.display().to_string(), e));
             }
             let role_direct = base.join("roles").join(role).join(src_path);
             if role_direct.exists() {
-                return fs::read_to_string(&role_direct)
+                return fs::read(&role_direct)
                     .map_err(|e| AnsibleError::io(role_direct.display().to_string(), e));
             }
         }
         let direct = base.join(src_path);
         if direct.exists() {
-            return fs::read_to_string(&direct)
+            return fs::read(&direct)
                 .map_err(|e| AnsibleError::io(direct.display().to_string(), e));
         }
         let in_subdir = base.join(subdir).join(src_path);
         if in_subdir.exists() {
-            return fs::read_to_string(&in_subdir)
+            return fs::read(&in_subdir)
                 .map_err(|e| AnsibleError::io(in_subdir.display().to_string(), e));
         }
         let in_templates = base.join("templates").join(src_path);
         if in_templates.exists() {
-            return fs::read_to_string(&in_templates)
+            return fs::read(&in_templates)
                 .map_err(|e| AnsibleError::io(in_templates.display().to_string(), e));
         }
         let in_files = base.join("files").join(src_path);
         if in_files.exists() {
-            return fs::read_to_string(&in_files)
+            return fs::read(&in_files)
                 .map_err(|e| AnsibleError::io(in_files.display().to_string(), e));
         }
-        return fs::read_to_string(&direct)
-            .map_err(|e| AnsibleError::io(direct.display().to_string(), e));
+        return fs::read(&direct).map_err(|e| AnsibleError::io(direct.display().to_string(), e));
     }
 
-    fs::read_to_string(src_path).map_err(|e| AnsibleError::io(src_path.display().to_string(), e))
+    fs::read(src_path).map_err(|e| AnsibleError::io(src_path.display().to_string(), e))
+}
+
+fn read_source_content(
+    src: &str,
+    subdir: &str,
+    ctx: &ModuleContext<'_>,
+) -> Result<String, AnsibleError> {
+    let bytes = read_source_bytes(src, subdir, ctx)?;
+    String::from_utf8(bytes).map_err(|e| {
+        AnsibleError::module(
+            "template",
+            format!("source '{src}' is not valid UTF-8: {e}"),
+        )
+    })
 }
 
 fn parse_mode(val: &Value) -> Result<u32, AnsibleError> {
@@ -830,22 +842,23 @@ fn mod_copy(
         return Ok(ModuleOutput::failed("copy module requires 'dest'"));
     };
     let force = get_bool_arg(args, "force", true);
+    let follow = get_bool_arg(args, "follow", false);
     let desired_mode = match args.get("mode") {
         Some(v) if !v.is_null() => Some(parse_mode(v)?),
         _ => None,
     };
 
-    let content = if let Some(c) = args.get("content") {
-        value_to_string(c)
+    let bytes = if let Some(c) = args.get("content") {
+        value_to_string(c).into_bytes()
     } else if let Some(src) = get_str_arg(args, &["src"]) {
-        read_source_content(&src, "files", ctx)?
+        read_source_bytes(&src, "files", ctx)?
     } else {
         return Ok(ModuleOutput::failed(
             "copy module requires either 'content' or 'src'",
         ));
     };
 
-    write_content_idempotent(&raw_dest, &content, desired_mode, force, ctx)
+    write_content_idempotent(&raw_dest, &bytes, desired_mode, force, follow, ctx)
 }
 
 // ---------- Module: template ----------
@@ -858,6 +871,7 @@ fn mod_template(
         return Ok(ModuleOutput::failed("template module requires 'dest'"));
     };
     let force = get_bool_arg(args, "force", true);
+    let follow = get_bool_arg(args, "follow", false);
     let desired_mode = match args.get("mode") {
         Some(v) if !v.is_null() => Some(parse_mode(v)?),
         _ => None,
@@ -874,14 +888,38 @@ fn mod_template(
     let rendered = ctx
         .template_engine
         .render_str(&template_src, ctx.host_vars)?;
-    write_content_idempotent(&raw_dest, &rendered, desired_mode, force, ctx)
+    write_content_idempotent(
+        &raw_dest,
+        rendered.as_bytes(),
+        desired_mode,
+        force,
+        follow,
+        ctx,
+    )
+}
+
+fn compute_optional_bytes_diff(raw_dest: &str, before: &[u8], after: &[u8]) -> Option<String> {
+    match (std::str::from_utf8(before), std::str::from_utf8(after)) {
+        (Ok(b_str), Ok(a_str)) => Some(compute_unified_diff(
+            &format!("before: {raw_dest}"),
+            b_str,
+            &format!("after: {raw_dest}"),
+            a_str,
+        )),
+        _ => Some(format!(
+            "--- before: {raw_dest}\n+++ after: {raw_dest}\n@@ binary files differ ({} bytes -> {} bytes) @@\n",
+            before.len(),
+            after.len()
+        )),
+    }
 }
 
 fn write_content_idempotent(
     raw_dest: &str,
-    desired_content: &str,
+    desired_bytes: &[u8],
     desired_mode: Option<u32>,
     force: bool,
+    follow: bool,
     ctx: &ModuleContext<'_>,
 ) -> Result<ModuleOutput, AnsibleError> {
     let mut out = ModuleOutput::ok();
@@ -889,42 +927,57 @@ fn write_content_idempotent(
         .insert("dest".to_string(), Value::String(raw_dest.to_string()));
     out.data.insert(
         "checksum".to_string(),
-        Value::String(sha256_hex(desired_content.as_bytes())),
+        Value::String(sha256_hex(desired_bytes)),
     );
 
     // If an explicit remote transport (e.g. SSH / MockSSH) is attached, perform remote read/write.
     if let Some(transport) = ctx.transport {
         let remote_path = PathBuf::from(raw_dest);
-        let existing_bytes = transport.read_file(&remote_path, ctx.use_become, ctx.become_user)?;
-        let existing = existing_bytes
-            .as_ref()
-            .map(|b| String::from_utf8_lossy(b).into_owned());
-        if existing.is_some() && !force {
+        let st = transport.stat_path(&remote_path, false, ctx.use_become, ctx.become_user)?;
+        let is_symlink = st.islnk;
+        let effective_path = if is_symlink && follow {
+            st.link_target
+                .as_deref()
+                .map(|t| {
+                    let tp = Path::new(t);
+                    if tp.is_absolute() {
+                        tp.to_path_buf()
+                    } else {
+                        remote_path
+                            .parent()
+                            .map(|p| p.join(tp))
+                            .unwrap_or_else(|| tp.to_path_buf())
+                    }
+                })
+                .unwrap_or_else(|| remote_path.clone())
+        } else {
+            remote_path.clone()
+        };
+        let existing_bytes =
+            transport.read_file(&effective_path, ctx.use_become, ctx.become_user)?;
+        if (existing_bytes.is_some() || is_symlink) && !force {
             return Ok(out);
         }
-        let content_differs = existing.as_deref() != Some(desired_content);
+        // When `follow == false` and dest is a symlink, replace the symlink with a regular file (matching Ansible).
+        let replace_symlink = is_symlink && !follow;
+        let content_differs = replace_symlink || existing_bytes.as_deref() != Some(desired_bytes);
         if content_differs {
             out.changed = true;
             if ctx.diff_mode {
-                let before = existing.as_deref().unwrap_or("");
-                out.diff = Some(compute_unified_diff(
-                    &format!("before: {raw_dest}"),
-                    before,
-                    &format!("after: {raw_dest}"),
-                    desired_content,
-                ));
+                let before = existing_bytes.as_deref().unwrap_or(b"");
+                out.diff = compute_optional_bytes_diff(raw_dest, before, desired_bytes);
             }
             if !ctx.check_mode {
                 transport.write_file(
-                    &remote_path,
-                    desired_content.as_bytes(),
+                    &effective_path,
+                    desired_bytes,
                     desired_mode,
                     ctx.use_become,
                     ctx.become_user,
                 )?;
             }
         } else if let Some(mode) = desired_mode {
-            if ensure_target_mode(raw_dest, mode, ctx)? {
+            if ensure_target_mode(&effective_path.display().to_string(), mode, ctx)? {
                 out.changed = true;
             }
         }
@@ -932,49 +985,93 @@ fn write_content_idempotent(
     }
 
     let dest = resolve_target_path(raw_dest, ctx.target_root, ctx.base_dir)?;
+    let lmeta = fs::symlink_metadata(&dest).ok();
+    let is_symlink = lmeta.as_ref().is_some_and(|m| m.file_type().is_symlink());
 
-    let existing = if dest.exists() {
+    // Resolve write target: if `follow == true` and dest is a symlink, operate on the symlink's target
+    // while keeping the symlink intact; if `follow == false`, unlink symlink and replace with a regular file.
+    let write_target = if is_symlink && follow {
+        match fs::read_link(&dest) {
+            Ok(link_t) if link_t.is_absolute() => {
+                if let Some(root) = ctx.target_root {
+                    if link_t.starts_with(root) {
+                        link_t
+                    } else {
+                        resolve_target_path(
+                            &link_t.display().to_string(),
+                            ctx.target_root,
+                            ctx.base_dir,
+                        )?
+                    }
+                } else {
+                    link_t
+                }
+            }
+            Ok(link_t) => {
+                let joined = dest.parent().map(|p| p.join(&link_t)).unwrap_or(link_t);
+                if let Some(root) = ctx.target_root {
+                    if let Ok(rel) = joined.strip_prefix(root) {
+                        resolve_target_path(
+                            &rel.display().to_string(),
+                            ctx.target_root,
+                            ctx.base_dir,
+                        )?
+                    } else {
+                        return Err(AnsibleError::module(
+                            "sandbox",
+                            format!("symlink target '{}' escapes sandbox root", joined.display()),
+                        ));
+                    }
+                } else {
+                    joined
+                }
+            }
+            Err(_) => dest.clone(),
+        }
+    } else {
+        dest.clone()
+    };
+
+    let existing_bytes = if write_target.exists() {
         Some(
-            fs::read_to_string(&dest)
-                .map_err(|e| AnsibleError::io(dest.display().to_string(), e))?,
+            fs::read(&write_target)
+                .map_err(|e| AnsibleError::io(write_target.display().to_string(), e))?,
         )
     } else {
         None
     };
 
-    if existing.is_some() && !force {
+    if (existing_bytes.is_some() || is_symlink) && !force {
         return Ok(out);
     }
 
-    let content_differs = existing.as_deref() != Some(desired_content);
+    let replace_symlink = is_symlink && !follow;
+    let content_differs = replace_symlink || existing_bytes.as_deref() != Some(desired_bytes);
     if content_differs {
         out.changed = true;
         if ctx.diff_mode {
-            let before = existing.as_deref().unwrap_or("");
-            let before_lbl = format!("before: {raw_dest}");
-            let after_lbl = format!("after: {raw_dest}");
-            out.diff = Some(compute_unified_diff(
-                &before_lbl,
-                before,
-                &after_lbl,
-                desired_content,
-            ));
+            let before = existing_bytes.as_deref().unwrap_or(b"");
+            out.diff = compute_optional_bytes_diff(raw_dest, before, desired_bytes);
         }
         if !ctx.check_mode {
-            if let Some(parent) = dest.parent() {
+            if replace_symlink {
+                fs::remove_file(&dest)
+                    .map_err(|e| AnsibleError::io(dest.display().to_string(), e))?;
+            }
+            if let Some(parent) = write_target.parent() {
                 if !parent.exists() {
                     fs::create_dir_all(parent)
                         .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
                 }
             }
-            fs::write(&dest, desired_content.as_bytes())
-                .map_err(|e| AnsibleError::io(dest.display().to_string(), e))?;
+            fs::write(&write_target, desired_bytes)
+                .map_err(|e| AnsibleError::io(write_target.display().to_string(), e))?;
         }
     }
 
     if let Some(mode) = desired_mode {
-        if dest.exists() {
-            if apply_mode(&dest, mode, ctx.check_mode)? {
+        if write_target.exists() && (!replace_symlink || !ctx.check_mode) {
+            if apply_mode(&write_target, mode, ctx.check_mode)? {
                 out.changed = true;
             }
         } else if !content_differs {
@@ -1032,11 +1129,10 @@ fn mod_lineinfile(
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
 
-    let mut lines: Vec<String> = if before_text.is_empty() {
-        Vec::new()
-    } else {
-        before_text.lines().map(String::from).collect()
-    };
+    // Preserve exact line endings (matching upstream `lineinfile` `readlines()` semantics)
+    // so an existing line at EOF without trailing `\n` gets normalized when matched, while
+    // an earlier line already ending in `\n` does not trigger a spurious change.
+    let mut lines: Vec<String> = split_lines_keepends(&before_text);
 
     match state.as_str() {
         "present" => {
@@ -1045,31 +1141,46 @@ fn mod_lineinfile(
                     "lineinfile with state=present requires 'line'",
                 ));
             };
+            let desired_with_nl = format!("{desired_line}\n");
 
             if let Some(re) = &compiled_re {
                 // Ansible replaces the LAST line matching `regexp`.
-                if let Some(last_idx) = lines.iter().rposition(|l| re.is_match(l)) {
-                    if lines.get(last_idx).map(String::as_str) != Some(desired_line.as_str()) {
+                if let Some(last_idx) = lines
+                    .iter()
+                    .rposition(|l| re.is_match(strip_line_ending(l)))
+                {
+                    if lines.get(last_idx).map(String::as_str) != Some(desired_with_nl.as_str()) {
                         if let Some(slot) = lines.get_mut(last_idx) {
-                            *slot = desired_line;
+                            *slot = desired_with_nl;
                         }
                         out.changed = true;
                         out.msg = Some("line replaced".to_string());
                     }
                 } else {
-                    insert_line(
+                    insert_line_keepends(
                         &mut lines,
-                        desired_line,
+                        desired_with_nl,
                         insertafter.as_deref(),
                         insertbefore.as_deref(),
                     )?;
                     out.changed = true;
                     out.msg = Some("line added".to_string());
                 }
-            } else if !lines.iter().any(|l| l == &desired_line) {
-                insert_line(
+            } else if let Some(exact_idx) = lines
+                .iter()
+                .rposition(|l| strip_line_ending(l) == desired_line.as_str())
+            {
+                if lines.get(exact_idx).map(String::as_str) != Some(desired_with_nl.as_str()) {
+                    if let Some(slot) = lines.get_mut(exact_idx) {
+                        *slot = desired_with_nl;
+                    }
+                    out.changed = true;
+                    out.msg = Some("line replaced".to_string());
+                }
+            } else {
+                insert_line_keepends(
                     &mut lines,
-                    desired_line,
+                    desired_with_nl,
                     insertafter.as_deref(),
                     insertbefore.as_deref(),
                 )?;
@@ -1080,9 +1191,9 @@ fn mod_lineinfile(
         "absent" => {
             let orig_len = lines.len();
             if let Some(re) = &compiled_re {
-                lines.retain(|l| !re.is_match(l));
+                lines.retain(|l| !re.is_match(strip_line_ending(l)));
             } else if let Some(target_line) = &line {
-                lines.retain(|l| l != target_line);
+                lines.retain(|l| strip_line_ending(l) != target_line.as_str());
             } else {
                 return Ok(ModuleOutput::failed(
                     "lineinfile with state=absent requires 'regexp' or 'line'",
@@ -1101,11 +1212,7 @@ fn mod_lineinfile(
         }
     }
 
-    let after_text = if lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", lines.join("\n"))
-    };
+    let after_text: String = lines.concat();
 
     if out.changed || (!existed && create) {
         out.changed = true;
@@ -1129,33 +1236,60 @@ fn mod_lineinfile(
     Ok(out)
 }
 
-fn insert_line(
+fn split_lines_keepends(s: &str) -> Vec<String> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    s.split_inclusive('\n').map(String::from).collect()
+}
+
+fn strip_line_ending(line: &str) -> &str {
+    line.trim_end_matches(['\r', '\n'])
+}
+
+fn insert_line_keepends(
     lines: &mut Vec<String>,
-    desired: String,
+    desired_with_nl: String,
     insertafter: Option<&str>,
     insertbefore: Option<&str>,
 ) -> Result<(), AnsibleError> {
     if let Some(ib) = insertbefore {
         if ib.eq_ignore_ascii_case("BOF") {
-            lines.insert(0, desired);
+            lines.insert(0, desired_with_nl);
             return Ok(());
         }
         let re = Regex::new(ib)?;
-        if let Some(pos) = lines.iter().rposition(|l| re.is_match(l)) {
-            lines.insert(pos, desired);
+        if let Some(pos) = lines
+            .iter()
+            .rposition(|l| re.is_match(strip_line_ending(l)))
+        {
+            lines.insert(pos, desired_with_nl);
             return Ok(());
         }
     }
     if let Some(ia) = insertafter {
         if !ia.eq_ignore_ascii_case("EOF") {
             let re = Regex::new(ia)?;
-            if let Some(pos) = lines.iter().rposition(|l| re.is_match(l)) {
-                lines.insert(pos + 1, desired);
+            if let Some(pos) = lines
+                .iter()
+                .rposition(|l| re.is_match(strip_line_ending(l)))
+            {
+                if let Some(anchor) = lines.get_mut(pos) {
+                    if !anchor.ends_with('\n') {
+                        anchor.push('\n');
+                    }
+                }
+                lines.insert(pos + 1, desired_with_nl);
                 return Ok(());
             }
         }
     }
-    lines.push(desired);
+    if let Some(last) = lines.last_mut() {
+        if !last.ends_with('\n') {
+            last.push('\n');
+        }
+    }
+    lines.push(desired_with_nl);
     Ok(())
 }
 
@@ -1294,9 +1428,22 @@ fn mod_assert(
         get_str_arg(args, &["success_msg"]).unwrap_or_else(|| "All assertions passed".to_string());
 
     for cond in &conditions {
-        let passed = ctx
+        let passed = match ctx
             .template_engine
-            .eval_when(std::slice::from_ref(cond), ctx.host_vars)?;
+            .eval_when(std::slice::from_ref(cond), ctx.host_vars)
+        {
+            Ok(b) => b,
+            Err(e) => {
+                let mut out = ModuleOutput::failed(format!("{fail_msg}: {e}"));
+                out.data.insert(
+                    "assertion".to_string(),
+                    Value::String(value_to_string(cond)),
+                );
+                out.data
+                    .insert("evaluated_to".to_string(), Value::Bool(false));
+                return Ok(out);
+            }
+        };
         if !passed {
             let mut out = ModuleOutput::failed(fail_msg);
             out.data.insert(
@@ -1644,18 +1791,19 @@ fn mod_blockinfile(
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
 
-    let mut lines: Vec<String> = if before_text.is_empty() {
-        Vec::new()
-    } else {
-        before_text.lines().map(String::from).collect()
-    };
+    let mut lines: Vec<String> = split_lines_keepends(&before_text);
 
     // Locate existing marker block (if any).
-    let existing_begin = lines.iter().position(|l| l == &begin_line);
+    let existing_begin = lines
+        .iter()
+        .position(|l| strip_line_ending(l) == begin_line.as_str());
     let existing_end = existing_begin.and_then(|b| {
         lines
             .get(b + 1..)
-            .and_then(|rest| rest.iter().position(|l| l == &end_line))
+            .and_then(|rest| {
+                rest.iter()
+                    .position(|l| strip_line_ending(l) == end_line.as_str())
+            })
             .map(|rel| b + 1 + rel)
     });
 
@@ -1665,12 +1813,12 @@ fn mod_blockinfile(
         Vec::new()
     } else {
         let mut blk = Vec::new();
-        blk.push(begin_line.clone());
+        blk.push(format!("{begin_line}\n"));
         let trimmed_end = block_text.trim_end_matches('\n');
         for l in trimmed_end.split('\n') {
-            blk.push(l.to_string());
+            blk.push(format!("{l}\n"));
         }
-        blk.push(end_line.clone());
+        blk.push(format!("{end_line}\n"));
         blk
     };
 
@@ -1682,16 +1830,19 @@ fn mod_blockinfile(
             if !effective_absent {
                 let insert_pos =
                     find_block_insert_pos(&lines, insertafter.as_deref(), insertbefore.as_deref())?;
+                if insert_pos > 0 {
+                    if let Some(prev) = lines.get_mut(insert_pos - 1) {
+                        if !prev.ends_with('\n') {
+                            prev.push('\n');
+                        }
+                    }
+                }
                 lines.splice(insert_pos..insert_pos, desired_block_lines);
             }
         }
     }
 
-    let after_text = if lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", lines.join("\n"))
-    };
+    let after_text: String = lines.concat();
 
     if after_text != before_text || (!existed && create && !effective_absent) {
         out.changed = true;
@@ -1730,14 +1881,20 @@ fn find_block_insert_pos(
             return Ok(0);
         }
         let re = Regex::new(ib)?;
-        if let Some(pos) = lines.iter().rposition(|l| re.is_match(l)) {
+        if let Some(pos) = lines
+            .iter()
+            .rposition(|l| re.is_match(strip_line_ending(l)))
+        {
             return Ok(pos);
         }
     }
     if let Some(ia) = insertafter {
         if !ia.eq_ignore_ascii_case("EOF") {
             let re = Regex::new(ia)?;
-            if let Some(pos) = lines.iter().rposition(|l| re.is_match(l)) {
+            if let Some(pos) = lines
+                .iter()
+                .rposition(|l| re.is_match(strip_line_ending(l)))
+            {
                 return Ok(pos + 1);
             }
         }
@@ -2935,9 +3092,9 @@ fn mod_unarchive(
             let esc_src = shell_escape(&remote_archive.display().to_string());
             let esc_dest = shell_escape(&raw_dest);
             let cmd = if raw_src.ends_with(".zip") {
-                format!("unzip -o -q {esc_src} -d {esc_dest}")
+                format!("unzip -o -q -d {esc_dest} -- {esc_src}")
             } else {
-                format!("tar -xf {esc_src} -C {esc_dest}")
+                format!("tar -C {esc_dest} -xf {esc_src}")
             };
             let res = transport.exec_command(&cmd, None, ctx.use_become, ctx.become_user)?;
             if !remote_src {

@@ -216,3 +216,85 @@ fn cli_vault_encrypt_decrypt_view_and_playbook_inline_vault() {
         "api_key=sk_test_12345\n"
     );
 }
+
+#[test]
+fn cli_vault_view_preserves_binary_bytes_and_no_log_redacts_stdout() {
+    let tmp = TempDir::new().expect("tmp");
+    let pw_file = tmp.path().join("vault.pass");
+    let bin_file = tmp.path().join("raw.bin");
+    fs::write(&pw_file, "bin-vault-pass\n").expect("pw");
+    let raw_bytes: Vec<u8> = vec![0x00, 0x01, 0xfe, 0xff, 0x80, 0x89, 0x50, 0x4e, 0x47, 0x0a];
+    fs::write(&bin_file, &raw_bytes).expect("write bin");
+
+    let enc = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["vault", "encrypt", "--vault-password-file"])
+        .arg(&pw_file)
+        .arg(&bin_file)
+        .output()
+        .expect("encrypt");
+    assert!(enc.status.success());
+
+    // `vault view` must emit the exact raw binary bytes without UTF-8 lossy replacement!
+    let view = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["vault", "view", "--vault-password-file"])
+        .arg(&pw_file)
+        .arg(&bin_file)
+        .output()
+        .expect("view");
+    assert!(view.status.success());
+    assert_eq!(view.stdout, raw_bytes);
+
+    // `no_log: true` must prevent secrets from leaking into CLI text stdout, diff, or --json!
+    let inv = tmp.path().join("hosts.ini");
+    let pb = tmp.path().join("secret.yml");
+    let sandbox = TempDir::new().expect("sandbox");
+    let secret = "CLI_SUPER_SECRET_TOKEN_4242";
+    fs::write(&inv, "localhost\n").expect("inv");
+    fs::write(
+        &pb,
+        format!(
+            r#"
+- name: No log CLI test
+  hosts: localhost
+  gather_facts: false
+  vars:
+    tok: "{secret}"
+  tasks:
+    - name: Debug secret
+      debug:
+        msg: "val={{{{ tok }}}}"
+      no_log: true
+    - name: Copy secret
+      copy:
+        content: "SECRET={{{{ tok }}}}\n"
+        dest: /out/s.env
+        mode: "0600"
+      no_log: true
+"#
+        ),
+    )
+    .expect("pb");
+
+    let text_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["playbook", "-i"])
+        .arg(&inv)
+        .arg(&pb)
+        .args(["--diff", "--sandbox"])
+        .arg(sandbox.path())
+        .output()
+        .expect("run text");
+    assert!(text_out.status.success());
+    assert!(!String::from_utf8_lossy(&text_out.stdout).contains(secret));
+    assert!(!String::from_utf8_lossy(&text_out.stderr).contains(secret));
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["playbook", "-i"])
+        .arg(&inv)
+        .arg(&pb)
+        .args(["--diff", "--json", "--sandbox"])
+        .arg(sandbox.path())
+        .output()
+        .expect("run json");
+    assert!(json_out.status.success());
+    assert!(!String::from_utf8_lossy(&json_out.stdout).contains(secret));
+}

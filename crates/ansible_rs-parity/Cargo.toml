@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 ansible_rs-core = { path = "../ansible_rs-core" }
+base64.workspace = true
 clap.workspace = true
 regex.workspace = true
 serde.workspace = true

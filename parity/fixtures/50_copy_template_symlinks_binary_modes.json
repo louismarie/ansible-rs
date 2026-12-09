@@ -1,0 +1,44 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out", "files"],
+  "preseed_files": {
+    "out/real_default.txt": "untouched-copy\n",
+    "out/real_follow.txt": "before-follow\n",
+    "out/real_tmpl.txt": "untouched-tmpl\n",
+    "out/mode_preserve.txt": "old-secret\n",
+    "out/mode_upgrade.txt": "same-body\n"
+  },
+  "preseed_binary_files_b64": {
+    "files/payload.bin": "AAH+/4CJUE5HDQoaCmJpbmFyeQ=="
+  },
+  "preseed_modes": {
+    "out/mode_preserve.txt": "0600",
+    "out/mode_upgrade.txt": "0600"
+  },
+  "preseed_symlinks": {
+    "out/link_copy_default.txt": "/out/real_default.txt",
+    "out/link_copy_follow.txt": "/out/real_follow.txt",
+    "out/link_tmpl_default.txt": "/out/real_tmpl.txt"
+  },
+  "inline_files": {
+    "templates/edge.j2": "host={{ inventory_hostname }} ok=true\n"
+  },
+  "playbook": "- name: Adversarial copy and template on symlinks, binary files, empty files, and modes\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Copy over symlink with default follow=false replaces symlink without touching target\n      copy:\n        content: \"replaced-link\\n\"\n        dest: /out/link_copy_default.txt\n        mode: \"0644\"\n    - name: Copy over symlink with follow=true updates target and preserves symlink\n      copy:\n        content: \"after-follow\\n\"\n        dest: /out/link_copy_follow.txt\n        follow: true\n    - name: Template over symlink with default follow=false replaces symlink without touching target\n      template:\n        src: edge.j2\n        dest: /out/link_tmpl_default.txt\n        mode: \"0644\"\n    - name: Copy non-UTF8 binary file byte-for-byte\n      copy:\n        src: files/payload.bin\n        dest: /out/copied.bin\n        mode: \"0644\"\n    - name: Copy empty file\n      copy:\n        content: \"\"\n        dest: /out/empty.txt\n        mode: \"0644\"\n    - name: Update content of 0600 file without mode preserves 0600\n      copy:\n        content: \"new-secret\\n\"\n        dest: /out/mode_preserve.txt\n    - name: Update mode of 0600 file to 0644 with unchanged content\n      copy:\n        content: \"same-body\\n\"\n        dest: /out/mode_upgrade.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 7, "changed": 7, "failed": 0 }
+  },
+  "expected_files": {
+    "out/real_default.txt": { "exists": true, "content": "untouched-copy\n", "is_symlink": false },
+    "out/link_copy_default.txt": { "exists": true, "content": "replaced-link\n", "is_symlink": false, "mode": "0644" },
+    "out/real_follow.txt": { "exists": true, "content": "after-follow\n", "is_symlink": false },
+    "out/link_copy_follow.txt": { "exists": true, "is_symlink": true },
+    "out/real_tmpl.txt": { "exists": true, "content": "untouched-tmpl\n", "is_symlink": false },
+    "out/link_tmpl_default.txt": { "exists": true, "content": "host=localhost ok=true\n", "is_symlink": false, "mode": "0644" },
+    "out/copied.bin": { "exists": true, "content_b64": "AAH+/4CJUE5HDQoaCmJpbmFyeQ==", "mode": "0644" },
+    "out/empty.txt": { "exists": true, "content": "", "mode": "0644" },
+    "out/mode_preserve.txt": { "exists": true, "content": "new-secret\n", "mode": "0600" },
+    "out/mode_upgrade.txt": { "exists": true, "content": "same-body\n", "mode": "0644" }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

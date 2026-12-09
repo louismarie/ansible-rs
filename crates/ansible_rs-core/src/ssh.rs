@@ -1,5 +1,6 @@
 use crate::error::AnsibleError;
 use crate::modules::sha256_hex;
+use crate::value::split_tokens;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -49,8 +50,18 @@ pub trait Transport: Send + Sync {
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<CommandResult, AnsibleError> {
+        let Some(first) = argv.first() else {
+            return Err(AnsibleError::Ssh("empty argv command".to_string()));
+        };
+        for a in argv {
+            validate_no_nul(a, "argv")?;
+        }
         let escaped: Vec<String> = argv.iter().map(|a| shell_escape(a)).collect();
-        let cmd = format!("exec {}", escaped.join(" "));
+        let cmd = if first.starts_with('-') {
+            format!("exec env -- {}", escaped.join(" "))
+        } else {
+            format!("exec {}", escaped.join(" "))
+        };
         self.exec_command(&cmd, chdir, use_become, become_user)
     }
 
@@ -78,7 +89,9 @@ pub trait Transport: Send + Sync {
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<RemoteStat, AnsibleError> {
-        let escaped = shell_escape(&remote_path.display().to_string());
+        let path_str = remote_path.display().to_string();
+        validate_no_nul(&path_str, "stat_path")?;
+        let escaped = shell_escape(&path_str);
         let want_sum = if get_checksum { "1" } else { "0" };
         // Prefer Python3 when available (100% portable across BusyBox/GNU/BSD); fall back to POSIX sh.
         let py_stat = "\
@@ -116,13 +129,13 @@ if command -v python3 >/dev/null 2>&1; then \
 else \
   if [ ! -e \"$P\" ] && [ ! -L \"$P\" ]; then echo exists=0; exit 0; fi; \
   echo exists=1; \
-  if [ -L \"$P\" ]; then echo islnk=1; echo isdir=0; echo isreg=0; echo \"link_target=$(readlink \"$P\")\"; \
+  if [ -L \"$P\" ]; then echo islnk=1; echo isdir=0; echo isreg=0; printf 'link_target=%s\\n' \"$(readlink -- \"$P\")\"; \
   elif [ -d \"$P\" ]; then echo islnk=0; echo isdir=1; echo isreg=0; \
   elif [ -f \"$P\" ]; then echo islnk=0; echo isdir=0; echo isreg=1; \
     echo \"size=$(wc -c < \"$P\" | tr -d ' ')\"; \
-    if [ \"$CS\" = \"1\" ]; then echo \"checksum=$(sha256sum \"$P\" | awk '{{print $1}}')\"; fi; \
+    if [ \"$CS\" = \"1\" ]; then echo \"checksum=$(sha256sum < \"$P\" | awk '{{print $1}}')\"; fi; \
   else echo islnk=0; echo isdir=0; echo isreg=0; fi; \
-  M=$(stat -c '%a' \"$P\" 2>/dev/null || echo 644); \
+  M=$(stat -c '%a' -- \"$P\" 2>/dev/null || echo 644); \
   printf 'mode=%04d\\n' \"$M\"; \
 fi"
         );
@@ -144,7 +157,9 @@ fi"
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<bool, AnsibleError> {
-        let escaped = shell_escape(&remote_path.display().to_string());
+        let path_str = remote_path.display().to_string();
+        validate_no_nul(&path_str, "path_exists")?;
+        let escaped = shell_escape(&path_str);
         let cmd = format!("if [ -e {escaped} ] || [ -L {escaped} ]; then exit 0; else exit 1; fi");
         let res = self.exec_command(&cmd, None, use_become, become_user)?;
         Ok(res.rc == 0)
@@ -157,8 +172,10 @@ fi"
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
-        let escaped = shell_escape(&remote_path.display().to_string());
-        let cmd = format!("chmod {:04o} {escaped}", mode & 0o7777);
+        let path_str = remote_path.display().to_string();
+        validate_no_nul(&path_str, "set_mode")?;
+        let escaped = shell_escape(&path_str);
+        let cmd = format!("chmod {:04o} -- {escaped}", mode & 0o7777);
         let res = self.exec_command(&cmd, None, use_become, become_user)?;
         if res.rc != 0 {
             return Err(AnsibleError::Ssh(format!(
@@ -178,7 +195,9 @@ fi"
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
-        let escaped = shell_escape(&remote_path.display().to_string());
+        let path_str = remote_path.display().to_string();
+        validate_no_nul(&path_str, "mkdir_all")?;
+        let escaped = shell_escape(&path_str);
         let cmd = match mode {
             Some(m) => {
                 // Apply `mode` to every newly created intermediate directory (matching Ansible `file`).
@@ -202,12 +221,12 @@ for d in reversed(to_mk):
                 format!(
                     "if command -v python3 >/dev/null 2>&1; then \
 python3 -c {escaped_py} {escaped} {:04o}; \
-else mkdir -p {escaped} && chmod {:04o} {escaped}; fi",
+else mkdir -p -- {escaped} && chmod {:04o} -- {escaped}; fi",
                     m & 0o7777,
                     m & 0o7777
                 )
             }
-            None => format!("mkdir -p {escaped}"),
+            None => format!("mkdir -p -- {escaped}"),
         };
         let res = self.exec_command(&cmd, None, use_become, become_user)?;
         if res.rc != 0 {
@@ -227,8 +246,10 @@ else mkdir -p {escaped} && chmod {:04o} {escaped}; fi",
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
-        let escaped = shell_escape(&remote_path.display().to_string());
-        let cmd = format!("rm -rf {escaped}");
+        let path_str = remote_path.display().to_string();
+        validate_no_nul(&path_str, "remove_path")?;
+        let escaped = shell_escape(&path_str);
+        let cmd = format!("rm -rf -- {escaped}");
         let res = self.exec_command(&cmd, None, use_become, become_user)?;
         if res.rc != 0 {
             return Err(AnsibleError::Ssh(format!(
@@ -248,14 +269,18 @@ else mkdir -p {escaped} && chmod {:04o} {escaped}; fi",
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
-        let escaped_src = shell_escape(&src.display().to_string());
-        let escaped_dst = shell_escape(&dst.display().to_string());
+        let src_str = src.display().to_string();
+        let dst_str = dst.display().to_string();
+        validate_no_nul(&src_str, "symlink src")?;
+        validate_no_nul(&dst_str, "symlink dst")?;
+        let escaped_src = shell_escape(&src_str);
+        let escaped_dst = shell_escape(&dst_str);
         let parent_cmd = dst
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| format!("mkdir -p {} && ", shell_escape(&p.display().to_string())))
+            .map(|p| format!("mkdir -p -- {} && ", shell_escape(&p.display().to_string())))
             .unwrap_or_default();
-        let cmd = format!("{parent_cmd}ln -sfn {escaped_src} {escaped_dst}");
+        let cmd = format!("{parent_cmd}ln -sfn -- {escaped_src} {escaped_dst}");
         let res = self.exec_command(&cmd, None, use_become, become_user)?;
         if res.rc != 0 {
             return Err(AnsibleError::Ssh(format!(
@@ -276,16 +301,18 @@ else mkdir -p {escaped} && chmod {:04o} {escaped}; fi",
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
-        let escaped = shell_escape(&remote_path.display().to_string());
+        let path_str = remote_path.display().to_string();
+        validate_no_nul(&path_str, "touch")?;
+        let escaped = shell_escape(&path_str);
         let parent_cmd = remote_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| format!("mkdir -p {} && ", shell_escape(&p.display().to_string())))
+            .map(|p| format!("mkdir -p -- {} && ", shell_escape(&p.display().to_string())))
             .unwrap_or_default();
         let chmod_cmd = mode
-            .map(|m| format!(" && chmod {:04o} {escaped}", m & 0o7777))
+            .map(|m| format!(" && chmod {:04o} -- {escaped}", m & 0o7777))
             .unwrap_or_default();
-        let cmd = format!("{parent_cmd}touch {escaped}{chmod_cmd}");
+        let cmd = format!("{parent_cmd}touch -- {escaped}{chmod_cmd}");
         let res = self.exec_command(&cmd, None, use_become, become_user)?;
         if res.rc != 0 {
             return Err(AnsibleError::Ssh(format!(
@@ -338,7 +365,7 @@ impl Transport for LocalTransport {
             if let Some(user) = become_user {
                 c.arg("-u").arg(user);
             }
-            c.arg("sh").arg("-c").arg(cmd);
+            c.arg("--").arg("sh").arg("-c").arg(cmd);
             c
         } else {
             let mut c = Command::new("sh");
@@ -449,7 +476,19 @@ impl SshConfig {
         let mut extra_args: Vec<String> = Vec::new();
         for key in ["ansible_ssh_common_args", "ansible_ssh_extra_args"] {
             if let Some(s) = vars.get(key).and_then(|v| v.as_str()) {
-                extra_args.extend(s.split_whitespace().map(String::from));
+                for tok in split_tokens(s) {
+                    let unquoted = if tok.len() >= 2
+                        && ((tok.starts_with('\'') && tok.ends_with('\''))
+                            || (tok.starts_with('"') && tok.ends_with('"')))
+                    {
+                        tok[1..tok.len() - 1].to_string()
+                    } else {
+                        tok
+                    };
+                    if !unquoted.is_empty() {
+                        extra_args.push(unquoted);
+                    }
+                }
             }
         }
 
@@ -497,6 +536,7 @@ impl SshConfig {
             Some(u) => format!("{u}@{}", self.host),
             None => self.host.clone(),
         };
+        args.push("--".to_string());
         args.push(target);
         args.push(remote_cmd.to_string());
         args
@@ -524,6 +564,7 @@ impl SshConfig {
             Some(u) => format!("{u}@{}", self.host),
             None => self.host.clone(),
         };
+        args.push("--".to_string());
         args.push(target);
         args
     }
@@ -552,7 +593,11 @@ impl SshTransport {
         become_user: Option<&str>,
     ) -> String {
         let inner = match chdir {
-            Some(dir) => format!("cd {} && {}", shell_escape(&dir.display().to_string()), cmd),
+            Some(dir) => format!(
+                "cd -- {} && {}",
+                shell_escape(&dir.display().to_string()),
+                cmd
+            ),
             None => cmd.to_string(),
         };
         if use_become {
@@ -567,40 +612,55 @@ impl SshTransport {
     }
 
     /// Build an atomic inline base64 file write command suitable for remote SSH execution.
+    /// Applies explicit `mode` on the temp file BEFORE `mv -f --` (avoiding TOCTOU permission leaks),
+    /// or preserves existing file mode when `mode` is `None`.
     pub fn build_base64_write_command(
         remote_path: &Path,
         content: &[u8],
         mode: Option<u32>,
     ) -> String {
         let b64 = BASE64_STD.encode(content);
-        let escaped_path = shell_escape(&remote_path.display().to_string());
+        let raw_path = remote_path.display().to_string();
+        let tmp_path = format!("{raw_path}.ansible_rs_tmp");
+        let escaped_path = shell_escape(&raw_path);
+        let escaped_tmp = shell_escape(&tmp_path);
         let parent_cmd = remote_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| format!("mkdir -p {} && ", shell_escape(&p.display().to_string())))
+            .map(|p| format!("mkdir -p -- {} && ", shell_escape(&p.display().to_string())))
             .unwrap_or_default();
-        let chmod_cmd = mode
-            .map(|m| format!(" && chmod {:04o} {escaped_path}", m & 0o7777))
-            .unwrap_or_default();
+        let mode_cmd = match mode {
+            Some(m) => format!("chmod {:04o} -- {escaped_tmp}", m & 0o7777),
+            None => format!(
+                "(if [ -e {escaped_path} ] && [ ! -L {escaped_path} ]; then _m=$(stat -c '%a' -- {escaped_path} 2>/dev/null); if [ -n \"$_m\" ]; then chmod \"$_m\" -- {escaped_tmp}; else chmod 0644 -- {escaped_tmp}; fi; else chmod 0644 -- {escaped_tmp}; fi)"
+            ),
+        };
         format!(
-            "{parent_cmd}printf '%s' '{}' | base64 -d > {escaped_path}.ansible_rs_tmp && mv -f {escaped_path}.ansible_rs_tmp {escaped_path}{chmod_cmd}",
+            "{parent_cmd}(umask 077; printf '%s' '{}' | base64 -d > {escaped_tmp}) && {mode_cmd} && mv -f -- {escaped_tmp} {escaped_path}",
             b64
         )
     }
 
     /// Build an atomic stdin-piped base64 write command (handles arbitrarily large payloads without ARG_MAX limits).
+    /// Applies explicit `mode` (or preserves existing file mode) on the temp file BEFORE atomic rename.
     pub fn build_stdin_write_command(remote_path: &Path, mode: Option<u32>) -> String {
-        let escaped_path = shell_escape(&remote_path.display().to_string());
+        let raw_path = remote_path.display().to_string();
+        let tmp_path = format!("{raw_path}.ansible_rs_tmp");
+        let escaped_path = shell_escape(&raw_path);
+        let escaped_tmp = shell_escape(&tmp_path);
         let parent_cmd = remote_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| format!("mkdir -p {} && ", shell_escape(&p.display().to_string())))
+            .map(|p| format!("mkdir -p -- {} && ", shell_escape(&p.display().to_string())))
             .unwrap_or_default();
-        let chmod_cmd = mode
-            .map(|m| format!(" && chmod {:04o} {escaped_path}", m & 0o7777))
-            .unwrap_or_default();
+        let mode_cmd = match mode {
+            Some(m) => format!("chmod {:04o} -- {escaped_tmp}", m & 0o7777),
+            None => format!(
+                "(if [ -e {escaped_path} ] && [ ! -L {escaped_path} ]; then _m=$(stat -c '%a' -- {escaped_path} 2>/dev/null); if [ -n \"$_m\" ]; then chmod \"$_m\" -- {escaped_tmp}; else chmod 0644 -- {escaped_tmp}; fi; else chmod 0644 -- {escaped_tmp}; fi)"
+            ),
+        };
         format!(
-            "{parent_cmd}base64 -d > {escaped_path}.ansible_rs_tmp && mv -f {escaped_path}.ansible_rs_tmp {escaped_path}{chmod_cmd}"
+            "{parent_cmd}(umask 077; base64 -d > {escaped_tmp}) && {mode_cmd} && mv -f -- {escaped_tmp} {escaped_path}"
         )
     }
 
@@ -662,6 +722,7 @@ impl SshTransport {
                 &format!("ControlPath={}", self.config.control_path.display()),
                 "-p",
                 &self.config.port.to_string(),
+                "--",
                 &target,
             ])
             .stdout(Stdio::null())
@@ -705,6 +766,7 @@ impl Transport for SshTransport {
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
+        validate_no_nul(&remote_path.display().to_string(), "write_file")?;
         let b64 = BASE64_STD.encode(content);
         let script = Self::build_stdin_write_command(remote_path, mode);
         let res =
@@ -726,8 +788,10 @@ impl Transport for SshTransport {
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<Option<Vec<u8>>, AnsibleError> {
-        let escaped = shell_escape(&remote_path.display().to_string());
-        let cmd = format!("if [ -f {escaped} ]; then base64 {escaped}; else exit 44; fi");
+        let path_str = remote_path.display().to_string();
+        validate_no_nul(&path_str, "read_file")?;
+        let escaped = shell_escape(&path_str);
+        let cmd = format!("if [ -f {escaped} ]; then base64 < {escaped}; else exit 44; fi");
         let res = self.exec_command(&cmd, None, use_become, become_user)?;
         if res.rc == 44 {
             return Ok(None);
@@ -746,6 +810,16 @@ impl Transport for SshTransport {
             .map_err(|e| AnsibleError::Ssh(format!("invalid base64 from remote host: {e}")))?;
         Ok(Some(bytes))
     }
+}
+
+/// Reject embedded NUL bytes before handing paths or arguments to POSIX shell / exec.
+fn validate_no_nul(s: &str, context: &str) -> Result<(), AnsibleError> {
+    if s.contains('\0') {
+        return Err(AnsibleError::Ssh(format!(
+            "invalid NUL byte in SSH {context}"
+        )));
+    }
+    Ok(())
 }
 
 /// POSIX single-quote shell escaping (safe against arbitrary special characters).
@@ -862,8 +936,18 @@ impl Transport for MockSshTransport {
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<CommandResult, AnsibleError> {
+        let Some(first) = argv.first() else {
+            return Err(AnsibleError::Ssh("empty argv command".to_string()));
+        };
+        for a in argv {
+            validate_no_nul(a, "argv")?;
+        }
         let escaped: Vec<String> = argv.iter().map(|a| shell_escape(a)).collect();
-        let cmd = format!("exec {}", escaped.join(" "));
+        let cmd = if first.starts_with('-') {
+            format!("exec env -- {}", escaped.join(" "))
+        } else {
+            format!("exec {}", escaped.join(" "))
+        };
         let wrapped = SshTransport::wrap_remote_command(&cmd, chdir, use_become, become_user);
         self.record(wrapped);
         let stdout = if argv.first().map(String::as_str) == Some("echo") {
@@ -890,11 +974,18 @@ impl Transport for MockSshTransport {
         let wrapped = SshTransport::wrap_remote_command(&cmd, None, use_become, become_user);
         self.record(wrapped);
         self.record_ancestors(remote_path);
+        if let Ok(mut symlinks) = self.symlinks.lock() {
+            symlinks.remove(remote_path);
+        }
         if let Ok(mut files) = self.files.lock() {
             files.insert(remote_path.to_path_buf(), content.to_vec());
         }
         if let Ok(mut modes) = self.modes.lock() {
-            modes.insert(remote_path.to_path_buf(), mode.unwrap_or(0o644) & 0o7777);
+            if let Some(m) = mode {
+                modes.insert(remote_path.to_path_buf(), m & 0o7777);
+            } else {
+                modes.entry(remote_path.to_path_buf()).or_insert(0o644);
+            }
         }
         Ok(())
     }
@@ -993,7 +1084,7 @@ impl Transport for MockSshTransport {
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
         let cmd = format!(
-            "chmod {:04o} {}",
+            "chmod {:04o} -- {}",
             mode & 0o7777,
             shell_escape(&remote_path.display().to_string())
         );
@@ -1017,7 +1108,7 @@ impl Transport for MockSshTransport {
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
         let cmd = format!(
-            "mkdir -p {}",
+            "mkdir -p -- {}",
             shell_escape(&remote_path.display().to_string())
         );
         self.record(SshTransport::wrap_remote_command(
@@ -1063,7 +1154,7 @@ impl Transport for MockSshTransport {
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
         let cmd = format!(
-            "rm -rf {}",
+            "rm -rf -- {}",
             shell_escape(&remote_path.display().to_string())
         );
         self.record(SshTransport::wrap_remote_command(
@@ -1095,7 +1186,7 @@ impl Transport for MockSshTransport {
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
         let cmd = format!(
-            "ln -sfn {} {}",
+            "ln -sfn -- {} {}",
             shell_escape(&src.display().to_string()),
             shell_escape(&dst.display().to_string())
         );
@@ -1122,7 +1213,10 @@ impl Transport for MockSshTransport {
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
-        let cmd = format!("touch {}", shell_escape(&remote_path.display().to_string()));
+        let cmd = format!(
+            "touch -- {}",
+            shell_escape(&remote_path.display().to_string())
+        );
         self.record(SshTransport::wrap_remote_command(
             &cmd,
             None,

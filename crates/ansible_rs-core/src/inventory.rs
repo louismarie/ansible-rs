@@ -275,8 +275,8 @@ impl Inventory {
     /// 3. Inventory host vars
     /// 4. Play vars & `vars_files`
     /// 5. Role vars (`roles/<r>/vars/main.yml`)
-    /// 6. Host facts (`gather_facts` / `set_fact` / `register`)
-    /// 7. Role params & Task/Block/Include vars
+    /// 6. Task/Block/Include vars
+    /// 7. Host facts (`set_fact` / `register` / `include_vars`)
     /// 8. Extra vars (`-e`) — highest
     ///
     /// Plus magic variables (`inventory_hostname`, `inventory_hostname_short`, `group_names`, `groups`).
@@ -302,10 +302,10 @@ impl Inventory {
         for (k, v) in role_vars {
             vars.insert(k.clone(), v.clone());
         }
-        for (k, v) in host_facts {
+        for (k, v) in task_vars {
             vars.insert(k.clone(), v.clone());
         }
-        for (k, v) in task_vars {
+        for (k, v) in host_facts {
             vars.insert(k.clone(), v.clone());
         }
         for (k, v) in extra_vars {

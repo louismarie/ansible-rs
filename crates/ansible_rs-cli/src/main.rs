@@ -9,6 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -331,7 +332,9 @@ fn handle_vault(args: VaultArgs) -> Result<(), Box<dyn std::error::Error>> {
             let pw = read_vault_password_file(&vault_password_file)?;
             let vault_text = fs::read_to_string(&file)?;
             let plaintext = decrypt_bytes(&vault_text, &pw)?;
-            print!("{}", String::from_utf8_lossy(&plaintext));
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&plaintext)?;
+            stdout.flush()?;
             Ok(())
         }
     }
@@ -401,20 +404,27 @@ fn print_ansible_output(report: &PlaybookReport) {
 }
 
 fn print_task_record(rec: &TaskRecord) {
-    if let Some(diff) = &rec.diff {
-        print!("{diff}");
+    if !rec.no_log {
+        if let Some(diff) = &rec.diff {
+            print!("{diff}");
+        }
     }
     if !rec.item_results.is_empty() {
         for item in &rec.item_results {
-            if let Some(d) = &item.diff {
-                print!("{d}");
+            if !rec.no_log {
+                if let Some(d) = &item.diff {
+                    print!("{d}");
+                }
             }
             let label = status_label(item.status);
-            let display_item = item
-                .label
-                .as_deref()
-                .map(String::from)
-                .unwrap_or_else(|| item.item.to_string());
+            let display_item = if rec.no_log {
+                "(censored due to no_log)".to_string()
+            } else {
+                item.label
+                    .as_deref()
+                    .map(String::from)
+                    .unwrap_or_else(|| item.item.to_string())
+            };
             println!("{label}: [{}] => (item={display_item})", rec.host);
         }
         if rec.ignored {
@@ -424,9 +434,20 @@ fn print_task_record(rec: &TaskRecord) {
     }
 
     let label = status_label(rec.status);
-    match &rec.msg {
-        Some(msg) => println!("{label}: [{}] => {{\"msg\": {:?}}}", rec.host, msg),
-        None => println!("{label}: [{}]", rec.host),
+    if rec.no_log {
+        if rec.failed {
+            println!(
+                "{label}: [{}] => {{\"censored\": \"the output has been hidden due to the fact that 'no_log: true' was specified for this result\"}}",
+                rec.host
+            );
+        } else {
+            println!("{label}: [{}]", rec.host);
+        }
+    } else {
+        match &rec.msg {
+            Some(msg) => println!("{label}: [{}] => {{\"msg\": {:?}}}", rec.host, msg),
+            None => println!("{label}: [{}]", rec.host),
+        }
     }
     if rec.ignored {
         println!("...ignoring");

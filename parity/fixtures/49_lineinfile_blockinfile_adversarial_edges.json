@@ -1,0 +1,36 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["etc"],
+  "preseed_files": {
+    "etc/no_nl_first.txt": "alpha\nbeta",
+    "etc/no_nl_last.txt": "alpha\nbeta",
+    "etc/no_nl_append.txt": "alpha\nbeta",
+    "etc/regex_special.conf": "[section]\nkey[0].val+(a|b)=old\nfooter=1\n",
+    "etc/blk_edge.conf": "header=1\nanchor=here\ntail=2"
+  },
+  "playbook": "- name: Adversarial lineinfile and blockinfile edge cases\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Matching non-last line on file without trailing newline is unchanged\n      lineinfile:\n        path: /etc/no_nl_first.txt\n        line: \"alpha\"\n    - name: Matching last line without trailing newline normalizes trailing newline\n      lineinfile:\n        path: /etc/no_nl_last.txt\n        line: \"beta\"\n    - name: Appending line to file without trailing newline inserts newline cleanly\n      lineinfile:\n        path: /etc/no_nl_append.txt\n        line: \"gamma\"\n    - name: Replace line with regex metacharacters and insertbefore BOF\n      lineinfile:\n        path: /etc/regex_special.conf\n        regexp: '^key\\[0\\]\\.val\\+\\(a\\|b\\)='\n        line: \"key[0].val+(a|b)=new\"\n    - name: Insert header at BOF\n      lineinfile:\n        path: /etc/regex_special.conf\n        insertbefore: BOF\n        line: \"# top\"\n    - name: Insert line after anchor regex\n      lineinfile:\n        path: /etc/regex_special.conf\n        insertafter: '^key\\[0\\]'\n        line: \"after_key=yes\"\n    - name: lineinfile create=true on missing parent directory\n      lineinfile:\n        path: /etc/new_sub/deep/created.env\n        line: \"CREATED=1\"\n        create: true\n        mode: \"0644\"\n    - name: blockinfile insertafter on file without trailing newline\n      blockinfile:\n        path: /etc/blk_edge.conf\n        insertafter: '^anchor='\n        marker: \"# {mark} CUSTOM EDGE\"\n        block: |\n          edge_k1=v1\n          edge_k2=v2\n    - name: blockinfile create=true on missing parent directory\n      blockinfile:\n        path: /etc/new_blk/sub/managed.conf\n        create: true\n        mode: \"0644\"\n        block: |\n          managed=true\n",
+  "expected_recap": {
+    "localhost": { "ok": 9, "changed": 8, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/no_nl_first.txt": { "exists": true, "content": "alpha\nbeta" },
+    "etc/no_nl_last.txt": { "exists": true, "content": "alpha\nbeta\n" },
+    "etc/no_nl_append.txt": { "exists": true, "content": "alpha\nbeta\ngamma\n" },
+    "etc/regex_special.conf": {
+      "exists": true,
+      "content": "# top\n[section]\nkey[0].val+(a|b)=new\nafter_key=yes\nfooter=1\n"
+    },
+    "etc/new_sub/deep/created.env": { "exists": true, "content": "CREATED=1\n", "mode": "0644" },
+    "etc/blk_edge.conf": {
+      "exists": true,
+      "content": "header=1\nanchor=here\n# BEGIN CUSTOM EDGE\nedge_k1=v1\nedge_k2=v2\n# END CUSTOM EDGE\ntail=2"
+    },
+    "etc/new_blk/sub/managed.conf": {
+      "exists": true,
+      "content": "# BEGIN ANSIBLE MANAGED BLOCK\nmanaged=true\n# END ANSIBLE MANAGED BLOCK\n",
+      "mode": "0644"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

@@ -1,0 +1,26 @@
+{
+  "inventory": "[all:vars]\nv_all=from_all\nv_grp=from_all\nv_host=from_all\nv_play=from_all\nv_rvars=from_all\nv_tvars=from_all\nv_fact=from_all\nv_extra=from_all\n\n[web]\nlocalhost v_host=from_host v_play=from_host v_rvars=from_host v_tvars=from_host v_fact=from_host v_extra=from_host\n\n[web:vars]\nv_grp=from_grp\nv_host=from_grp\nv_play=from_grp\nv_rvars=from_grp\nv_tvars=from_grp\nv_fact=from_grp\nv_extra=from_grp\n",
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "roles/prec/defaults/main.yml": "v_def: from_rdef\nv_all: from_rdef\nv_grp: from_rdef\nv_host: from_rdef\nv_play: from_rdef\nv_rvars: from_rdef\nv_tvars: from_rdef\nv_fact: from_rdef\nv_extra: from_rdef\n",
+    "roles/prec/vars/main.yml": "v_rvars: from_rvars\nv_tvars: from_rvars\nv_fact: from_rvars\nv_extra: from_rvars\n",
+    "roles/prec/tasks/main.yml": "- name: Set facts trying to override vars and extra_vars\n  set_fact:\n    v_fact: from_set_fact\n    v_extra: from_set_fact\n- name: Looped set_fact still cannot beat extra_vars\n  set_fact:\n    v_extra: \"from_loop_{{ item }}\"\n    v_loop_fact: \"loop_{{ item }}\"\n  loop:\n    - one\n    - two\n- name: Write resolved precedence report with task vars\n  copy:\n    content: \"def={{ v_def }}\\nall={{ v_all }}\\ngrp={{ v_grp }}\\nhost={{ v_host }}\\nplay={{ v_play }}\\nrvars={{ v_rvars }}\\ntvars={{ v_tvars }}\\nfact={{ v_fact }}\\nloop_fact={{ v_loop_fact }}\\nextra={{ v_extra }}\\n\"\n    dest: /out/precedence.txt\n    mode: \"0644\"\n  vars:\n    v_tvars: from_tvars\n    v_fact: from_tvars\n    v_extra: from_tvars\n"
+  },
+  "playbook": "- name: Full Ansible variable precedence audit (set_fact vs task vars vs extra_vars)\n  hosts: web\n  gather_facts: false\n  vars:\n    v_play: from_play\n    v_rvars: from_play\n    v_tvars: from_play\n    v_fact: from_play\n    v_extra: from_play\n  roles:\n    - prec\n",
+  "options": {
+    "extra_vars": {
+      "v_extra": "from_extra"
+    }
+  },
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "out/precedence.txt": {
+      "exists": true,
+      "content": "def=from_rdef\nall=from_all\ngrp=from_grp\nhost=from_host\nplay=from_play\nrvars=from_rvars\ntvars=from_tvars\nfact=from_set_fact\nloop_fact=loop_two\nextra=from_extra\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

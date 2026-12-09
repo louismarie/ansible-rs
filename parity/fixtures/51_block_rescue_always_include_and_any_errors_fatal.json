@@ -1,0 +1,32 @@
+{
+  "inventory": "[cluster]\nh1\nh2\n",
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "nested_block.yml": "- name: Nested block inside include_tasks\n  block:\n    - name: Command with conditional failed_when on h1\n      command: echo \"ERR_42\"\n      register: cmd_out\n      changed_when: false\n      failed_when: \"'ERR_42' in cmd_out.stdout and inventory_hostname == 'h1'\"\n    - name: Block body succeeds on h2 only\n      copy:\n        content: \"block_ok={{ inventory_hostname }}\\n\"\n        dest: \"/out/block_{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n  rescue:\n    - name: Rescue captures failed task and command stdout on h1\n      copy:\n        content: \"rescued={{ ansible_failed_task.name }}|rc={{ ansible_failed_result.rc }}|out={{ ansible_failed_result.stdout }}\\n\"\n        dest: \"/out/rescue_{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n  always:\n    - name: Always runs on both hosts\n      copy:\n        content: \"always={{ inventory_hostname }}\\n\"\n        dest: \"/out/always_{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n"
+  },
+  "playbook": "- name: Play 1 — block/rescue/always nested in include_tasks with failed_when\n  hosts: cluster\n  gather_facts: false\n  tasks:\n    - include_tasks: nested_block.yml\n    - name: Post-include task runs on both hosts after rescue\n      copy:\n        content: \"post1={{ inventory_hostname }}\\n\"\n        dest: \"/out/post1_{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n\n- name: Play 2 — any_errors_fatal aborts remaining hosts after unrescued failure\n  hosts: cluster\n  gather_facts: false\n  any_errors_fatal: true\n  tasks:\n    - name: Fail h1 only under any_errors_fatal\n      command: echo \"fatal_h1\"\n      changed_when: false\n      failed_when: \"inventory_hostname == 'h1'\"\n    - name: Must not execute on h2 after any_errors_fatal\n      copy:\n        content: \"SHOULD_NOT_EXIST\\n\"\n        dest: \"/out/aborted_{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n",
+  "options": {
+    "allow_commands": true
+  },
+  "expect_nonzero_exit": true,
+  "expected_recap": {
+    "h1": { "ok": 3, "changed": 3, "failed": 1, "rescued": 1 },
+    "h2": { "ok": 5, "changed": 3, "failed": 0, "rescued": 0 }
+  },
+  "expected_files": {
+    "out/block_h1.txt": { "exists": false },
+    "out/block_h2.txt": { "exists": true, "content": "block_ok=h2\n", "mode": "0644" },
+    "out/rescue_h1.txt": {
+      "exists": true,
+      "content": "rescued=Command with conditional failed_when on h1|rc=0|out=ERR_42\n",
+      "mode": "0644"
+    },
+    "out/rescue_h2.txt": { "exists": false },
+    "out/always_h1.txt": { "exists": true, "content": "always=h1\n", "mode": "0644" },
+    "out/always_h2.txt": { "exists": true, "content": "always=h2\n", "mode": "0644" },
+    "out/post1_h1.txt": { "exists": true, "content": "post1=h1\n", "mode": "0644" },
+    "out/post1_h2.txt": { "exists": true, "content": "post1=h2\n", "mode": "0644" },
+    "out/aborted_h1.txt": { "exists": false },
+    "out/aborted_h2.txt": { "exists": false }
+  }
+}

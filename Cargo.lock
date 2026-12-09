@@ -60,6 +60,7 @@ name = "ansible_rs-parity"
 version = "0.3.0"
 dependencies = [
  "ansible_rs-core",
+ "base64",
  "clap",
  "regex",
  "serde",

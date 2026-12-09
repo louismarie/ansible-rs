@@ -272,6 +272,48 @@
       "category": "scale",
       "description": "1,000-host multi-tier fleet inventory + Jinja2 template/filter evaluation benchmark vs Python ansible-core",
       "fixture": "fixtures/45_stress_1000_hosts_template_fleet.json"
+    },
+    {
+      "id": "46_no_log_vault_secret_redaction",
+      "category": "vault",
+      "description": "no_log: true redaction of decrypted !vault secrets across debug, loop, set_fact, copy/template --diff, reports, and CLI stdout",
+      "fixture": "fixtures/46_no_log_vault_secret_redaction.json"
+    },
+    {
+      "id": "47_variable_precedence_set_fact_and_extra_vars",
+      "category": "precedence",
+      "description": "Full 10-layer Ansible precedence audit verifying role/defaults < group_vars < host_vars < play vars < role/vars < task vars < set_fact < extra_vars (-e)",
+      "fixture": "fixtures/47_variable_precedence_set_fact_and_extra_vars.json"
+    },
+    {
+      "id": "48_when_truthiness_and_defined_semantics",
+      "category": "playbook",
+      "description": "when: strict boolean conditional rejection, undefined variable handling, is defined / is not defined, | bool, is truthy, and convert_bool parity",
+      "fixture": "fixtures/48_when_truthiness_and_defined_semantics.json"
+    },
+    {
+      "id": "49_lineinfile_blockinfile_adversarial_edges",
+      "category": "modules",
+      "description": "lineinfile & blockinfile EOF without trailing newline, regex special chars, BOF/insertafter, create=true on missing parents, --check --diff, and idempotency",
+      "fixture": "fixtures/49_lineinfile_blockinfile_adversarial_edges.json"
+    },
+    {
+      "id": "50_copy_template_symlinks_binary_modes",
+      "category": "modules",
+      "description": "copy & template symlink replacement (follow=false vs follow=true), non-UTF-8 binary files, empty files, 0600 mode preservation & 0644 upgrade, --check --diff",
+      "fixture": "fixtures/50_copy_template_symlinks_binary_modes.json"
+    },
+    {
+      "id": "51_block_rescue_always_include_and_any_errors_fatal",
+      "category": "playbook",
+      "description": "block/rescue/always nested inside include_tasks with failed_when, ansible_failed_result data propagation, and any_errors_fatal play abort",
+      "fixture": "fixtures/51_block_rescue_always_include_and_any_errors_fatal.json"
+    },
+    {
+      "id": "52_ssh_adversarial_quoting_and_filenames",
+      "category": "ssh",
+      "description": "Adversarial SSH shell quoting safety (quotes, $(), backticks, spaces, leading dashes -rf, UTF-8) verified live over Docker OpenSSH against ansible-core",
+      "fixture": "fixtures/52_ssh_adversarial_quoting_and_filenames.json"
     }
   ]
 }

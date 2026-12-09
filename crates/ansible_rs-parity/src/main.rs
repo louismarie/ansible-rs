@@ -5,6 +5,8 @@ use ansible_rs_core::{
     parse_playbook_with_vault, parse_yaml_inventory_with_vault, run_playbook, HostRecap, Inventory,
     MockSshTransport, PlaybookReport, RunOptions, TaskStatus, TemplateEngine,
 };
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -144,6 +146,7 @@ struct ExpectedTaskCheck {
 struct ExpectedFileCheck {
     exists: bool,
     content: Option<String>,
+    content_b64: Option<String>,
     #[serde(default)]
     contains: Vec<String>,
     mode: Option<String>,
@@ -191,7 +194,19 @@ struct FixtureSpec {
     #[serde(default)]
     preseed_files: BTreeMap<String, String>,
     #[serde(default)]
+    preseed_binary_files_b64: BTreeMap<String, String>,
+    #[serde(default)]
+    preseed_modes: BTreeMap<String, String>,
+    #[serde(default)]
+    preseed_symlinks: BTreeMap<String, String>,
+    #[serde(default)]
     preseed_archives: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    forbidden_in_report_and_stdout: Vec<String>,
+    #[serde(default)]
+    expected_mock_ssh_files: Vec<String>,
+    #[serde(default)]
+    expect_nonzero_exit: bool,
     #[serde(default)]
     env_vars: BTreeMap<String, String>,
     #[serde(default)]
@@ -814,7 +829,15 @@ fn eval_fixture(
     if let Some(pb_yaml) = &playbook_text_opt {
         let playbook = parse_playbook_with_vault(pb_yaml, vault_pw)?;
         let tmp = TempDir::new()?;
-        seed_sandbox(tmp.path(), &spec.preseed_dirs, &spec.preseed_files)?;
+        seed_sandbox(
+            tmp.path(),
+            &spec.preseed_dirs,
+            &spec.preseed_files,
+            &spec.preseed_binary_files_b64,
+            &spec.preseed_modes,
+            &spec.preseed_symlinks,
+            false,
+        )?;
         seed_archives(tmp.path(), &spec.preseed_archives)?;
 
         let mut extra_vars = spec.options.extra_vars.clone();
@@ -857,9 +880,18 @@ fn eval_fixture(
                 "check-mode run predicted 0 changes on un-converged sandbox".to_string()
             });
             let any_diff = check_report.tasks.iter().any(|t| t.diff.is_some());
-            c.check(any_diff, || {
-                "check+diff mode produced no unified diff".to_string()
-            });
+            if spec.forbidden_in_report_and_stdout.is_empty() {
+                c.check(any_diff, || {
+                    "check+diff mode produced no unified diff".to_string()
+                });
+            } else {
+                let check_json = serde_json::to_string(&check_report).unwrap_or_default();
+                for secret in &spec.forbidden_in_report_and_stdout {
+                    c.check(!check_json.contains(secret), || {
+                        format!("secret {secret:?} leaked into --check --diff report!")
+                    });
+                }
+            }
             c.check(before_snapshot == after_snapshot, || {
                 "check-mode mutated the target filesystem!".to_string()
             });
@@ -874,6 +906,14 @@ fn eval_fixture(
         rust_ms = Some(elapsed_rs_ms);
 
         verify_playbook_report(&report, spec, &mut c);
+        if !spec.forbidden_in_report_and_stdout.is_empty() {
+            let report_json = serde_json::to_string(&report).unwrap_or_default();
+            for secret in &spec.forbidden_in_report_and_stdout {
+                c.check(!report_json.contains(secret), || {
+                    format!("secret {secret:?} leaked into PlaybookReport JSON!")
+                });
+            }
+        }
         verify_sandbox_files(tmp.path(), &spec.expected_files, &mut c)?;
         if let Some(scale) = &spec.benchmark_scale {
             let expected_total_tasks = scale.hosts * scale.tasks;
@@ -1190,7 +1230,15 @@ fn run_live_playbook_oracle(
     };
 
     // Preseed sandbox
-    seed_sandbox(py_sandbox.path(), &spec.preseed_dirs, &spec.preseed_files)?;
+    seed_sandbox(
+        py_sandbox.path(),
+        &spec.preseed_dirs,
+        &spec.preseed_files,
+        &spec.preseed_binary_files_b64,
+        &spec.preseed_modes,
+        &spec.preseed_symlinks,
+        true,
+    )?;
     seed_archives(py_sandbox.path(), &spec.preseed_archives)?;
     for archive_rel in spec.preseed_archives.keys() {
         let cleaned = archive_rel.trim_start_matches('/');
@@ -1221,10 +1269,18 @@ fn run_live_playbook_oracle(
                 )
             });
         }
-        c.check(
-            stdout_check.contains("--- before:") || stdout_check.contains("@@"),
-            || "live oracle --check --diff emitted no unified diff".to_string(),
-        );
+        if spec.forbidden_in_report_and_stdout.is_empty() {
+            c.check(
+                stdout_check.contains("--- before:") || stdout_check.contains("@@"),
+                || "live oracle --check --diff emitted no unified diff".to_string(),
+            );
+        } else {
+            for secret in &spec.forbidden_in_report_and_stdout {
+                c.check(!stdout_check.contains(secret), || {
+                    format!("live oracle --check --diff leaked secret {secret:?}")
+                });
+            }
+        }
     }
 
     // 2. Primary Run 1 on upstream `ansible-playbook`
@@ -1234,12 +1290,24 @@ fn run_live_playbook_oracle(
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
 
-    c.check(out1.status.success(), || {
-        format!(
-            "live oracle ansible-playbook failed (rc={:?}):\nstdout:\n{stdout1}\nstderr:\n{stderr1}",
-            out1.status.code()
-        )
-    });
+    if spec.expect_nonzero_exit {
+        c.check(!out1.status.success(), || {
+            format!("live oracle expected non-zero exit, got success:\n{stdout1}")
+        });
+    } else {
+        c.check(out1.status.success(), || {
+            format!(
+                "live oracle ansible-playbook failed (rc={:?}):\nstdout:\n{stdout1}\nstderr:\n{stderr1}",
+                out1.status.code()
+            )
+        });
+    }
+    for secret in &spec.forbidden_in_report_and_stdout {
+        c.check(
+            !stdout1.contains(secret) && !stderr1.contains(secret),
+            || format!("live oracle leaked secret {secret:?} into stdout/stderr"),
+        );
+    }
 
     let py_recap1 = parse_ansible_recap(&stdout1);
     if !spec.skip_live_oracle_recap {
@@ -1312,7 +1380,24 @@ fn run_live_playbook_oracle(
     let rust_cli_ms = if let Some(rs_bin) = find_ansible_rs_binary() {
         let rs_work = TempDir::new()?;
         let rs_sandbox = TempDir::new()?;
-        seed_sandbox(rs_sandbox.path(), &spec.preseed_dirs, &spec.preseed_files)?;
+        seed_sandbox(
+            rs_sandbox.path(),
+            &spec.preseed_dirs,
+            &spec.preseed_files,
+            &spec.preseed_binary_files_b64,
+            &spec.preseed_modes,
+            &spec.preseed_symlinks,
+            false,
+        )?;
+        seed_sandbox(
+            rs_work.path(),
+            &[],
+            &BTreeMap::new(),
+            &spec.preseed_binary_files_b64,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+        )?;
         seed_archives(rs_sandbox.path(), &spec.preseed_archives)?;
         seed_archives(rs_work.path(), &spec.preseed_archives)?;
         let rs_inv_path = rs_work.path().join(format!("inventory.{inv_ext}"));
@@ -1370,12 +1455,23 @@ fn run_live_playbook_oracle(
         let t0 = Instant::now();
         let rs_out = rs_cmd.output()?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        c.check(rs_out.status.success(), || {
-            format!(
-                "ansible-rs CLI binary failed on fixture: stderr={}",
-                String::from_utf8_lossy(&rs_out.stderr)
-            )
-        });
+        let rs_stdout = String::from_utf8_lossy(&rs_out.stdout);
+        let rs_stderr = String::from_utf8_lossy(&rs_out.stderr);
+        if spec.expect_nonzero_exit {
+            c.check(!rs_out.status.success(), || {
+                format!("ansible-rs CLI expected non-zero exit, got success: {rs_stdout}")
+            });
+        } else {
+            c.check(rs_out.status.success(), || {
+                format!("ansible-rs CLI binary failed on fixture: stderr={rs_stderr}")
+            });
+        }
+        for secret in &spec.forbidden_in_report_and_stdout {
+            c.check(
+                !rs_stdout.contains(secret) && !rs_stderr.contains(secret),
+                || format!("ansible-rs CLI leaked secret {secret:?} into stdout/stderr!"),
+            );
+        }
         Some(ms)
     } else {
         None
@@ -1651,6 +1747,10 @@ fn seed_sandbox(
     root: &Path,
     preseed_dirs: &[String],
     preseed: &BTreeMap<String, String>,
+    preseed_binary_b64: &BTreeMap<String, String>,
+    preseed_modes: &BTreeMap<String, String>,
+    preseed_symlinks: &BTreeMap<String, String>,
+    rewrite_symlink_abs_to_root: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for rel in preseed_dirs {
         let cleaned = rel.trim_start_matches('/');
@@ -1662,8 +1762,39 @@ fn seed_sandbox(
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, content)?;
+        fs::write(&path, content)?;
     }
+    for (rel, b64) in preseed_binary_b64 {
+        let cleaned = rel.trim_start_matches('/');
+        let path = root.join(cleaned);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let bytes = BASE64_STD.decode(b64.trim())?;
+        fs::write(&path, bytes)?;
+    }
+    #[cfg(unix)]
+    for (rel, mode_str) in preseed_modes {
+        let cleaned = rel.trim_start_matches('/');
+        let path = root.join(cleaned);
+        let parsed = u32::from_str_radix(mode_str.trim(), 8)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(parsed))?;
+    }
+    #[cfg(unix)]
+    for (rel, target_raw) in preseed_symlinks {
+        let cleaned = rel.trim_start_matches('/');
+        let path = root.join(cleaned);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let target = if rewrite_symlink_abs_to_root && target_raw.starts_with('/') {
+            root.join(target_raw.trim_start_matches('/'))
+        } else {
+            PathBuf::from(target_raw)
+        };
+        std::os::unix::fs::symlink(target, path)?;
+    }
+    let _ = rewrite_symlink_abs_to_root;
     Ok(())
 }
 
@@ -1697,6 +1828,17 @@ fn verify_sandbox_files(
                     format!("file '{rel}': expected mode {exp_mode}, got {actual_mode}")
                 });
             }
+        }
+        if let Some(exp_b64) = &exp.content_b64 {
+            let expected_bytes = BASE64_STD.decode(exp_b64.trim())?;
+            let actual_bytes = fs::read(&path).unwrap_or_default();
+            c.check(actual_bytes == expected_bytes, || {
+                format!(
+                    "file '{rel}': expected binary bytes len={}, got len={}",
+                    expected_bytes.len(),
+                    actual_bytes.len()
+                )
+            });
         }
         if exp.content.is_some() || !exp.contains.is_empty() {
             let text = fs::read_to_string(&path).unwrap_or_default();
@@ -2219,27 +2361,35 @@ fn eval_live_ssh_fixture(
         c.check(!recorded.is_empty(), || {
             "mock-ssh recorded 0 SSH commands".to_string()
         });
-        c.check(recorded.iter().any(|cmd| cmd.contains("sudo -n")), || {
-            "mock-ssh never emitted sudo -n for become: true task".to_string()
-        });
+        c.check(
+            !spec
+                .playbook
+                .as_deref()
+                .unwrap_or("")
+                .contains("become: true")
+                || recorded.iter().any(|cmd| cmd.contains("sudo -n")),
+            || "mock-ssh never emitted sudo -n for become: true task".to_string(),
+        );
 
         let files = mock.file_contents();
-        c.check(
-            files.contains_key(&PathBuf::from("/srv/app/app.conf")),
-            || "mock-ssh missing rendered /srv/app/app.conf".to_string(),
-        );
-        c.check(
-            files.contains_key(&PathBuf::from("/srv/app/static.env")),
-            || "mock-ssh missing /srv/app/static.env".to_string(),
-        );
-        c.check(
-            files.contains_key(&PathBuf::from("/srv/app/lines.env")),
-            || "mock-ssh missing /srv/app/lines.env".to_string(),
-        );
-        c.check(
-            files.contains_key(&PathBuf::from("/srv/app/block.env")),
-            || "mock-ssh missing /srv/app/block.env".to_string(),
-        );
+        let expected_remote: Vec<&str> = if spec.expected_mock_ssh_files.is_empty() {
+            vec![
+                "/srv/app/app.conf",
+                "/srv/app/static.env",
+                "/srv/app/lines.env",
+                "/srv/app/block.env",
+            ]
+        } else {
+            spec.expected_mock_ssh_files
+                .iter()
+                .map(String::as_str)
+                .collect()
+        };
+        for fpath in expected_remote {
+            c.check(files.contains_key(&PathBuf::from(fpath)), || {
+                format!("mock-ssh missing expected file '{fpath}'")
+            });
+        }
 
         // Run 2 idempotency over MockSshTransport: MUST have changed == 0!
         let report2 = run_playbook(&inv, &playbook, &opts)?;

@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Adversarial when truthiness, strict booleans, and defined checks\n  hosts: localhost\n  gather_facts: false\n  vars:\n    v_empty: \"\"\n    v_zero: 0\n    v_list: []\n    v_dict: {}\n    v_str_false: \"false\"\n    v_str_no: \"no\"\n    v_str_yes: \"yes\"\n    v_bool_false: false\n    v_bool_true: true\n  tasks:\n    - name: Bare empty string rejected by strict boolean conditional\n      debug: { msg: \"bad\" }\n      when: v_empty\n      ignore_errors: true\n    - name: Bare zero rejected by strict boolean conditional\n      debug: { msg: \"bad\" }\n      when: v_zero\n      ignore_errors: true\n    - name: Bare empty list rejected by strict boolean conditional\n      debug: { msg: \"bad\" }\n      when: v_list\n      ignore_errors: true\n    - name: Bare empty dict rejected by strict boolean conditional\n      debug: { msg: \"bad\" }\n      when: v_dict\n      ignore_errors: true\n    - name: Bare string false rejected by strict boolean conditional\n      debug: { msg: \"bad\" }\n      when: v_str_false\n      ignore_errors: true\n    - name: Bare string no rejected by strict boolean conditional\n      debug: { msg: \"bad\" }\n      when: v_str_no\n      ignore_errors: true\n    - name: Bare undefined variable fails conditional\n      debug: { msg: \"bad\" }\n      when: v_never_defined\n      ignore_errors: true\n    - name: Bool false skips cleanly\n      copy: { content: \"no\\n\", dest: /out/should_not_exist_1.txt }\n      when: v_bool_false\n    - name: Literal false string expression skips cleanly\n      copy: { content: \"no\\n\", dest: /out/should_not_exist_2.txt }\n      when: \"false\"\n    - name: Undefined is defined skips cleanly\n      copy: { content: \"no\\n\", dest: /out/should_not_exist_3.txt }\n      when: v_never_defined is defined\n    - name: Undefined is not defined runs\n      copy: { content: \"ok\\n\", dest: /out/undef_not_defined.txt, mode: \"0644\" }\n      when: v_never_defined is not defined\n    - name: String false with bool filter skips\n      copy: { content: \"no\\n\", dest: /out/should_not_exist_4.txt }\n      when: v_str_false | bool\n    - name: String no with bool filter skips\n      copy: { content: \"no\\n\", dest: /out/should_not_exist_5.txt }\n      when: v_str_no | bool\n    - name: String yes with bool filter runs\n      copy: { content: \"ok\\n\", dest: /out/str_yes_bool.txt, mode: \"0644\" }\n      when: v_str_yes | bool\n    - name: Non-empty string false is truthy in Python/Jinja2\n      copy: { content: \"ok\\n\", dest: /out/str_false_truthy.txt, mode: \"0644\" }\n      when: v_str_false is truthy\n    - name: String false is falsy with convert_bool=True\n      copy: { content: \"no\\n\", dest: /out/should_not_exist_6.txt }\n      when: \"v_str_false is truthy(convert_bool=True)\"\n    - name: Negated falsy values all evaluate true\n      copy: { content: \"ok\\n\", dest: /out/not_falsy.txt, mode: \"0644\" }\n      when:\n        - not v_empty\n        - not v_zero\n        - not v_list\n        - not v_dict\n        - v_bool_true\n        - v_str_no is truthy\n",
+  "expected_recap": {
+    "localhost": { "ok": 11, "changed": 4, "failed": 0, "skipped": 6, "ignored": 7 }
+  },
+  "expected_files": {
+    "out/undef_not_defined.txt": { "exists": true, "content": "ok\n", "mode": "0644" },
+    "out/str_yes_bool.txt": { "exists": true, "content": "ok\n", "mode": "0644" },
+    "out/str_false_truthy.txt": { "exists": true, "content": "ok\n", "mode": "0644" },
+    "out/not_falsy.txt": { "exists": true, "content": "ok\n", "mode": "0644" },
+    "out/should_not_exist_1.txt": { "exists": false },
+    "out/should_not_exist_2.txt": { "exists": false },
+    "out/should_not_exist_3.txt": { "exists": false },
+    "out/should_not_exist_4.txt": { "exists": false },
+    "out/should_not_exist_5.txt": { "exists": false },
+    "out/should_not_exist_6.txt": { "exists": false }
+  },
+  "verify_idempotent": true
+}

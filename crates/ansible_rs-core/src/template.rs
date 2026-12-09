@@ -53,6 +53,7 @@ impl Drop for LookupGuard {
 /// Jinja2 template & expression evaluator with Ansible-compatible filters, tests, and `lookup()` plugins.
 pub struct TemplateEngine {
     env: Environment<'static>,
+    strict_env: Environment<'static>,
 }
 
 impl Default for TemplateEngine {
@@ -61,56 +62,62 @@ impl Default for TemplateEngine {
     }
 }
 
+fn configure_env(undefined: UndefinedBehavior) -> Environment<'static> {
+    let mut env = Environment::new();
+    env.set_undefined_behavior(undefined);
+    env.set_keep_trailing_newline(true);
+    env.set_trim_blocks(true);
+
+    // Ansible filters
+    env.add_filter("default", filter_default);
+    env.add_filter("d", filter_default);
+    env.add_filter("to_json", filter_to_json);
+    env.add_filter("to_nice_json", filter_to_nice_json);
+    env.add_filter("to_yaml", filter_to_yaml);
+    env.add_filter("from_json", filter_from_json);
+    env.add_filter("from_yaml", filter_from_yaml);
+    env.add_filter("b64encode", filter_b64encode);
+    env.add_filter("b64decode", filter_b64decode);
+    env.add_filter("regex_replace", filter_regex_replace);
+    env.add_filter("combine", filter_combine);
+    env.add_filter("bool", filter_bool);
+    env.add_filter("lower", filter_lower);
+    env.add_filter("upper", filter_upper);
+    env.add_filter("join", filter_join);
+    env.add_filter("split", filter_split);
+    env.add_filter("basename", filter_basename);
+    env.add_filter("dirname", filter_dirname);
+    env.add_filter("regex_search", filter_regex_search);
+    env.add_filter("regex_findall", filter_regex_findall);
+    env.add_filter("dict2items", filter_dict2items);
+    env.add_filter("items2dict", filter_items2dict);
+    env.add_filter("unique", filter_unique);
+    env.add_filter("hash", filter_hash);
+
+    // Ansible tests
+    env.add_test("changed", test_changed);
+    env.add_test("failed", test_failed);
+    env.add_test("skipped", test_skipped);
+    env.add_test("succeeded", test_succeeded);
+    env.add_test("success", test_succeeded);
+    env.add_test("search", test_search);
+    env.add_test("match", test_match);
+    env.add_test("truthy", test_truthy);
+    env.add_test("falsy", test_falsy);
+
+    // Ansible lookup / query / q functions
+    env.add_function("lookup", fn_lookup);
+    env.add_function("query", fn_query);
+    env.add_function("q", fn_query);
+    env
+}
+
 impl TemplateEngine {
     pub fn new() -> Self {
-        let mut env = Environment::new();
-        env.set_undefined_behavior(UndefinedBehavior::Chainable);
-        env.set_keep_trailing_newline(true);
-        env.set_trim_blocks(true);
-
-        // Ansible filters
-        env.add_filter("default", filter_default);
-        env.add_filter("d", filter_default);
-        env.add_filter("to_json", filter_to_json);
-        env.add_filter("to_nice_json", filter_to_nice_json);
-        env.add_filter("to_yaml", filter_to_yaml);
-        env.add_filter("from_json", filter_from_json);
-        env.add_filter("from_yaml", filter_from_yaml);
-        env.add_filter("b64encode", filter_b64encode);
-        env.add_filter("b64decode", filter_b64decode);
-        env.add_filter("regex_replace", filter_regex_replace);
-        env.add_filter("combine", filter_combine);
-        env.add_filter("bool", filter_bool);
-        env.add_filter("lower", filter_lower);
-        env.add_filter("upper", filter_upper);
-        env.add_filter("join", filter_join);
-        env.add_filter("split", filter_split);
-        env.add_filter("basename", filter_basename);
-        env.add_filter("dirname", filter_dirname);
-        env.add_filter("regex_search", filter_regex_search);
-        env.add_filter("regex_findall", filter_regex_findall);
-        env.add_filter("dict2items", filter_dict2items);
-        env.add_filter("items2dict", filter_items2dict);
-        env.add_filter("unique", filter_unique);
-        env.add_filter("hash", filter_hash);
-
-        // Ansible tests
-        env.add_test("changed", test_changed);
-        env.add_test("failed", test_failed);
-        env.add_test("skipped", test_skipped);
-        env.add_test("succeeded", test_succeeded);
-        env.add_test("success", test_succeeded);
-        env.add_test("search", test_search);
-        env.add_test("match", test_match);
-        env.add_test("truthy", test_truthy);
-        env.add_test("falsy", test_falsy);
-
-        // Ansible lookup / query / q functions
-        env.add_function("lookup", fn_lookup);
-        env.add_function("query", fn_query);
-        env.add_function("q", fn_query);
-
-        Self { env }
+        Self {
+            env: configure_env(UndefinedBehavior::Chainable),
+            strict_env: configure_env(UndefinedBehavior::Strict),
+        }
     }
 
     /// Render a Jinja2 template string against the provided variable map.
@@ -156,20 +163,55 @@ impl TemplateEngine {
     }
 
     /// Evaluate a list of `when` / `changed_when` / `failed_when` / `until` conditions
-    /// (logical AND, matching Ansible semantics).
+    /// (logical AND, matching Ansible 2.22+ strict conditional semantics).
+    ///
+    /// - Undefined variables raise a typed `AnsibleError::Template` error unless guarded by
+    ///   `is defined` / `is not defined` / `default(...)`.
+    /// - Non-boolean results (`""`, `0`, `[]`, `{}`, `"false"`, `"no"`, `null`) raise a typed
+    ///   error by default (matching `ansible-core 2.22.1`), unless `ANSIBLE_ALLOW_BROKEN_CONDITIONALS`
+    ///   is enabled in the environment (in which case Jinja2/Python truthiness is used).
     pub fn eval_when(
         &self,
         conditions: &[Value],
         vars: &BTreeMap<String, Value>,
     ) -> Result<bool, AnsibleError> {
+        let allow_broken = allow_broken_conditionals();
         for cond in conditions {
             let truthy = match cond {
                 Value::Bool(b) => *b,
                 Value::String(expr) => {
-                    let evaluated = self.eval_expr(expr, vars)?;
-                    is_jinja_truthy(&evaluated)
+                    let trimmed = strip_mustache_wrapper(expr.trim());
+                    let use_chainable = expr_uses_undefined_guard(trimmed);
+                    let target_env = if use_chainable {
+                        &self.env
+                    } else {
+                        &self.strict_env
+                    };
+                    let compiled = target_env.compile_expression(trimmed).map_err(|e| {
+                        AnsibleError::Template(format!(
+                            "failed to compile expression '{trimmed}': {e}"
+                        ))
+                    })?;
+                    let _guard = if may_call_lookup(trimmed) {
+                        Some(ensure_vars_in_lookup_ctx(vars))
+                    } else {
+                        None
+                    };
+                    let ctx = MjValue::from_serialize(vars);
+                    let mj_val = compiled.eval(ctx).map_err(|e| {
+                        AnsibleError::Template(format!(
+                            "error while evaluating conditional '{trimmed}': {e}"
+                        ))
+                    })?;
+                    if mj_val.is_undefined() {
+                        return Err(AnsibleError::Template(format!(
+                            "error while evaluating conditional '{trimmed}': variable is undefined"
+                        )));
+                    }
+                    let evaluated = mj_to_json(&mj_val)?;
+                    eval_conditional_value(&evaluated, trimmed, allow_broken)?
                 }
-                other => is_jinja_truthy(other),
+                other => eval_conditional_value(other, &value_to_string(other), allow_broken)?,
             };
             if !truthy {
                 return Ok(false);
@@ -212,6 +254,44 @@ impl TemplateEngine {
             other => Ok(other.clone()),
         }
     }
+}
+
+fn allow_broken_conditionals() -> bool {
+    std::env::var("ANSIBLE_ALLOW_BROKEN_CONDITIONALS")
+        .ok()
+        .is_some_and(|v| to_ansible_bool(&Value::String(v)))
+}
+
+fn expr_uses_undefined_guard(expr: &str) -> bool {
+    expr.contains("defined")
+        || expr.contains("undefined")
+        || expr.contains("default")
+        || expr.contains("| d(")
+        || expr.contains("|d(")
+}
+
+fn eval_conditional_value(
+    val: &Value,
+    expr: &str,
+    allow_broken: bool,
+) -> Result<bool, AnsibleError> {
+    if let Value::Bool(b) = val {
+        return Ok(*b);
+    }
+    if allow_broken {
+        return Ok(is_jinja_truthy(val));
+    }
+    let type_name = match val {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    };
+    Err(AnsibleError::Template(format!(
+        "conditional '{expr}' must evaluate to a boolean result, got value of type '{type_name}'"
+    )))
 }
 
 fn may_call_lookup(s: &str) -> bool {
@@ -936,10 +1016,17 @@ fn test_match(value: String, pattern: String) -> Result<bool, MjError> {
     Ok(re.is_match(&value))
 }
 
-fn test_truthy(value: MjValue) -> bool {
-    mj_to_json(&value).is_ok_and(|j| is_jinja_truthy(&j))
+fn test_truthy(value: MjValue, kwargs: Kwargs) -> bool {
+    let convert_bool: bool = kwargs.get("convert_bool").ok().unwrap_or(false);
+    mj_to_json(&value).is_ok_and(|j| {
+        if convert_bool {
+            to_ansible_bool(&j)
+        } else {
+            is_jinja_truthy(&j)
+        }
+    })
 }
 
-fn test_falsy(value: MjValue) -> bool {
-    !test_truthy(value)
+fn test_falsy(value: MjValue, kwargs: Kwargs) -> bool {
+    !test_truthy(value, kwargs)
 }

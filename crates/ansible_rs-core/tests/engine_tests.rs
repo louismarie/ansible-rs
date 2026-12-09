@@ -1621,4 +1621,340 @@ proptest! {
     fn fuzz_vault_decrypt_never_panics(input in ".*", pw in "[a-zA-Z0-9]{1,16}") {
         let _ = ansible_rs_core::decrypt_bytes(&input, &pw);
     }
+
+    #[test]
+    fn prop_shell_escape_roundtrips_verbatim_through_posix_sh(
+        s in "[^\0]{0,80}"
+    ) {
+        let escaped = ansible_rs_core::shell_escape(&s);
+        let cmd = format!("printf '%s' {escaped}");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("sh");
+        prop_assert!(out.status.success());
+        prop_assert_eq!(out.stdout, s.as_bytes());
+    }
+}
+
+// =========================================================================
+// Adversarial Security, Vault/no_log, SSH Quoting, and Parity Regressions
+// =========================================================================
+
+#[test]
+fn ssh_option_injection_and_adversarial_posix_quoting_safety() {
+    use ansible_rs_core::{LocalTransport, SshConfig, SshTransport, Transport};
+    use std::path::Path;
+
+    // 1. SshConfig must insert `--` before target to block `-oProxyCommand=...` option injection.
+    let mut hostile_vars = BTreeMap::new();
+    hostile_vars.insert("ansible_host".to_string(), json!("-oProxyCommand=id"));
+    hostile_vars.insert(
+        "ansible_ssh_common_args".to_string(),
+        json!("-o StrictHostKeyChecking=no -o 'ProxyCommand=ssh -W %h:%p bastion'"),
+    );
+    let cfg = SshConfig::from_host_vars("evil", &hostile_vars, Path::new("/tmp/cp"));
+    let ssh_args = cfg.build_ssh_args("echo ok");
+    let dash_pos = ssh_args
+        .iter()
+        .position(|a| a == "--")
+        .expect("missing `--` option terminator before ssh target");
+    assert_eq!(
+        ssh_args.get(dash_pos + 1).map(String::as_str),
+        Some("-oProxyCommand=id")
+    );
+    assert!(ssh_args.contains(&"ProxyCommand=ssh -W %h:%p bastion".to_string()));
+
+    let sftp_args = cfg.build_sftp_args();
+    let sftp_dash = sftp_args
+        .iter()
+        .position(|a| a == "--")
+        .expect("missing `--` before sftp target");
+    assert_eq!(
+        sftp_args.get(sftp_dash + 1).map(String::as_str),
+        Some("-oProxyCommand=id")
+    );
+
+    // 2. Hostile paths with single/double quotes, $(), backticks, newlines, spaces, UTF-8, leading dashes.
+    let tmp = TempDir::new().expect("tmp");
+    let canary = tmp.path().join("PWNED_CANARY");
+    let canary_str = canary.display().to_string();
+    let hostile_dir = tmp.path().join("dir with 'quotes' \"dbl\" café");
+    let hostile_file = hostile_dir.join(format!(
+        "-rf_it's_$(touch {canary_str})_`touch {canary_str}`_\n_日本語.txt"
+    ));
+    let payload = format!(
+        "body 'single' \"double\" $(touch {canary_str}) `touch {canary_str}`\ncafé 日本語\n"
+    );
+
+    // Verify build_base64_write_command & build_stdin_write_command use `--` and pre-mv chmod (no TOCTOU).
+    let b64_cmd =
+        SshTransport::build_base64_write_command(&hostile_file, payload.as_bytes(), Some(0o600));
+    assert!(b64_cmd.contains("umask 077"));
+    assert!(b64_cmd.contains("chmod 0600 -- "));
+    assert!(b64_cmd.contains("mv -f -- "));
+    assert!(
+        b64_cmd.find("chmod 0600 -- ").expect("chmod") < b64_cmd.find("mv -f -- ").expect("mv"),
+        "chmod must happen BEFORE atomic mv to prevent TOCTOU secret leak"
+    );
+
+    // Execute generated write/stat/chmod/touch/rm commands for real via LocalTransport sh -c!
+    let local = LocalTransport;
+    local
+        .mkdir_all(&hostile_dir, Some(0o755), false, None)
+        .expect("mkdir hostile");
+    let wr_res = local
+        .exec_command(&b64_cmd, None, false, None)
+        .expect("exec write");
+    assert_eq!(wr_res.rc, 0, "stderr: {}", wr_res.stderr);
+    assert!(!canary.exists(), "command injection occurred!");
+
+    let st = local
+        .stat_path(&hostile_file, true, false, None)
+        .expect("stat hostile");
+    assert!(st.exists && st.isreg);
+    assert_eq!(st.mode.as_deref(), Some("0600"));
+    assert_eq!(st.size, payload.len() as u64);
+
+    local
+        .set_mode(&hostile_file, 0o640, false, None)
+        .expect("chmod hostile");
+    let st2 = local
+        .stat_path(&hostile_file, false, false, None)
+        .expect("stat2");
+    assert_eq!(st2.mode.as_deref(), Some("0640"));
+
+    // Leading-dash filename with touch, symlink, and remove_path
+    let dash_file = tmp.path().join("-rf");
+    local
+        .touch(&dash_file, Some(0o600), false, None)
+        .expect("touch -rf");
+    assert!(local.path_exists(&dash_file, false, None).expect("exists"));
+    local.remove_path(&dash_file, false, None).expect("rm -rf");
+    assert!(!local.path_exists(&dash_file, false, None).expect("gone"));
+
+    // NUL byte rejection in SSH transport
+    assert!(local
+        .path_exists(Path::new("/tmp/bad\0path"), false, None)
+        .is_err());
+    assert!(local
+        .exec_argv(&["echo".into(), "bad\0arg".into()], None, false, None)
+        .is_err());
+    assert!(!canary.exists(), "command injection canary was created!");
+}
+
+#[test]
+fn vault_adversarial_tamper_truncation_headers_empty_and_binary() {
+    use ansible_rs_core::{decrypt_bytes, decrypt_string, encrypt_bytes};
+
+    let pw = "strong-vault-pass";
+
+    // 1. Empty plaintext roundtrip
+    let enc_empty = encrypt_bytes(b"", pw).expect("enc empty");
+    assert_eq!(decrypt_bytes(&enc_empty, pw).expect("dec empty"), b"");
+    assert_eq!(decrypt_string(&enc_empty, pw).expect("dec str empty"), "");
+
+    // 2. Non-UTF-8 binary plaintext roundtrip
+    let bin = vec![
+        0x00, 0x01, 0xfe, 0xff, 0x80, 0x89, 0x50, 0x4e, 0x47, 0x00, 0xff,
+    ];
+    let enc_bin = encrypt_bytes(&bin, pw).expect("enc bin");
+    assert_eq!(decrypt_bytes(&enc_bin, pw).expect("dec bin"), bin);
+    assert!(decrypt_string(&enc_bin, pw).is_err());
+
+    // 3. Wrong password & empty password
+    assert!(decrypt_bytes(&enc_bin, "wrong").is_err());
+    assert!(decrypt_bytes(&enc_bin, "").is_err());
+    assert!(encrypt_bytes(b"x", "").is_err());
+
+    // 4. Truncated hex body & odd-length hex
+    let mut truncated = enc_bin.clone();
+    truncated.truncate(truncated.len() - 10);
+    assert!(decrypt_bytes(&truncated, pw).is_err());
+    let mut odd_hex = enc_bin.trim_end().to_string();
+    odd_hex.pop();
+    assert!(decrypt_bytes(&odd_hex, pw).is_err());
+
+    // 5. Malformed headers (1.1 with extra field, 1.2 without vault_id, unknown cipher/version)
+    let body: String = enc_bin.lines().skip(1).collect::<Vec<_>>().join("\n");
+    assert!(decrypt_bytes(&format!("$ANSIBLE_VAULT;1.1;AES256;extra\n{body}"), pw).is_err());
+    assert!(decrypt_bytes(&format!("$ANSIBLE_VAULT;1.2;AES256\n{body}"), pw).is_err());
+    assert!(decrypt_bytes(&format!("$ANSIBLE_VAULT;1.2;AES256;\n{body}"), pw).is_err());
+    assert!(decrypt_bytes(&format!("$ANSIBLE_VAULT;1.2;AES256;myid\n{body}"), pw).is_ok());
+    assert!(decrypt_bytes(&format!("$ANSIBLE_VAULT;9.9;AES256\n{body}"), pw).is_err());
+    assert!(decrypt_bytes(&format!("$ANSIBLE_VAULT;1.1;DES\n{body}"), pw).is_err());
+}
+
+#[test]
+fn no_log_redacts_decrypted_vault_secrets_from_all_report_fields() {
+    use ansible_rs_core::{encrypt_string, parse_playbook_with_vault};
+
+    let tmp = TempDir::new().expect("tmp");
+    let pw = "secret-vault-pw";
+    let secret_val = "TOP_SECRET_CREDENTIAL_XYZ_98765";
+    let enc = encrypt_string(secret_val, pw).expect("enc");
+    let indented: String = enc
+        .lines()
+        .map(|l| format!("      {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb_yaml = format!(
+        r#"- name: Secret redaction test
+  hosts: localhost
+  gather_facts: false
+  vars:
+    vault_tok: !vault |
+{indented}
+  tasks:
+    - name: Set secret fact
+      set_fact:
+        my_secret_fact: "{{{{ vault_tok }}}}"
+      no_log: true
+    - name: Debug secret
+      debug:
+        msg: "secret={{{{ my_secret_fact }}}}"
+      register: dbg_secret
+      no_log: true
+    - name: Copy secret with diff enabled
+      copy:
+        content: "TOKEN={{{{ my_secret_fact }}}}\n"
+        dest: /out/secret.env
+        mode: "0600"
+      no_log: true
+    - name: Loop secret items
+      debug:
+        msg: "item={{{{ item }}}}"
+      loop:
+        - "{{{{ vault_tok }}}}"
+      no_log: true
+    - name: Failing task with secret in msg under no_log
+      fail:
+        msg: "leaked={{{{ vault_tok }}}}"
+      no_log: true
+      ignore_errors: true
+"#
+    );
+
+    let pb = parse_playbook_with_vault(&pb_yaml, Some(pw)).expect("parse pb");
+    let opts = RunOptions {
+        diff_mode: true,
+        target_root: Some(tmp.path().to_path_buf()),
+        vault_password: Some(pw.to_string()),
+        ..Default::default()
+    };
+
+    let report = run_playbook(&inv, &pb, &opts).expect("run");
+    assert!(report.succeeded());
+    let serialized = serde_json::to_string(&report).expect("serialize");
+    assert!(
+        !serialized.contains(secret_val),
+        "secret leaked into PlaybookReport JSON: {serialized}"
+    );
+    // The real decrypted secret MUST still have been written to disk!
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("out/secret.env")).expect("read"),
+        format!("TOKEN={secret_val}\n")
+    );
+}
+
+#[test]
+fn precedence_set_fact_vs_task_vars_and_extra_vars_including_loop() {
+    let inv = parse_ini_inventory_full("[web]\nlocalhost v=from_host\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Precedence check
+  hosts: web
+  gather_facts: false
+  vars:
+    v_fact: from_play
+    v_extra: from_play
+    chain_a: "{{ chain_b }}"
+    chain_b: "{{ chain_c }}"
+    chain_c: resolved_ok
+  tasks:
+    - name: Set facts
+      set_fact:
+        v_fact: from_set_fact
+        v_extra: from_set_fact
+    - name: Looped set_fact must not override extra_vars
+      set_fact:
+        v_extra: "loop_{{ item }}"
+      loop: [a, b]
+    - name: Assert precedence with task vars
+      assert:
+        that:
+          - v_fact == 'from_set_fact'
+          - v_extra == 'from_extra'
+          - v_task_only == 'from_task'
+          - chain_a == 'resolved_ok'
+      vars:
+        v_fact: from_task
+        v_extra: from_task
+        v_task_only: from_task
+"#,
+    )
+    .expect("pb");
+
+    let mut extra_vars = BTreeMap::new();
+    extra_vars.insert("v_extra".to_string(), json!("from_extra"));
+    let opts = RunOptions {
+        extra_vars,
+        ..Default::default()
+    };
+    let report = run_playbook(&inv, &pb, &opts).expect("run");
+    assert!(report.succeeded(), "report: {report:?}");
+}
+
+#[test]
+fn block_rescue_failure_recap_and_include_vars_inside_block() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let mut inline_files = BTreeMap::new();
+    inline_files.insert(
+        "extra.yml".to_string(),
+        "loaded_in_block: yes_ok\n".to_string(),
+    );
+
+    let pb = parse_playbook(
+        r#"
+- name: Include vars inside block and rescue failure recap
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Block with include_vars
+      block:
+        - include_vars: extra.yml
+        - assert:
+            that:
+              - loaded_in_block == 'yes_ok'
+    - name: Block where rescue also fails
+      block:
+        - fail: { msg: "block boom" }
+      rescue:
+        - fail: { msg: "rescue boom" }
+      always:
+        - copy:
+            content: "always_ran\n"
+            dest: /out/always.txt
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        inline_files,
+        ..Default::default()
+    };
+    let report = run_playbook(&inv, &pb, &opts).expect("run");
+    assert!(!report.succeeded());
+    // Upstream ansible-core recap when block fails AND rescue fails: failed=1, rescued=1!
+    assert_eq!(report.recap["localhost"].failed, 1);
+    assert_eq!(report.recap["localhost"].rescued, 1);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("out/always.txt")).expect("read"),
+        "always_ran\n"
+    );
 }

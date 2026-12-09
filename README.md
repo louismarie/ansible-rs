@@ -27,13 +27,15 @@ Clone and work on https://github.com/louismarie/ansible-rs.
 
 ---
 
-## Live Parity Score & Benchmarks (v0.2.0)
+## Live Parity Score & Benchmarks (v0.3.0)
 
-- **Recorded Parity Corpus:** **`16/16` cases (100.0%)** — **`255/255` behavioral assertions passing** (see [PARITY.md](./PARITY.md))
-- **Unit & Property Stability Suite:** **35 tests** (26 core unit tests + 7 `proptest` fuzz & idempotency invariant tests + 2 CLI end-to-end tests), zero `unsafe`, zero `.unwrap()`/`.expect()` in `ansible_rs-core`
-- **Release Benchmark (`./scripts/bench.sh`):**
-  - `25` full parity iterations (`16` fixtures/iter = `400` full inventory + playbook + local sandbox/idempotency runs) in **~1.15 s** (**~45.9 ms/iter**, **~2.9 ms/fixture**)
-  - Zero-overhead native binary (`ansible-rs --version` startup < 5 ms)
+- **Live Upstream Oracle Parity (`ansible-core 2.22.1` + Docker OpenSSH):** **`52/52` cases (100.0%)** — **`2,626/2,626` individual behavioral assertions passing** (`50` cases diffed live against `ansible-playbook`, `ansible-inventory`, and `ansible-vault`, see [PARITY.md](./PARITY.md))
+- **End-to-End Speedup vs Python `ansible-core 2.22.1`:**
+  - **Overall live suite (`50` cases):** **7.93 s vs 582.41 s** (**`73.4x` speedup**)
+  - **1,000-host Jinja2 template fleet (`45_stress_1000_hosts_template_fleet`):** **453.5 ms vs 134,568 ms** (**`296.7x` speedup**)
+  - **500-host × 50-task fleet (`30_fleet_500_hosts_50_tasks_scale`):** **1.26 s vs 301.87 s** (**`238.7x` speedup**)
+  - **Live Docker OpenSSH multi-task & adversarial quoting (`44`, `52`):** **561–624 ms vs 7.56–8.17 s** (**`13.1x–13.5x` speedup**)
+- **Unit, Property & CLI Stability Suite:** **53 tests** (49 core unit & `proptest` fuzz/idempotency/quoting/vault invariants + 4 CLI end-to-end tests), `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()` in `ansible_rs-core`
 
 ---
 
@@ -52,9 +54,10 @@ ansible-rs playbook -i inventory.ini site.yml \
 # Emit Ansible-compatible JSON inventory (`_meta.hostvars` + groups)
 ansible-rs inventory -i inventory.ini --list
 
-# Inspect a single host's resolved variables or group hierarchy graph
-ansible-rs inventory -i inventory.yml --host web01.prod
-ansible-rs inventory -i inventory.yml --graph
+# Encrypt, decrypt, or view Ansible Vault AES-256 files (cross-compatible with `ansible-vault`)
+ansible-rs vault encrypt --vault-password-file vault.pass secrets.yml
+ansible-rs vault view --vault-password-file vault.pass secrets.yml
+ansible-rs vault decrypt --vault-password-file vault.pass secrets.yml
 ```
 
 ---
@@ -65,20 +68,21 @@ Every feature in this repository is gated by a **differential parity harness** (
 
 - **Oracle:** Official `ansible-playbook` / `ansible-inventory` oracle (host Python or Docker via `ANSIBLE_ORACLE_IMAGE`) comparing inventory host/group variable resolution, Jinja2 rendering, task planning, unified diffs, and idempotent filesystem state
 - **Modes:**
-  - `cargo run -p ansible_rs-parity -- verify` — runs the Rust engine against all 16 recorded fixtures & invariants, regenerating `PARITY.md` and `parity/parity-report.json`.
-  - `cargo run -p ansible_rs-parity -- verify --live-oracle` — diffs against upstream `ansible-playbook`/`ansible-inventory` when available on host or via `ANSIBLE_ORACLE_IMAGE`.
+  - `cargo run -p ansible_rs-parity -- verify` — runs the Rust engine against all 52 recorded fixtures & invariants, regenerating `PARITY.md` and `parity/parity-report.json`.
+  - `cargo run -p ansible_rs-parity -- verify --strict --live-oracle` — diffs against upstream `ansible-playbook`/`ansible-inventory`/`ansible-vault` (plus live Docker OpenSSH) when available on host or via `oracle/.venv` / `ANSIBLE_ORACLE_IMAGE`.
   - `./scripts/verify-parity.sh` — full local & CI quality gate (`fmt`, `clippy -D warnings`, unit tests, `proptest` fuzzing, parity harness, release build).
   - `./scripts/bench.sh` — reproducible release latency benchmark across the full parity corpus.
 
 ### Parity Matrix Targets
 
-- [x] Inventory parsing (INI + YAML), host ranges (`web[01:05]`, stride, alpha, Cartesian), host patterns (`:`, `:&`, `:!`, wildcards, regex, subscripts), `:children` hierarchy, `group_vars`/`host_vars` precedence, `ansible-inventory --list` JSON
-- [x] Playbook YAML parsing & execution: plays (`pre_tasks`, `tasks`, `post_tasks`, `handlers`), `when`, `loop`/`with_items`, `register`, `set_fact`, `changed_when`, `failed_when`, `notify`/`listen`, `meta: flush_handlers`, `tags`/`--skip-tags`, `ignore_errors`, `block`/`rescue`/`always`
-- [x] Jinja2 expression & template rendering parity (`default`, `to_json`, `to_nice_json`, `to_yaml`, `b64encode`, `b64decode`, `regex_replace`, `combine`, `bool`, `lower`, `upper`, `join`, `split`, `basename`, `dirname`)
-- [x] Core local idempotent modules: `file`, `copy`, `template`, `lineinfile`, `stat`, `debug`, `set_fact`, `assert`, `command`/`shell` + `--check` / `--diff` mode + idempotency (second run = 0 changed)
-- [ ] Roles & `import_tasks` / `include_tasks` loader + `lookup` plugins
-- [ ] Native async parallel SSH execution + system modules (`package`/`apt`, `service`/`systemd`, `user`, `group`)
-- [ ] Fallback hook to Python modules for rare community collections
+- [x] Inventory parsing (INI + YAML), host ranges (`web[01:05]`, stride, alpha, Cartesian), host patterns (`:`, `:&`, `:!`, wildcards, regex, subscripts), `:children` hierarchy, 10-layer variable precedence (`role/defaults < group_vars < host_vars < gathered_facts < play vars < role/vars < task vars < set_fact < extra_vars`), `ansible-inventory --list` JSON
+- [x] Playbook YAML parsing & execution: plays (`pre_tasks`, `roles`, `tasks`, `post_tasks`, `handlers`), strict `when:` conditionals & `is defined` / `is truthy`, `loop`/`with_items` + `loop_control`/`ansible_loop`, `register`, `set_fact`, `changed_when`, `failed_when`, `until`/`retries`/`delay`, `delegate_to`/`run_once`, `notify`/`listen`, `meta: flush_handlers`, `tags`/`--skip-tags`, `ignore_errors`, `any_errors_fatal`, `no_log: true` secret redaction, `block`/`rescue`/`always`
+- [x] Roles (`defaults`, `vars`, `tasks`, `handlers`, `templates`, `files`, `meta/main.yml` nested dependencies), `import_playbook`, `import_tasks`, `include_tasks`, `include_vars`, `vars_files`
+- [x] Ansible Vault AES-256-CTR + HMAC-SHA256 (`1.1` / `1.2`) full-file & inline `!vault` cross-interop with `ansible-vault` (including empty & binary payloads + `no_log: true` redaction across stdout/diffs/reports/logs)
+- [x] Jinja2 expression, template & `lookup()`/`query()` rendering parity (`env`, `file`, `template`, `lines`, `first_found`, `default`, `to_json`, `to_nice_json`, `to_yaml`, `b64encode`, `b64decode`, `regex_replace`, `combine`, `bool`, `lower`, `upper`, `join`, `split`, `basename`, `dirname`, `dict2items`, `items2dict`, `unique`, `hash`)
+- [x] Core idempotent local & SSH modules: `file`, `copy` (symlinks `follow`, binary, mode preservation), `template`, `lineinfile`, `blockinfile`, `replace`, `ini_file`, `tempfile`, `stat`, `find`, `slurp`, `fetch`, `unarchive`, `uri`, `get_url`, `setup`/`gather_facts`, `debug`, `set_fact`, `assert`, `fail`, `command`/`shell` + `--check` / `--diff` mode + idempotency (second run = 0 changed)
+- [x] Multiplexed OpenSSH ControlMaster transport (`--connection ssh`, `--forks N`, `--become`) hardened with POSIX single-quote escaping, `--` option-injection barriers, and pre-rename atomic `chmod`
+- [ ] System modules (`package`/`apt`, `service`/`systemd`, `user`, `group`) & Python module fallback hook
 
 See [PARITY.md](./PARITY.md) for the live auto-generated scoreboard.
 
@@ -88,11 +92,11 @@ See [PARITY.md](./PARITY.md) for the live auto-generated scoreboard.
 ansible-rs/
 ├── crates/
 │   ├── ansible_rs-core/     # Pure Rust engine + unit tests + proptest fuzzing (#![forbid(unsafe_code)])
-│   ├── ansible_rs-cli/      # Drop-in CLI binary (`ansible-rs playbook`, `ansible-rs inventory`)
+│   ├── ansible_rs-cli/      # Drop-in CLI binary (`ansible-rs playbook`, `inventory`, `vault`)
 │   └── ansible_rs-parity/   # Differential oracle runner, normalizers, PARITY.md generator
 ├── parity/
 │   ├── manifest.json          # Fixture registry, categories, oracle metadata
-│   └── fixtures/              # 16 realistic inputs & golden assertions
+│   └── fixtures/              # 52 realistic & adversarial fixtures + golden assertions
 ├── scripts/
 │   ├── verify-parity.sh       # Complete verification gate (used by CI & agents)
 │   └── bench.sh               # Release performance benchmark

@@ -76,6 +76,10 @@ pub struct Play {
     pub handlers: Vec<TaskSpec>,
     pub connection: Option<String>,
     pub check_mode: Option<bool>,
+    #[serde(default)]
+    pub any_errors_fatal: Option<bool>,
+    #[serde(default)]
+    pub no_log: Option<Value>,
 }
 
 /// Action to perform inside a task (either a module call or a block/rescue/always structure).
@@ -118,6 +122,10 @@ pub struct TaskSpec {
     pub check_mode: Option<bool>,
     pub r#become: Option<bool>,
     pub become_user: Option<String>,
+    #[serde(default)]
+    pub no_log: Option<Value>,
+    #[serde(default)]
+    pub any_errors_fatal: Option<bool>,
 }
 
 /// Known task directive keys that are NOT module names.
@@ -150,6 +158,7 @@ const TASK_KEYWORDS: &[&str] = &[
     "run_once",
     "environment",
     "no_log",
+    "any_errors_fatal",
     "diff",
     "args",
 ];
@@ -356,6 +365,8 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
             handlers: Vec::new(),
             connection: None,
             check_mode: None,
+            any_errors_fatal: None,
+            no_log: None,
         });
     }
 
@@ -419,6 +430,8 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         .remove("connection")
         .and_then(|v| v.as_str().map(String::from));
     let check_mode = map.remove("check_mode").and_then(|v| v.as_bool());
+    let any_errors_fatal = map.remove("any_errors_fatal").and_then(|v| v.as_bool());
+    let no_log = map.remove("no_log");
 
     Ok(Play {
         name,
@@ -439,6 +452,8 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         handlers,
         connection,
         check_mode,
+        any_errors_fatal,
+        no_log,
     })
 }
 
@@ -645,6 +660,8 @@ fn parse_task(
     let become_user = map
         .remove("become_user")
         .and_then(|v| v.as_str().map(String::from));
+    let no_log = map.remove("no_log");
+    let any_errors_fatal = map.remove("any_errors_fatal").and_then(|v| v.as_bool());
 
     let vars = match map.remove("vars") {
         Some(Value::Object(m)) => m.into_iter().collect(),
@@ -692,6 +709,8 @@ fn parse_task(
             check_mode,
             r#become,
             become_user,
+            no_log,
+            any_errors_fatal,
         });
     }
 
@@ -746,6 +765,8 @@ fn parse_task(
         check_mode,
         r#become,
         become_user,
+        no_log,
+        any_errors_fatal,
     })
 }
 

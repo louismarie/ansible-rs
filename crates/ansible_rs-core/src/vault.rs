@@ -128,7 +128,14 @@ pub fn decrypt_bytes(vault_text: &str, password: &str) -> Result<Vec<u8>, Ansibl
     let inner_str = String::from_utf8(inner_bytes)
         .map_err(|e| AnsibleError::Vault(format!("invalid UTF-8 in vault envelope: {e}")))?;
 
-    let parts: Vec<&str> = inner_str.split('\n').collect();
+    let inner_trimmed = inner_str.trim_end_matches(['\r', '\n']);
+    let parts: Vec<&str> = inner_trimmed.split('\n').collect();
+    if parts.len() != 3 {
+        return Err(AnsibleError::Vault(
+            "malformed vault envelope: expected exactly salt, hmac, and ciphertext lines"
+                .to_string(),
+        ));
+    }
     let (Some(salt_hex), Some(hmac_hex), Some(cipher_hex)) =
         (parts.first(), parts.get(1), parts.get(2))
     else {
@@ -139,8 +146,18 @@ pub fn decrypt_bytes(vault_text: &str, password: &str) -> Result<Vec<u8>, Ansibl
 
     let salt = hex::decode(salt_hex.trim())
         .map_err(|e| AnsibleError::Vault(format!("invalid salt hex: {e}")))?;
+    if salt.is_empty() {
+        return Err(AnsibleError::Vault(
+            "vault salt cannot be empty".to_string(),
+        ));
+    }
     let expected_hmac = hex::decode(hmac_hex.trim())
         .map_err(|e| AnsibleError::Vault(format!("invalid HMAC hex: {e}")))?;
+    if expected_hmac.len() != KEY_LEN {
+        return Err(AnsibleError::Vault(
+            "invalid vault HMAC length: expected 32 bytes".to_string(),
+        ));
+    }
     let mut ciphertext = hex::decode(cipher_hex.trim())
         .map_err(|e| AnsibleError::Vault(format!("invalid ciphertext hex: {e}")))?;
 
@@ -216,6 +233,18 @@ fn validate_header(header: &str) -> Result<(), AnsibleError> {
     if version != "1.1" && version != "1.2" {
         return Err(AnsibleError::Vault(format!(
             "unsupported vault format version '{version}' (supported: 1.1, 1.2)"
+        )));
+    }
+    if version == "1.1" && fields.len() != 3 {
+        return Err(AnsibleError::Vault(format!(
+            "invalid vault 1.1 header '{header}': expected 3 fields"
+        )));
+    }
+    if version == "1.2"
+        && (fields.len() != 4 || fields.get(3).is_none_or(|id| id.trim().is_empty()))
+    {
+        return Err(AnsibleError::Vault(format!(
+            "invalid vault 1.2 header '{header}': expected non-empty vault ID"
         )));
     }
     if cipher != "AES256" {

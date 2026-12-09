@@ -1,0 +1,23 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_port=2222 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "inline_files": {
+    "templates/tricky.j2": "single='it's ok'\ndouble=\"say hi\"\nsub=$(touch /tmp/ars_pwn_tmpl)\nbt=`touch /tmp/ars_pwn_bt`\nutf8=café-日本語\nhost={{ inventory_hostname }}\n"
+  },
+  "playbook": "- name: Adversarial SSH quoting, shell metacharacters, leading dashes, spaces, and UTF-8\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Create directory with spaces and single quote over SSH\n      file:\n        path: \"{{ ssh_root }}/dir with 'spaces'/sub\"\n        state: directory\n        mode: \"0755\"\n    - name: Copy file with single quote, $(), and backticks in filename and content\n      copy:\n        content: \"val='a'b' \\\"c\\\" $(touch /tmp/ars_pwn_copy) `touch /tmp/ars_pwn_bt2` café\\n\"\n        dest: \"{{ ssh_root }}/dir with 'spaces'/sub/it's_$(id)_`id`.txt\"\n        mode: \"0640\"\n    - name: Copy file with leading dash -rf in filename\n      copy:\n        content: \"dash-safe=true\\n\"\n        dest: \"{{ ssh_root }}/-rf\"\n        mode: \"0600\"\n    - name: Render template into UTF-8 filename with double quotes and spaces\n      template:\n        src: tricky.j2\n        dest: \"{{ ssh_root }}/café \\\"quoted\\\".conf\"\n        mode: \"0644\"\n    - name: Manage lineinfile on leading-dash file over SSH\n      lineinfile:\n        path: \"{{ ssh_root }}/--dash-lines.env\"\n        line: \"added-line='safe' $(id)\"\n        create: true\n        mode: \"0644\"\n    - name: Stat adversarial filename over SSH\n      stat:\n        path: \"{{ ssh_root }}/dir with 'spaces'/sub/it's_$(id)_`id`.txt\"\n      register: adv_stat\n    - name: Stat injection canary paths to prove zero command injection\n      stat:\n        path: \"{{ item }}\"\n      loop:\n        - /tmp/ars_pwn_tmpl\n        - /tmp/ars_pwn_bt\n        - /tmp/ars_pwn_copy\n        - /tmp/ars_pwn_bt2\n      register: pwn_stats\n    - name: Fetch UTF-8 quoted file back over SSH\n      fetch:\n        src: \"{{ ssh_root }}/café \\\"quoted\\\".conf\"\n        dest: \"{{ fetch_dest }}\"\n        flat: true\n    - name: Assert adversarial SSH files exist and zero injection canaries were created\n      assert:\n        that:\n          - adv_stat.stat.exists\n          - adv_stat.stat.isreg\n          - adv_stat.stat.mode == '0640'\n          - not pwn_stats.results[0].stat.exists\n          - not pwn_stats.results[1].stat.exists\n          - not pwn_stats.results[2].stat.exists\n          - not pwn_stats.results[3].stat.exists\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/dir with 'spaces'/sub/it's_$(id)_`id`.txt",
+    "/srv/app/-rf",
+    "/srv/app/--dash-lines.env",
+    "/srv/app/café \"quoted\".conf"
+  ],
+  "expected_recap": {
+    "sshnode": { "ok": 9, "changed": 6, "failed": 0 }
+  },
+  "expected_files": {
+    "fetched/app.conf": {
+      "exists": true,
+      "contains": ["single='it's ok'", "utf8=café-日本語", "host=sshnode"]
+    }
+  }
+}
