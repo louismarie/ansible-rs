@@ -1,0 +1,10 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "vault_password": "pass2-vault-secret",
+  "vault_roundtrip_payloads": [
+    "simple-secret",
+    "0123456789abcdef",
+    "multi-line\nsecret: with UTF-8 éàü and symbols !@#$%^&*()\n",
+    "{\"db_user\":\"admin\",\"db_pass\":\"s3cr3t_999\",\"pool\":32}\n"
+  ]
+}

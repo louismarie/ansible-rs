@@ -1,5 +1,6 @@
 use crate::error::AnsibleError;
-use crate::value::{parse_ini_value, split_tokens, strip_inline_comment, yaml_to_json};
+use crate::value::{parse_ini_value, split_tokens, strip_inline_comment, yaml_to_json_with_vault};
+use crate::vault;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -236,25 +237,36 @@ impl Inventory {
     }
 
     /// Resolve full runtime variable context for a host with complete Ansible precedence:
-    /// 1. Inventory group vars (`all` -> parent -> child)
-    /// 2. Inventory host vars
-    /// 3. Play vars
-    /// 4. Host facts (`set_fact` / `register`)
-    /// 5. Task vars
-    /// 6. Extra vars (`-e`)
+    /// 1. Role defaults (`roles/<r>/defaults/main.yml`) — lowest
+    /// 2. Inventory group vars (`all` -> parent -> child)
+    /// 3. Inventory host vars
+    /// 4. Play vars & `vars_files`
+    /// 5. Role vars (`roles/<r>/vars/main.yml`)
+    /// 6. Host facts (`gather_facts` / `set_fact` / `register`)
+    /// 7. Role params & Task/Block/Include vars
+    /// 8. Extra vars (`-e`) — highest
     ///
     /// Plus magic variables (`inventory_hostname`, `inventory_hostname_short`, `group_names`, `groups`).
-    pub fn resolve_vars(
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_vars_with_roles(
         &self,
         host: &str,
+        role_defaults: &BTreeMap<String, Value>,
         play_vars: &BTreeMap<String, Value>,
+        role_vars: &BTreeMap<String, Value>,
         host_facts: &BTreeMap<String, Value>,
         task_vars: &BTreeMap<String, Value>,
         extra_vars: &BTreeMap<String, Value>,
     ) -> BTreeMap<String, Value> {
-        let mut vars = self.inventory_vars_for_host(host);
+        let mut vars = role_defaults.clone();
 
+        for (k, v) in self.inventory_vars_for_host(host) {
+            vars.insert(k, v);
+        }
         for (k, v) in play_vars {
+            vars.insert(k.clone(), v.clone());
+        }
+        for (k, v) in role_vars {
             vars.insert(k.clone(), v.clone());
         }
         for (k, v) in host_facts {
@@ -300,6 +312,21 @@ impl Inventory {
         vars
     }
 
+    /// Resolve full runtime variable context for a host (backwards-compatible wrapper without role layers).
+    pub fn resolve_vars(
+        &self,
+        host: &str,
+        play_vars: &BTreeMap<String, Value>,
+        host_facts: &BTreeMap<String, Value>,
+        task_vars: &BTreeMap<String, Value>,
+        extra_vars: &BTreeMap<String, Value>,
+    ) -> BTreeMap<String, Value> {
+        let empty = BTreeMap::new();
+        self.resolve_vars_with_roles(
+            host, &empty, play_vars, &empty, host_facts, task_vars, extra_vars,
+        )
+    }
+
     /// Build a `ResolvedInventory` view with transitive group memberships and merged host vars.
     pub fn to_resolved(&self) -> ResolvedInventory {
         let mut groups = BTreeMap::new();
@@ -318,10 +345,14 @@ impl Inventory {
     pub fn to_ansible_inventory_json(&self) -> Value {
         let mut root = Map::new();
 
-        // `_meta.hostvars` contains resolved inventory variables for every host.
+        // `_meta.hostvars` contains resolved inventory variables for every host that has vars
+        // (upstream `ansible-inventory --list` omits hosts with empty hostvars).
         let mut meta_hostvars = Map::new();
         for host in &self.hosts {
             let resolved = self.inventory_vars_for_host(host);
+            if resolved.is_empty() {
+                continue;
+            }
             let mut hv_obj = Map::new();
             for (k, v) in resolved {
                 hv_obj.insert(k, v);
@@ -861,7 +892,28 @@ pub fn parse_ini_inventory(ini: &str) -> Result<ResolvedInventory, AnsibleError>
 
 /// Parse an Ansible YAML inventory string into a full `Inventory`.
 pub fn parse_yaml_inventory(yaml_str: &str) -> Result<Inventory, AnsibleError> {
-    let raw: serde_yaml::Value = serde_yaml::from_str(yaml_str)?;
+    parse_yaml_inventory_with_vault(yaml_str, None)
+}
+
+/// Parse an Ansible YAML inventory string into a full `Inventory`, optionally decrypting
+/// full-file or inline `!vault` secrets using `vault_password`.
+pub fn parse_yaml_inventory_with_vault(
+    yaml_str: &str,
+    vault_password: Option<&str>,
+) -> Result<Inventory, AnsibleError> {
+    let decrypted_owned;
+    let source = if vault::is_vault_encrypted(yaml_str) {
+        let Some(pw) = vault_password else {
+            return Err(AnsibleError::Vault(
+                "inventory file is vault-encrypted but no vault password was provided".to_string(),
+            ));
+        };
+        decrypted_owned = vault::decrypt_string(yaml_str, pw)?;
+        decrypted_owned.as_str()
+    } else {
+        yaml_str
+    };
+    let raw: serde_yaml::Value = serde_yaml::from_str(source)?;
     let mut inv = Inventory::default();
 
     let serde_yaml::Value::Mapping(root) = raw else {
@@ -879,7 +931,7 @@ pub fn parse_yaml_inventory(yaml_str: &str) -> Result<Inventory, AnsibleError> {
             serde_yaml::Value::String(s) => s,
             other => serde_yaml::to_string(&other)?.trim().to_string(),
         };
-        parse_yaml_group(&mut inv, &group_name, v)?;
+        parse_yaml_group(&mut inv, &group_name, v, vault_password)?;
     }
 
     inv.reconcile()?;
@@ -890,6 +942,7 @@ fn parse_yaml_group(
     inv: &mut Inventory,
     group_name: &str,
     node: serde_yaml::Value,
+    vault_password: Option<&str>,
 ) -> Result<(), AnsibleError> {
     inv.group_hosts.entry(group_name.to_string()).or_default();
     inv.group_children
@@ -927,7 +980,7 @@ fn parse_yaml_group(
                         other => serde_yaml::to_string(&other)?.trim().to_string(),
                     };
                     let expanded = expand_host_range(&host_spec)?;
-                    let hvars = parse_yaml_vars_map(hv)?;
+                    let hvars = parse_yaml_vars_map(hv, vault_password)?;
                     for host in expanded {
                         inv.hosts.insert(host.clone());
                         inv.group_hosts
@@ -942,7 +995,7 @@ fn parse_yaml_group(
                 }
             }
             "vars" => {
-                let gvars = parse_yaml_vars_map(v)?;
+                let gvars = parse_yaml_vars_map(v, vault_password)?;
                 let entry = inv.group_vars.entry(group_name.to_string()).or_default();
                 for (vk, vv) in gvars {
                     entry.insert(vk, vv);
@@ -966,7 +1019,7 @@ fn parse_yaml_group(
                         .entry(group_name.to_string())
                         .or_default()
                         .insert(child_name.clone());
-                    parse_yaml_group(inv, &child_name, cv)?;
+                    parse_yaml_group(inv, &child_name, cv, vault_password)?;
                 }
             }
             other => {
@@ -980,11 +1033,14 @@ fn parse_yaml_group(
     Ok(())
 }
 
-fn parse_yaml_vars_map(v: serde_yaml::Value) -> Result<BTreeMap<String, Value>, AnsibleError> {
+fn parse_yaml_vars_map(
+    v: serde_yaml::Value,
+    vault_password: Option<&str>,
+) -> Result<BTreeMap<String, Value>, AnsibleError> {
     if v.is_null() {
         return Ok(BTreeMap::new());
     }
-    let json = yaml_to_json(v)?;
+    let json = yaml_to_json_with_vault(v, vault_password)?;
     let Value::Object(map) = json else {
         return Err(AnsibleError::Inventory(
             "vars section must be a mapping".to_string(),
@@ -995,10 +1051,30 @@ fn parse_yaml_vars_map(v: serde_yaml::Value) -> Result<BTreeMap<String, Value>, 
 
 /// Auto-detect INI vs YAML inventory format and parse into a full `Inventory`.
 pub fn parse_inventory(input: &str) -> Result<Inventory, AnsibleError> {
-    if looks_like_yaml_inventory(input) {
-        parse_yaml_inventory(input)
+    parse_inventory_with_vault(input, None)
+}
+
+/// Auto-detect INI vs YAML inventory format and parse with optional vault decryption.
+pub fn parse_inventory_with_vault(
+    input: &str,
+    vault_password: Option<&str>,
+) -> Result<Inventory, AnsibleError> {
+    let decrypted_owned;
+    let source = if vault::is_vault_encrypted(input) {
+        let Some(pw) = vault_password else {
+            return Err(AnsibleError::Vault(
+                "inventory is vault-encrypted but no vault password was provided".to_string(),
+            ));
+        };
+        decrypted_owned = vault::decrypt_string(input, pw)?;
+        decrypted_owned.as_str()
     } else {
-        parse_ini_inventory_full(input)
+        input
+    };
+    if looks_like_yaml_inventory(source) {
+        parse_yaml_inventory_with_vault(source, vault_password)
+    } else {
+        parse_ini_inventory_full(source)
     }
 }
 
@@ -1026,6 +1102,14 @@ fn looks_like_yaml_inventory(input: &str) -> bool {
 /// Load an inventory file from disk (auto-detecting YAML vs INI by extension/content),
 /// and merge adjacent `group_vars/` and `host_vars/` files if present.
 pub fn parse_inventory_file(path: &Path) -> Result<Inventory, AnsibleError> {
+    parse_inventory_file_with_vault(path, None)
+}
+
+/// Load an inventory file from disk with optional vault password for encrypted files & `!vault` values.
+pub fn parse_inventory_file_with_vault(
+    path: &Path,
+    vault_password: Option<&str>,
+) -> Result<Inventory, AnsibleError> {
     let content =
         fs::read_to_string(path).map_err(|e| AnsibleError::io(path.display().to_string(), e))?;
 
@@ -1034,13 +1118,21 @@ pub fn parse_inventory_file(path: &Path) -> Result<Inventory, AnsibleError> {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     let mut inv = match ext.as_deref() {
-        Some("yml" | "yaml" | "json") => parse_yaml_inventory(&content)?,
-        _ => parse_inventory(&content)?,
+        Some("yml" | "yaml" | "json") => parse_yaml_inventory_with_vault(&content, vault_password)?,
+        _ => parse_inventory_with_vault(&content, vault_password)?,
     };
 
     if let Some(parent) = path.parent() {
-        load_vars_dir(&parent.join("group_vars"), &mut inv.group_vars)?;
-        load_vars_dir(&parent.join("host_vars"), &mut inv.host_vars)?;
+        load_vars_dir(
+            &parent.join("group_vars"),
+            &mut inv.group_vars,
+            vault_password,
+        )?;
+        load_vars_dir(
+            &parent.join("host_vars"),
+            &mut inv.host_vars,
+            vault_password,
+        )?;
         inv.reconcile()?;
     }
 
@@ -1050,6 +1142,7 @@ pub fn parse_inventory_file(path: &Path) -> Result<Inventory, AnsibleError> {
 fn load_vars_dir(
     dir: &Path,
     target: &mut BTreeMap<String, BTreeMap<String, Value>>,
+    vault_password: Option<&str>,
 ) -> Result<(), AnsibleError> {
     if !dir.is_dir() {
         return Ok(());
@@ -1070,8 +1163,21 @@ fn load_vars_dir(
         };
         let raw =
             fs::read_to_string(&p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
-        let yv: serde_yaml::Value = serde_yaml::from_str(&raw)?;
-        let vars = parse_yaml_vars_map(yv)?;
+        let decrypted_owned;
+        let yaml_src = if vault::is_vault_encrypted(&raw) {
+            let Some(pw) = vault_password else {
+                return Err(AnsibleError::Vault(format!(
+                    "vars file '{}' is vault-encrypted but no vault password was provided",
+                    p.display()
+                )));
+            };
+            decrypted_owned = vault::decrypt_string(&raw, pw)?;
+            decrypted_owned.as_str()
+        } else {
+            raw.as_str()
+        };
+        let yv: serde_yaml::Value = serde_yaml::from_str(yaml_src)?;
+        let vars = parse_yaml_vars_map(yv, vault_password)?;
         let dst = target.entry(stem.to_string()).or_default();
         for (k, v) in vars {
             dst.insert(k, v);

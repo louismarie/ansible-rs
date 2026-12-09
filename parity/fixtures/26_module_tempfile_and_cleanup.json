@@ -1,0 +1,8 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["tmp"],
+  "playbook": "- name: Create and clean up tempfiles\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Create temporary staging directory\n      tempfile:\n        state: directory\n        prefix: staging_\n        path: /tmp\n      register: tmp_dir\n    - name: Create temporary work file inside staging directory\n      tempfile:\n        state: file\n        prefix: work_\n        suffix: .dat\n        path: \"{{ tmp_dir.path }}\"\n      register: tmp_file\n    - name: Stat created tempfile\n      stat:\n        path: \"{{ tmp_file.path }}\"\n      register: tf_stat\n    - name: Assert tempfile exists and is regular file\n      assert:\n        that:\n          - tf_stat.stat.exists\n          - tf_stat.stat.isreg\n    - name: Remove temporary staging directory\n      file:\n        path: \"{{ tmp_dir.path }}\"\n        state: absent\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 3, "failed": 0 }
+  }
+}

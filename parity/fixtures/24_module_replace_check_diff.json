@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/service.conf": "[header]\nendpoint=old.internal\n[scoped]\nendpoint=old.internal\n[footer]\nendpoint=old.internal\n"
+  },
+  "playbook": "- name: Regex replacement with replace module\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Replace endpoint only inside scoped section\n      replace:\n        path: /etc/service.conf\n        after: \"\\\\[scoped\\\\]\"\n        before: \"\\\\[footer\\\\]\"\n        regexp: \"^endpoint=old\\\\.(.+)$\"\n        replace: \"endpoint=new.\\\\1\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 1, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/service.conf": {
+      "exists": true,
+      "content": "[header]\nendpoint=old.internal\n[scoped]\nendpoint=new.internal\n[footer]\nendpoint=old.internal\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

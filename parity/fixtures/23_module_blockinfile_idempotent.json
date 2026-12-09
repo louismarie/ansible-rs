@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/hosts.cfg": "127.0.0.1 localhost\n# custom tail\n"
+  },
+  "playbook": "- name: Manage config blocks with blockinfile\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Insert default managed block\n      blockinfile:\n        path: /etc/hosts.cfg\n        insertafter: \"^127\\\\.0\\\\.0\\\\.1\"\n        block: |\n          10.0.0.10 api.internal\n          10.0.0.11 db.internal\n    - name: Insert custom marker block into new file\n      blockinfile:\n        path: /etc/custom.cfg\n        create: true\n        marker: \"# {mark} CUSTOM RULES\"\n        block: |\n          allow 10.0.0.0/8\n          deny all\n",
+  "expected_recap": {
+    "localhost": { "ok": 2, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/hosts.cfg": {
+      "exists": true,
+      "content": "127.0.0.1 localhost\n# BEGIN ANSIBLE MANAGED BLOCK\n10.0.0.10 api.internal\n10.0.0.11 db.internal\n# END ANSIBLE MANAGED BLOCK\n# custom tail\n"
+    },
+    "etc/custom.cfg": {
+      "exists": true,
+      "content": "# BEGIN CUSTOM RULES\nallow 10.0.0.0/8\ndeny all\n# END CUSTOM RULES\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

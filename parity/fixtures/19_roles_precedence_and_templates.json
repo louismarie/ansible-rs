@@ -1,0 +1,40 @@
+{
+  "inventory": "[web]\nlocalhost inv_var=from_inventory\n",
+  "preseed_dirs": ["etc/webapp"],
+  "options": {
+    "extra_vars": {
+      "extra_override": "from_extra"
+    }
+  },
+  "inline_files": {
+    "roles/webapp/defaults/main.yml": "default_only: from_defaults\ninv_var: from_defaults\nplay_var: from_defaults\nrole_var: from_defaults\nextra_override: from_defaults\n",
+    "roles/webapp/vars/main.yml": "role_var: from_role_vars\nextra_override: from_role_vars\n",
+    "roles/webapp/templates/webapp.conf.j2": "default_only={{ default_only }}\ninv_var={{ inv_var }}\nplay_var={{ play_var }}\nrole_var={{ role_var }}\nrole_param={{ role_param }}\nextra_override={{ extra_override }}\n",
+    "roles/webapp/files/static.txt": "role-static-payload\n",
+    "roles/webapp/tasks/main.yml": "- name: Render role template\n  template:\n    src: webapp.conf.j2\n    dest: /etc/webapp/webapp.conf\n    mode: \"0644\"\n  notify: reload webapp\n- name: Copy role static file\n  copy:\n    src: static.txt\n    dest: /etc/webapp/static.txt\n    mode: \"0644\"\n",
+    "roles/webapp/handlers/main.yml": "- name: reload webapp\n  copy:\n    content: \"reloaded={{ role_var }}\\n\"\n    dest: /etc/webapp/reloaded.flag\n    mode: \"0644\"\n"
+  },
+  "playbook": "- name: Apply webapp role with precedence\n  hosts: web\n  gather_facts: false\n  vars:\n    play_var: from_play\n    role_var: from_play\n  roles:\n    - role: webapp\n      vars:\n        role_param: from_role_param\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 3, "failed": 0 }
+  },
+  "expected_handlers": ["reload webapp"],
+  "expected_files": {
+    "etc/webapp/webapp.conf": {
+      "exists": true,
+      "content": "default_only=from_defaults\ninv_var=from_inventory\nplay_var=from_play\nrole_var=from_role_vars\nrole_param=from_role_param\nextra_override=from_extra\n",
+      "mode": "0644"
+    },
+    "etc/webapp/static.txt": {
+      "exists": true,
+      "content": "role-static-payload\n",
+      "mode": "0644"
+    },
+    "etc/webapp/reloaded.flag": {
+      "exists": true,
+      "content": "reloaded=from_role_vars\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

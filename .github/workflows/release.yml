@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: ansible-rs-linux-x86_64.tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: ansible-rs-macos-arm64.tar.gz
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Run verification tests
+        run: cargo test --workspace --locked
+      - name: Build release binary
+        run: cargo build --release --locked -p ansible_rs-cli --target ${{ matrix.target }}
+      - name: Package release archive
+        run: |
+          mkdir -p dist
+          tar -czf "dist/${{ matrix.archive }}" -C "target/${{ matrix.target }}/release" ansible-rs
+          sha256sum "dist/${{ matrix.archive }}" > "dist/${{ matrix.archive }}.sha256" 2>/dev/null || shasum -a 256 "dist/${{ matrix.archive }}" > "dist/${{ matrix.archive }}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: dist/*
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

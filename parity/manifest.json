@@ -98,6 +98,90 @@
       "category": "idempotency",
       "description": "End-to-end local multi-phase playbook (pre_tasks, tasks, post_tasks, stat, template, lineinfile, command creates, handlers) + idempotency",
       "fixture": "fixtures/16_module_stat_command_e2e.json"
+    },
+    {
+      "id": "17_vault_aes256_cross_interop",
+      "category": "vault",
+      "description": "Bidirectional ansible-vault AES-256-CTR + HMAC-SHA256 encrypt/decrypt cross-interop and tamper rejection",
+      "fixture": "fixtures/17_vault_aes256_cross_interop.json"
+    },
+    {
+      "id": "18_vault_inline_yaml_playbook",
+      "category": "vault",
+      "description": "Inline !vault YAML secrets in inventory and playbook vars decrypted via --vault-password-file and rendered into templates",
+      "fixture": "fixtures/18_vault_inline_yaml_playbook.json"
+    },
+    {
+      "id": "19_roles_precedence_and_templates",
+      "category": "roles",
+      "description": "Full role loader (defaults, vars, tasks, handlers, templates, files) with exact Ansible precedence and idempotency",
+      "fixture": "fixtures/19_roles_precedence_and_templates.json"
+    },
+    {
+      "id": "20_include_and_import_tasks",
+      "category": "includes",
+      "description": "Static import_tasks and dynamic include_tasks with vars, when, loop, and loop_control.loop_var",
+      "fixture": "fixtures/20_include_and_import_tasks.json"
+    },
+    {
+      "id": "21_block_rescue_always_fail",
+      "category": "playbook",
+      "description": "block/rescue/always with fail module and ansible_failed_result propagation verified live against ansible-playbook",
+      "fixture": "fixtures/21_block_rescue_always_fail.json"
+    },
+    {
+      "id": "22_ansible_facts_gathering",
+      "category": "facts",
+      "description": "Local ansible_facts gathering (os_family, distribution, architecture, hostname, processor_vcpus, env, date_time)",
+      "fixture": "fixtures/22_ansible_facts_gathering.json"
+    },
+    {
+      "id": "23_module_blockinfile_idempotent",
+      "category": "modules",
+      "description": "blockinfile with default and custom markers, insertafter, --check --diff, and 0-changed second run",
+      "fixture": "fixtures/23_module_blockinfile_idempotent.json"
+    },
+    {
+      "id": "24_module_replace_check_diff",
+      "category": "modules",
+      "description": "replace module with multiline regex, backreferences, after/before scoping, --check --diff, and idempotency",
+      "fixture": "fixtures/24_module_replace_check_diff.json"
+    },
+    {
+      "id": "25_module_ini_file_idempotent",
+      "category": "modules",
+      "description": "ini_file module section/option management, state=absent, no_extra_spaces, --check --diff, and idempotency",
+      "fixture": "fixtures/25_module_ini_file_idempotent.json"
+    },
+    {
+      "id": "26_module_tempfile_and_cleanup",
+      "category": "modules",
+      "description": "tempfile module (state=directory & state=file with prefix/suffix), stat verification, and cleanup",
+      "fixture": "fixtures/26_module_tempfile_and_cleanup.json"
+    },
+    {
+      "id": "27_meta_flush_handlers_multi_phase",
+      "category": "handlers",
+      "description": "Mid-play meta: flush_handlers materializing handler side effects before dependent assertions + idempotency",
+      "fixture": "fixtures/27_meta_flush_handlers_multi_phase.json"
+    },
+    {
+      "id": "28_module_uri_mock_http",
+      "category": "modules",
+      "description": "uri module HTTP GET/POST JSON requests against live local mock HTTP server with status_code & json assertions",
+      "fixture": "fixtures/28_module_uri_mock_http.json"
+    },
+    {
+      "id": "29_inventory_json_complex_diff",
+      "category": "inventory",
+      "description": "Multi-tier YAML inventory with host ranges, inline !vault secret, and live ansible-inventory --list JSON diff",
+      "fixture": "fixtures/29_inventory_json_complex_diff.json"
+    },
+    {
+      "id": "30_fleet_500_hosts_50_tasks_scale",
+      "category": "scale",
+      "description": "500-host x 50-task fleet planning benchmark (25,000 task-host evaluations) with --forks 8 vs Python ansible-playbook",
+      "fixture": "fixtures/30_fleet_500_hosts_50_tasks_scale.json"
     }
   ]
 }

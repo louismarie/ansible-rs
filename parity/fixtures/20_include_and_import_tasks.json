@@ -1,0 +1,19 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "static_import.yml": "- name: Write imported file\n  copy:\n    content: \"mode={{ import_mode }}\\n\"\n    dest: /out/imported.txt\n    mode: \"0644\"\n",
+    "dynamic_unit.yml": "- name: Write dynamic service unit\n  copy:\n    content: \"unit={{ unit_name }} env={{ target_env }}\\n\"\n    dest: \"/out/{{ unit_name }}.unit\"\n    mode: \"0644\"\n"
+  },
+  "playbook": "- name: Include and import tasks\n  hosts: localhost\n  gather_facts: false\n  vars:\n    target_env: prod\n  tasks:\n    - name: Import static tasks\n      import_tasks: static_import.yml\n      vars:\n        import_mode: static_v1\n    - name: Dynamically include per service\n      include_tasks: dynamic_unit.yml\n      loop:\n        - auth\n        - billing\n      loop_control:\n        loop_var: unit_name\n      when: unit_name != 'disabled'\n    - name: Skipped dynamic include\n      include_tasks: dynamic_unit.yml\n      vars:\n        unit_name: skipped_svc\n      when: false\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 3, "failed": 0 }
+  },
+  "expected_files": {
+    "out/imported.txt": { "exists": true, "content": "mode=static_v1\n", "mode": "0644" },
+    "out/auth.unit": { "exists": true, "content": "unit=auth env=prod\n", "mode": "0644" },
+    "out/billing.unit": { "exists": true, "content": "unit=billing env=prod\n", "mode": "0644" },
+    "out/skipped_svc.unit": { "exists": false }
+  },
+  "verify_idempotent": true
+}

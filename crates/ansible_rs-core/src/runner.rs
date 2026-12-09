@@ -1,15 +1,21 @@
 use crate::error::AnsibleError;
+use crate::facts;
 use crate::inventory::Inventory;
 use crate::modules::{execute_module, ModuleContext, ModuleOutput};
-use crate::playbook::{Play, Playbook, TaskAction, TaskSpec};
+use crate::playbook::{
+    parse_tasks_yaml_with_vault, parse_vars_yaml_with_vault, Play, Playbook, RoleRef, TaskAction,
+    TaskSpec,
+};
+use crate::ssh::{SshConfig, SshTransport, Transport};
 use crate::template::TemplateEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Configuration options for running a playbook.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RunOptions {
     pub check_mode: bool,
     pub diff_mode: bool,
@@ -20,8 +26,40 @@ pub struct RunOptions {
     pub target_root: Option<PathBuf>,
     pub base_dir: Option<PathBuf>,
     pub allow_commands: bool,
-    /// Optional virtual source files (e.g., templates or copy `src`) keyed by path/name.
+    /// Number of parallel worker threads per task batch (`--forks N`, default 5).
+    pub forks: usize,
+    /// Connection transport (`"local"` or `"ssh"`).
+    pub connection: String,
+    /// Optional vault password used to decrypt `!vault` or encrypted role/include/vars files.
+    pub vault_password: Option<String>,
+    /// Global `--become` override.
+    pub r#become: bool,
+    /// Global `--become-user` override.
+    pub become_user: Option<String>,
+    /// Optional virtual source files (templates, copy `src`, role files, included tasks) keyed by path.
     pub inline_files: BTreeMap<String, String>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            check_mode: false,
+            diff_mode: false,
+            limit: None,
+            tags: Vec::new(),
+            skip_tags: Vec::new(),
+            extra_vars: BTreeMap::new(),
+            target_root: None,
+            base_dir: None,
+            allow_commands: false,
+            forks: 5,
+            connection: "local".to_string(),
+            vault_password: None,
+            r#become: false,
+            become_user: None,
+            inline_files: BTreeMap::new(),
+        }
+    }
 }
 
 /// Execution status of a task on a host.
@@ -105,6 +143,24 @@ impl PlaybookReport {
     }
 }
 
+/// A handler along with the optional role context it came from.
+#[derive(Debug, Clone)]
+struct PlayHandler {
+    spec: TaskSpec,
+    role_name: Option<String>,
+    role_params: BTreeMap<String, Value>,
+}
+
+/// Outcome returned by executing a single task on a single host (thread-safe for `--forks N`).
+struct SingleHostOutcome {
+    host: String,
+    record: TaskRecord,
+    new_facts: BTreeMap<String, Value>,
+    registered: Option<(String, Value)>,
+    notify: Vec<String>,
+    failed: bool,
+}
+
 /// Run an entire playbook against an inventory with the given options.
 pub fn run_playbook(
     inventory: &Inventory,
@@ -122,24 +178,114 @@ pub fn run_playbook(
         let hosts = inventory.match_hosts_with_limit(&play.hosts, options.limit.as_deref())?;
         plays_run.push(play.name.clone());
 
+        // Merge play vars with any `vars_files` declared on the play.
+        let mut effective_play_vars = play.vars.clone();
+        for vf in &play.vars_files {
+            if let Some(yaml_str) = load_optional_file(vf, None, options)? {
+                let parsed =
+                    parse_vars_yaml_with_vault(&yaml_str, vf, options.vault_password.as_deref())?;
+                for (k, v) in parsed {
+                    effective_play_vars.insert(k, v);
+                }
+            } else {
+                return Err(AnsibleError::Playbook(format!(
+                    "vars_file '{vf}' not found"
+                )));
+            }
+        }
+
         for h in &hosts {
             recap.entry(h.clone()).or_default();
-            let facts = host_facts.entry(h.clone()).or_default();
-            facts.insert(
+            let host_map = host_facts.entry(h.clone()).or_default();
+            host_map.insert(
                 "ansible_check_mode".to_string(),
                 Value::Bool(options.check_mode || play.check_mode.unwrap_or(false)),
             );
             if play.gather_facts {
-                populate_basic_facts(h, facts);
+                let gathered = facts::gather_local_facts(h);
+                facts::inject_facts(gathered, host_map);
+                if let Some(rec) = recap.get_mut(h) {
+                    rec.ok += 1;
+                }
+                tasks_log.push(TaskRecord {
+                    play: play.name.clone(),
+                    task: "Gathering Facts".to_string(),
+                    host: h.clone(),
+                    module: "gather_facts".to_string(),
+                    is_handler: false,
+                    status: TaskStatus::Ok,
+                    changed: false,
+                    failed: false,
+                    skipped: false,
+                    ignored: false,
+                    msg: None,
+                    diff: None,
+                    data: BTreeMap::new(),
+                    item_results: Vec::new(),
+                });
             }
         }
 
         let mut active_hosts: BTreeSet<String> = hosts.iter().cloned().collect();
         let mut notified: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut play_handlers: Vec<PlayHandler> = play
+            .handlers
+            .iter()
+            .cloned()
+            .map(|spec| PlayHandler {
+                spec,
+                role_name: None,
+                role_params: BTreeMap::new(),
+            })
+            .collect();
+        let mut role_defaults: BTreeMap<String, Value> = BTreeMap::new();
+        let mut role_vars: BTreeMap<String, Value> = BTreeMap::new();
+        let mut play_ended = false;
+
+        // Precompute immutable per-play inventory magic `groups` and per-host base vars once
+        // (avoids O(hosts * tasks * hosts) cloning on large 500+ host fleets).
+        let mut groups_map = Map::new();
+        for g in inventory.group_hosts.keys() {
+            let members: Vec<Value> = inventory
+                .hosts_in_group(g)
+                .into_iter()
+                .map(Value::String)
+                .collect();
+            groups_map.insert(g.clone(), Value::Array(members));
+        }
+        let cached_groups_val = Value::Object(groups_map);
+
+        let mut cached_host_base_vars: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+        for h in &hosts {
+            let mut base = inventory.inventory_vars_for_host(h);
+            base.entry("inventory_hostname".to_string())
+                .or_insert_with(|| Value::String(h.clone()));
+            let short_name = h.split('.').next().unwrap_or(h);
+            base.entry("inventory_hostname_short".to_string())
+                .or_insert_with(|| Value::String(short_name.to_string()));
+            let group_names: Vec<Value> = inventory
+                .groups_for_host(h)
+                .into_iter()
+                .filter(|g| g != "all")
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(Value::String)
+                .collect();
+            base.entry("group_names".to_string())
+                .or_insert(Value::Array(group_names));
+            base.entry("groups".to_string())
+                .or_insert_with(|| cached_groups_val.clone());
+            cached_host_base_vars.insert(h.clone(), base);
+        }
 
         let mut state = PlayState {
             inventory,
             play,
+            effective_play_vars: &effective_play_vars,
+            cached_host_base_vars: &cached_host_base_vars,
+            role_defaults: &mut role_defaults,
+            role_vars: &mut role_vars,
+            play_handlers: &mut play_handlers,
             options,
             engine: &engine,
             host_facts: &mut host_facts,
@@ -148,22 +294,41 @@ pub fn run_playbook(
             handlers_log: &mut handlers_log,
             active_hosts: &mut active_hosts,
             notified: &mut notified,
+            current_role: None,
+            play_ended: &mut play_ended,
         };
 
         // 1. pre_tasks -> flush handlers
         for task in &play.pre_tasks {
+            if *state.play_ended {
+                break;
+            }
             state.run_task_spec(task, &play.tags, &BTreeMap::new(), &[], false)?;
         }
         state.flush_handlers()?;
 
-        // 2. tasks -> flush handlers
+        // 2. roles -> executed before play `tasks`, with role defaults/vars/handlers loaded
+        for role_ref in &play.roles {
+            if *state.play_ended {
+                break;
+            }
+            state.run_role(role_ref, &play.tags, &BTreeMap::new(), &[])?;
+        }
+
+        // 3. tasks -> flush handlers
         for task in &play.tasks {
+            if *state.play_ended {
+                break;
+            }
             state.run_task_spec(task, &play.tags, &BTreeMap::new(), &[], false)?;
         }
         state.flush_handlers()?;
 
-        // 3. post_tasks -> flush handlers
+        // 4. post_tasks -> flush handlers
         for task in &play.post_tasks {
+            if *state.play_ended {
+                break;
+            }
             state.run_task_spec(task, &play.tags, &BTreeMap::new(), &[], false)?;
         }
         state.flush_handlers()?;
@@ -180,24 +345,14 @@ pub fn run_playbook(
     })
 }
 
-fn populate_basic_facts(host: &str, facts: &mut BTreeMap<String, Value>) {
-    facts
-        .entry("ansible_hostname".to_string())
-        .or_insert_with(|| Value::String(host.split('.').next().unwrap_or(host).to_string()));
-    facts
-        .entry("ansible_fqdn".to_string())
-        .or_insert_with(|| Value::String(host.to_string()));
-    facts
-        .entry("ansible_system".to_string())
-        .or_insert_with(|| Value::String(std::env::consts::OS.to_string()));
-    facts
-        .entry("ansible_architecture".to_string())
-        .or_insert_with(|| Value::String(std::env::consts::ARCH.to_string()));
-}
-
 struct PlayState<'a> {
     inventory: &'a Inventory,
     play: &'a Play,
+    effective_play_vars: &'a BTreeMap<String, Value>,
+    cached_host_base_vars: &'a BTreeMap<String, BTreeMap<String, Value>>,
+    role_defaults: &'a mut BTreeMap<String, Value>,
+    role_vars: &'a mut BTreeMap<String, Value>,
+    play_handlers: &'a mut Vec<PlayHandler>,
     options: &'a RunOptions,
     engine: &'a TemplateEngine,
     host_facts: &'a mut BTreeMap<String, BTreeMap<String, Value>>,
@@ -206,9 +361,95 @@ struct PlayState<'a> {
     handlers_log: &'a mut Vec<TaskRecord>,
     active_hosts: &'a mut BTreeSet<String>,
     notified: &'a mut BTreeMap<String, BTreeSet<String>>,
+    current_role: Option<String>,
+    play_ended: &'a mut bool,
 }
 
 impl PlayState<'_> {
+    fn run_role(
+        &mut self,
+        role_ref: &RoleRef,
+        inherited_tags: &[String],
+        inherited_vars: &BTreeMap<String, Value>,
+        inherited_when: &[Value],
+    ) -> Result<(), AnsibleError> {
+        let role_name = &role_ref.name;
+        let vault_pw = self.options.vault_password.as_deref();
+
+        // Load roles/<role>/defaults/main.{yml,yaml} (lowest precedence).
+        if let Some(defaults_yaml) = load_role_yaml(role_name, "defaults", self.options)? {
+            let parsed = parse_vars_yaml_with_vault(
+                &defaults_yaml,
+                &format!("roles/{role_name}/defaults/main.yml"),
+                vault_pw,
+            )?;
+            for (k, v) in parsed {
+                self.role_defaults.insert(k, v);
+            }
+        }
+
+        // Load roles/<role>/vars/main.{yml,yaml} (high precedence, overrides inventory & play vars).
+        if let Some(vars_yaml) = load_role_yaml(role_name, "vars", self.options)? {
+            let parsed = parse_vars_yaml_with_vault(
+                &vars_yaml,
+                &format!("roles/{role_name}/vars/main.yml"),
+                vault_pw,
+            )?;
+            for (k, v) in parsed {
+                self.role_vars.insert(k, v);
+            }
+        }
+
+        // Load roles/<role>/handlers/main.{yml,yaml} and register into play handlers.
+        if let Some(handlers_yaml) = load_role_yaml(role_name, "handlers", self.options)? {
+            let parsed = parse_tasks_yaml_with_vault(
+                &handlers_yaml,
+                &format!("roles/{role_name}/handlers/main.yml"),
+                vault_pw,
+            )?;
+            for h in parsed {
+                self.play_handlers.push(PlayHandler {
+                    spec: h,
+                    role_name: Some(role_name.clone()),
+                    role_params: role_ref.vars.clone(),
+                });
+            }
+        }
+
+        // Load roles/<role>/tasks/main.{yml,yaml}.
+        let role_tasks = if let Some(tasks_yaml) = load_role_yaml(role_name, "tasks", self.options)?
+        {
+            parse_tasks_yaml_with_vault(
+                &tasks_yaml,
+                &format!("roles/{role_name}/tasks/main.yml"),
+                vault_pw,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        let mut effective_tags = inherited_tags.to_vec();
+        effective_tags.extend(role_ref.tags.iter().cloned());
+
+        let mut merged_vars = inherited_vars.clone();
+        for (k, v) in &role_ref.vars {
+            merged_vars.insert(k.clone(), v.clone());
+        }
+
+        let mut effective_when = inherited_when.to_vec();
+        effective_when.extend(role_ref.when.iter().cloned());
+
+        let prev_role = self.current_role.replace(role_name.clone());
+        for task in &role_tasks {
+            if *self.play_ended {
+                break;
+            }
+            self.run_task_spec(task, &effective_tags, &merged_vars, &effective_when, false)?;
+        }
+        self.current_role = prev_role;
+        Ok(())
+    }
+
     fn run_task_spec(
         &mut self,
         task: &TaskSpec,
@@ -217,6 +458,10 @@ impl PlayState<'_> {
         inherited_when: &[Value],
         is_handler: bool,
     ) -> Result<(), AnsibleError> {
+        if *self.play_ended {
+            return Ok(());
+        }
+
         let mut effective_tags: Vec<String> = inherited_tags.to_vec();
         effective_tags.extend(task.tags.iter().cloned());
 
@@ -228,19 +473,102 @@ impl PlayState<'_> {
         let mut effective_when: Vec<Value> = inherited_when.to_vec();
         effective_when.extend(task.when.iter().cloned());
 
-        // Handle `meta: flush_handlers`
+        // Handle control-flow pseudo-modules (`meta`, `import_tasks`, `include_tasks`, `import_role`, `include_role`, `include_vars`).
         if let TaskAction::Module { name, args } = &task.action {
-            if name == "meta" {
-                let meta_action = args.as_str().unwrap_or("");
-                if meta_action.trim() == "flush_handlers" {
-                    self.flush_handlers()?;
+            match name.as_str() {
+                "meta" => {
+                    let meta_action = args.as_str().unwrap_or("").trim();
+                    match meta_action {
+                        "flush_handlers" => self.flush_handlers()?,
+                        "end_play" => *self.play_ended = true,
+                        "end_host" => {
+                            let hosts_snapshot: Vec<String> =
+                                self.active_hosts.iter().cloned().collect();
+                            for h in hosts_snapshot {
+                                let vars = self.resolve_host_vars(&h, &merged_vars);
+                                if effective_when.is_empty()
+                                    || self.engine.eval_when(&effective_when, &vars)?
+                                {
+                                    self.active_hosts.remove(&h);
+                                }
+                            }
+                        }
+                        "noop" | "" => {}
+                        _ => {}
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                "import_tasks" => {
+                    let file_spec = extract_file_arg(args, "import_tasks")?;
+                    let loaded = self.load_tasks_file(&file_spec)?;
+                    for sub in &loaded {
+                        if *self.play_ended {
+                            break;
+                        }
+                        self.run_task_spec(
+                            sub,
+                            &effective_tags,
+                            &merged_vars,
+                            &effective_when,
+                            is_handler,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                "include_tasks" => {
+                    if !is_handler
+                        && !should_run_tags(
+                            &effective_tags,
+                            &self.options.tags,
+                            &self.options.skip_tags,
+                        )
+                    {
+                        return Ok(());
+                    }
+                    return self.run_include_tasks(
+                        task,
+                        args,
+                        &effective_tags,
+                        &merged_vars,
+                        &effective_when,
+                    );
+                }
+                "import_role" | "include_role" => {
+                    if !is_handler
+                        && !should_run_tags(
+                            &effective_tags,
+                            &self.options.tags,
+                            &self.options.skip_tags,
+                        )
+                    {
+                        return Ok(());
+                    }
+                    let role_name = extract_role_name_arg(args, name)?;
+                    let rref = RoleRef {
+                        name: role_name,
+                        vars: BTreeMap::new(),
+                        when: Vec::new(),
+                        tags: Vec::new(),
+                    };
+                    return self.run_role(&rref, &effective_tags, &merged_vars, &effective_when);
+                }
+                "include_vars" => {
+                    if !is_handler
+                        && !should_run_tags(
+                            &effective_tags,
+                            &self.options.tags,
+                            &self.options.skip_tags,
+                        )
+                    {
+                        return Ok(());
+                    }
+                    return self.run_include_vars(task, args, &merged_vars, &effective_when);
+                }
+                _ => {}
             }
         }
 
-        // Tag filtering applies to regular tasks (not blocks before descending, wait: blocks carry tags to children,
-        // and non-block tasks are filtered directly; handlers run when notified regardless of tags).
+        // Tag filtering for regular tasks and block descent.
         if !is_handler {
             match &task.action {
                 TaskAction::Module { .. } => {
@@ -284,19 +612,270 @@ impl PlayState<'_> {
         }
 
         let hosts_snapshot: Vec<String> = self.active_hosts.iter().cloned().collect();
+        let effective_forks = self.options.forks.max(1);
+
+        // Parallel execution across hosts when `--forks > 1` and multiple active hosts exist.
+        if effective_forks > 1 && hosts_snapshot.len() > 1 {
+            for batch in hosts_snapshot.chunks(effective_forks) {
+                let outcomes = self.execute_batch_parallel(
+                    batch,
+                    task,
+                    &merged_vars,
+                    &effective_when,
+                    is_handler,
+                )?;
+                for outcome in outcomes {
+                    self.apply_host_outcome(outcome, is_handler, true);
+                }
+            }
+        } else {
+            for host in hosts_snapshot {
+                let outcome = self.execute_task_for_host_isolated(
+                    &host,
+                    task,
+                    &merged_vars,
+                    &effective_when,
+                    is_handler,
+                )?;
+                self.apply_host_outcome(outcome, is_handler, true);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn execute_batch_parallel(
+        &self,
+        hosts: &[String],
+        task: &TaskSpec,
+        task_vars: &BTreeMap<String, Value>,
+        effective_when: &[Value],
+        is_handler: bool,
+    ) -> Result<Vec<SingleHostOutcome>, AnsibleError> {
+        let mut results: Vec<Result<SingleHostOutcome, AnsibleError>> =
+            Vec::with_capacity(hosts.len());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(hosts.len());
+            for host in hosts {
+                handles.push(scope.spawn(move || {
+                    self.execute_task_for_host_isolated(
+                        host,
+                        task,
+                        task_vars,
+                        effective_when,
+                        is_handler,
+                    )
+                }));
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(res) => results.push(res),
+                    Err(_) => results.push(Err(AnsibleError::Playbook(
+                        "parallel worker thread failed unexpectedly".to_string(),
+                    ))),
+                }
+            }
+        });
+        let mut out = Vec::with_capacity(results.len());
+        for r in results {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    fn apply_host_outcome(
+        &mut self,
+        outcome: SingleHostOutcome,
+        is_handler: bool,
+        remove_on_fail: bool,
+    ) {
+        if !outcome.new_facts.is_empty() {
+            let entry = self.host_facts.entry(outcome.host.clone()).or_default();
+            for (k, v) in outcome.new_facts {
+                entry.insert(k, v);
+            }
+        }
+        if let Some((reg_name, reg_val)) = outcome.registered {
+            self.host_facts
+                .entry(outcome.host.clone())
+                .or_default()
+                .insert(reg_name, reg_val);
+        }
+        self.update_recap(&outcome.host, outcome.record.status);
+        if !outcome.notify.is_empty() {
+            self.record_notifications(&outcome.host, &outcome.notify);
+        }
+        if is_handler {
+            self.handlers_log.push(outcome.record);
+        } else {
+            self.tasks_log.push(outcome.record);
+        }
+        if remove_on_fail && outcome.failed {
+            self.active_hosts.remove(&outcome.host);
+        }
+    }
+
+    fn run_include_tasks(
+        &mut self,
+        task: &TaskSpec,
+        args: &Value,
+        effective_tags: &[String],
+        merged_vars: &BTreeMap<String, Value>,
+        effective_when: &[Value],
+    ) -> Result<(), AnsibleError> {
+        let hosts_snapshot: Vec<String> = self.active_hosts.iter().cloned().collect();
         for host in hosts_snapshot {
-            let failed = self.run_single_module_task_on_host(
-                &host,
-                task,
-                &merged_vars,
-                &effective_when,
-                is_handler,
-            )?;
-            if failed {
-                self.active_hosts.remove(&host);
+            let base_vars = self.resolve_host_vars(&host, merged_vars);
+
+            if let Some(loop_spec) = &task.loop_items {
+                let evaluated_loop = self.engine.render_value(loop_spec, &base_vars)?;
+                let items: Vec<Value> = match evaluated_loop {
+                    Value::Array(arr) => arr,
+                    Value::Null => Vec::new(),
+                    other => vec![other],
+                };
+                for item in items {
+                    let mut iter_vars = merged_vars.clone();
+                    iter_vars.insert(task.loop_var.clone(), item);
+                    let eval_ctx = self.resolve_host_vars(&host, &iter_vars);
+                    if !effective_when.is_empty()
+                        && !self.engine.eval_when(effective_when, &eval_ctx)?
+                    {
+                        continue;
+                    }
+                    let rendered_args = self.engine.render_value(args, &eval_ctx)?;
+                    let file_spec = extract_file_arg(&rendered_args, "include_tasks")?;
+                    let loaded = self.load_tasks_file(&file_spec)?;
+                    for sub in &loaded {
+                        if *self.play_ended {
+                            break;
+                        }
+                        let failed = self.run_task_on_specific_host(
+                            &host,
+                            sub,
+                            effective_tags,
+                            &iter_vars,
+                            &[],
+                        )?;
+                        if failed {
+                            self.active_hosts.remove(&host);
+                            break;
+                        }
+                    }
+                    if !self.active_hosts.contains(&host) {
+                        break;
+                    }
+                }
+            } else {
+                if !effective_when.is_empty()
+                    && !self.engine.eval_when(effective_when, &base_vars)?
+                {
+                    continue;
+                }
+                let rendered_args = self.engine.render_value(args, &base_vars)?;
+                let file_spec = extract_file_arg(&rendered_args, "include_tasks")?;
+                let loaded = self.load_tasks_file(&file_spec)?;
+                for sub in &loaded {
+                    if *self.play_ended {
+                        break;
+                    }
+                    let failed = self.run_task_on_specific_host(
+                        &host,
+                        sub,
+                        effective_tags,
+                        merged_vars,
+                        &[],
+                    )?;
+                    if failed {
+                        self.active_hosts.remove(&host);
+                        break;
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    fn run_include_vars(
+        &mut self,
+        task: &TaskSpec,
+        args: &Value,
+        merged_vars: &BTreeMap<String, Value>,
+        effective_when: &[Value],
+    ) -> Result<(), AnsibleError> {
+        let hosts_snapshot: Vec<String> = self.active_hosts.iter().cloned().collect();
+        for host in hosts_snapshot {
+            let base_vars = self.resolve_host_vars(&host, merged_vars);
+            let rendered_name = self
+                .engine
+                .render_str(&task.name, &base_vars)
+                .unwrap_or_else(|_| task.name.clone());
+            if !effective_when.is_empty() && !self.engine.eval_when(effective_when, &base_vars)? {
+                self.update_recap(&host, TaskStatus::Skipped);
+                self.tasks_log.push(TaskRecord {
+                    play: self.play.name.clone(),
+                    task: rendered_name,
+                    host: host.clone(),
+                    module: "include_vars".to_string(),
+                    is_handler: false,
+                    status: TaskStatus::Skipped,
+                    changed: false,
+                    failed: false,
+                    skipped: true,
+                    ignored: false,
+                    msg: Some("Conditional result was False".to_string()),
+                    diff: None,
+                    data: BTreeMap::new(),
+                    item_results: Vec::new(),
+                });
+                continue;
+            }
+            let rendered_args = self.engine.render_value(args, &base_vars)?;
+            let file_spec = extract_file_arg(&rendered_args, "include_vars")?;
+            let Some(yaml_str) =
+                load_optional_file(&file_spec, self.current_role.as_deref(), self.options)?
+            else {
+                return Err(AnsibleError::Playbook(format!(
+                    "include_vars file '{file_spec}' not found"
+                )));
+            };
+            let parsed = parse_vars_yaml_with_vault(
+                &yaml_str,
+                &file_spec,
+                self.options.vault_password.as_deref(),
+            )?;
+            let entry = self.host_facts.entry(host.clone()).or_default();
+            for (k, v) in &parsed {
+                entry.insert(k.clone(), v.clone());
+            }
+            self.update_recap(&host, TaskStatus::Ok);
+            self.tasks_log.push(TaskRecord {
+                play: self.play.name.clone(),
+                task: rendered_name,
+                host: host.clone(),
+                module: "include_vars".to_string(),
+                is_handler: false,
+                status: TaskStatus::Ok,
+                changed: false,
+                failed: false,
+                skipped: false,
+                ignored: false,
+                msg: None,
+                diff: None,
+                data: BTreeMap::new(),
+                item_results: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    fn load_tasks_file(&self, file_spec: &str) -> Result<Vec<TaskSpec>, AnsibleError> {
+        let content =
+            load_task_file_content(file_spec, self.current_role.as_deref(), self.options)?
+                .ok_or_else(|| {
+                    AnsibleError::Playbook(format!("included task file '{file_spec}' not found"))
+                })?;
+        parse_tasks_yaml_with_vault(&content, file_spec, self.options.vault_password.as_deref())
     }
 
     fn run_block(
@@ -314,6 +893,9 @@ impl PlayState<'_> {
 
             // Run block tasks sequentially on this host.
             for btask in block {
+                if *self.play_ended {
+                    break;
+                }
                 let f = self.run_task_on_specific_host(
                     &host,
                     btask,
@@ -323,6 +905,29 @@ impl PlayState<'_> {
                 )?;
                 if f {
                     block_failed = true;
+                    // Populate `ansible_failed_task` and `ansible_failed_result` for rescue tasks.
+                    if let Some(last_rec) = self.tasks_log.iter().rev().find(|r| r.host == host) {
+                        let mut failed_task = Map::new();
+                        failed_task
+                            .insert("name".to_string(), Value::String(last_rec.task.clone()));
+                        failed_task
+                            .insert("action".to_string(), Value::String(last_rec.module.clone()));
+                        let mut failed_res = Map::new();
+                        failed_res.insert("failed".to_string(), Value::Bool(last_rec.failed));
+                        failed_res.insert("changed".to_string(), Value::Bool(last_rec.changed));
+                        if let Some(m) = &last_rec.msg {
+                            failed_res.insert("msg".to_string(), Value::String(m.clone()));
+                        }
+                        let entry = self.host_facts.entry(host.clone()).or_default();
+                        entry.insert(
+                            "ansible_failed_task".to_string(),
+                            Value::Object(failed_task),
+                        );
+                        entry.insert(
+                            "ansible_failed_result".to_string(),
+                            Value::Object(failed_res),
+                        );
+                    }
                     break;
                 }
             }
@@ -332,12 +937,15 @@ impl PlayState<'_> {
             let mut rescue_failed = false;
             if block_failed && !rescue.is_empty() {
                 for rtask in rescue {
+                    if *self.play_ended {
+                        break;
+                    }
                     let f = self.run_task_on_specific_host(
                         &host,
                         rtask,
                         inherited_tags,
                         inherited_vars,
-                        &[],
+                        inherited_when,
                     )?;
                     if f {
                         rescue_failed = true;
@@ -347,22 +955,24 @@ impl PlayState<'_> {
                 if !rescue_failed {
                     host_rescued = true;
                     if let Some(rec) = self.recap.get_mut(&host) {
-                        // Undo the failure count caused by the rescued block failure, matching Ansible.
                         rec.failed = rec.failed.saturating_sub(1);
                         rec.rescued += 1;
                     }
                 }
             }
 
-            // Always run `always` tasks regardless of block/rescue outcome.
+            // Always run `always` tasks regardless of block/rescue outcome (still honoring block `when`).
             let mut always_failed = false;
             for atask in always {
+                if *self.play_ended {
+                    break;
+                }
                 let f = self.run_task_on_specific_host(
                     &host,
                     atask,
                     inherited_tags,
                     inherited_vars,
-                    &[],
+                    inherited_when,
                 )?;
                 if f {
                     always_failed = true;
@@ -398,22 +1008,82 @@ impl PlayState<'_> {
 
         match &task.action {
             TaskAction::Module { name, args } => {
-                if name == "meta" {
-                    if args.as_str().unwrap_or("").trim() == "flush_handlers" {
-                        self.flush_handlers()?;
+                match name.as_str() {
+                    "meta" => {
+                        match args.as_str().unwrap_or("").trim() {
+                            "flush_handlers" => self.flush_handlers()?,
+                            "end_play" => *self.play_ended = true,
+                            "end_host" => {
+                                self.active_hosts.remove(host);
+                            }
+                            _ => {}
+                        }
+                        return Ok(false);
                     }
-                    return Ok(false);
+                    "import_tasks" => {
+                        let file_spec = extract_file_arg(args, "import_tasks")?;
+                        let loaded = self.load_tasks_file(&file_spec)?;
+                        for sub in &loaded {
+                            let failed = self.run_task_on_specific_host(
+                                host,
+                                sub,
+                                &effective_tags,
+                                &merged_vars,
+                                &effective_when,
+                            )?;
+                            if failed {
+                                return Ok(true);
+                            }
+                        }
+                        return Ok(false);
+                    }
+                    "include_tasks" => {
+                        if !should_run_tags(
+                            &effective_tags,
+                            &self.options.tags,
+                            &self.options.skip_tags,
+                        ) {
+                            return Ok(false);
+                        }
+                        let base_vars = self.resolve_host_vars(host, &merged_vars);
+                        if !effective_when.is_empty()
+                            && !self.engine.eval_when(&effective_when, &base_vars)?
+                        {
+                            return Ok(false);
+                        }
+                        let rendered_args = self.engine.render_value(args, &base_vars)?;
+                        let file_spec = extract_file_arg(&rendered_args, "include_tasks")?;
+                        let loaded = self.load_tasks_file(&file_spec)?;
+                        for sub in &loaded {
+                            let failed = self.run_task_on_specific_host(
+                                host,
+                                sub,
+                                &effective_tags,
+                                &merged_vars,
+                                &[],
+                            )?;
+                            if failed {
+                                return Ok(true);
+                            }
+                        }
+                        return Ok(false);
+                    }
+                    _ => {}
                 }
+
                 if !should_run_tags(&effective_tags, &self.options.tags, &self.options.skip_tags) {
                     return Ok(false);
                 }
-                self.run_single_module_task_on_host(
+                let outcome = self.execute_task_for_host_isolated(
                     host,
                     task,
                     &merged_vars,
                     &effective_when,
                     false,
-                )
+                )?;
+                let failed = outcome.failed;
+                self.apply_host_outcome(outcome, false, false);
+                Ok(failed)
             }
             TaskAction::Block {
                 block,
@@ -438,21 +1108,44 @@ impl PlayState<'_> {
         }
     }
 
-    /// Execute a module task on a single host. Returns `true` if the host failed (unignored).
-    fn run_single_module_task_on_host(
-        &mut self,
+    /// Execute a single module task on a single host without mutating `PlayState`
+    /// (safe to invoke concurrently from `std::thread::scope` across `--forks N`).
+    fn execute_task_for_host_isolated(
+        &self,
         host: &str,
         task: &TaskSpec,
         task_vars: &BTreeMap<String, Value>,
         effective_when: &[Value],
         is_handler: bool,
-    ) -> Result<bool, AnsibleError> {
+    ) -> Result<SingleHostOutcome, AnsibleError> {
         let TaskAction::Module {
             name: module_name,
             args: raw_args,
         } = &task.action
         else {
-            return Ok(false);
+            return Ok(SingleHostOutcome {
+                host: host.to_string(),
+                record: TaskRecord {
+                    play: self.play.name.clone(),
+                    task: task.name.clone(),
+                    host: host.to_string(),
+                    module: "block".to_string(),
+                    is_handler,
+                    status: TaskStatus::Ok,
+                    changed: false,
+                    failed: false,
+                    skipped: false,
+                    ignored: false,
+                    msg: None,
+                    diff: None,
+                    data: BTreeMap::new(),
+                    item_results: Vec::new(),
+                },
+                new_facts: BTreeMap::new(),
+                registered: None,
+                notify: Vec::new(),
+                failed: false,
+            });
         };
 
         let check_mode = task
@@ -465,6 +1158,43 @@ impl PlayState<'_> {
             .engine
             .render_str(&task.name, &base_vars)
             .unwrap_or_else(|_| task.name.clone());
+
+        let use_become = task
+            .r#become
+            .or_else(|| base_vars.get("ansible_become").and_then(|v| v.as_bool()))
+            .unwrap_or(self.play.r#become || self.options.r#become);
+        let become_user: Option<String> = task
+            .become_user
+            .clone()
+            .or_else(|| {
+                base_vars
+                    .get("ansible_become_user")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
+            .or_else(|| self.play.become_user.clone())
+            .or_else(|| self.options.become_user.clone());
+
+        let effective_conn = base_vars
+            .get("ansible_connection")
+            .and_then(|v| v.as_str())
+            .or(self.play.connection.as_deref())
+            .unwrap_or(self.options.connection.as_str());
+
+        let ssh_transport = if effective_conn == "ssh" {
+            let control_dir = std::env::temp_dir();
+            Some(SshTransport::new(SshConfig::from_host_vars(
+                host,
+                &base_vars,
+                &control_dir,
+            )))
+        } else {
+            None
+        };
+        let transport_ref: Option<&dyn Transport> =
+            ssh_transport.as_ref().map(|t| t as &dyn Transport);
+
+        let mut collected_facts: BTreeMap<String, Value> = BTreeMap::new();
 
         // Handle loop / with_items
         if let Some(loop_spec) = &task.loop_items {
@@ -503,14 +1233,22 @@ impl PlayState<'_> {
                 iter_task_vars.insert("ansible_loop".to_string(), Value::Object(loop_meta));
 
                 let mut iter_vars = self.resolve_host_vars(host, &iter_task_vars);
-                let out = self.execute_once(
+                for (fk, fv) in &collected_facts {
+                    iter_vars.insert(fk.clone(), fv.clone());
+                }
+
+                let out = self.execute_once_isolated(
                     host,
                     module_name,
                     raw_args,
                     effective_when,
                     task,
                     check_mode,
+                    use_become,
+                    become_user.as_deref(),
+                    transport_ref,
                     &mut iter_vars,
+                    &mut collected_facts,
                 )?;
 
                 if !out.skipped {
@@ -542,17 +1280,14 @@ impl PlayState<'_> {
                 });
             }
 
-            if let Some(reg_name) = &task.register {
+            let registered = task.register.as_ref().map(|reg_name| {
                 let mut reg_map = Map::new();
                 reg_map.insert("changed".to_string(), Value::Bool(any_changed));
                 reg_map.insert("failed".to_string(), Value::Bool(any_failed));
                 reg_map.insert("skipped".to_string(), Value::Bool(all_skipped));
                 reg_map.insert("results".to_string(), Value::Array(registered_results));
-                self.host_facts
-                    .entry(host.to_string())
-                    .or_default()
-                    .insert(reg_name.clone(), Value::Object(reg_map));
-            }
+                (reg_name.clone(), Value::Object(reg_map))
+            });
 
             let ignored = any_failed && task.ignore_errors;
             let status = if any_failed {
@@ -569,105 +1304,110 @@ impl PlayState<'_> {
                 TaskStatus::Ok
             };
 
-            self.update_recap(host, status);
-            if any_changed && (!any_failed || ignored) {
-                self.record_notifications(host, &task.notify);
-            }
-
-            let record = TaskRecord {
-                play: self.play.name.clone(),
-                task: rendered_task_name,
-                host: host.to_string(),
-                module: module_name.clone(),
-                is_handler,
-                status,
-                changed: any_changed,
-                failed: any_failed,
-                skipped: all_skipped,
-                ignored,
-                msg: None,
-                diff: None,
-                data: BTreeMap::new(),
-                item_results: item_records,
-            };
-            if is_handler {
-                self.handlers_log.push(record);
+            let notify = if any_changed && (!any_failed || ignored) {
+                task.notify.clone()
             } else {
-                self.tasks_log.push(record);
-            }
+                Vec::new()
+            };
 
-            return Ok(any_failed && !ignored);
+            return Ok(SingleHostOutcome {
+                host: host.to_string(),
+                record: TaskRecord {
+                    play: self.play.name.clone(),
+                    task: rendered_task_name,
+                    host: host.to_string(),
+                    module: module_name.clone(),
+                    is_handler,
+                    status,
+                    changed: any_changed,
+                    failed: any_failed,
+                    skipped: all_skipped,
+                    ignored,
+                    msg: None,
+                    diff: None,
+                    data: BTreeMap::new(),
+                    item_results: item_records,
+                },
+                new_facts: collected_facts,
+                registered,
+                notify,
+                failed: any_failed && !ignored,
+            });
         }
 
         // Single (non-looped) task execution
         let mut vars = base_vars;
-        let out = self.execute_once(
+        let out = self.execute_once_isolated(
             host,
             module_name,
             raw_args,
             effective_when,
             task,
             check_mode,
+            use_become,
+            become_user.as_deref(),
+            transport_ref,
             &mut vars,
+            &mut collected_facts,
         )?;
 
-        if let Some(reg_name) = &task.register {
-            self.host_facts
-                .entry(host.to_string())
-                .or_default()
-                .insert(reg_name.clone(), out.to_registered_value());
-        }
+        let registered = task
+            .register
+            .as_ref()
+            .map(|reg_name| (reg_name.clone(), out.to_registered_value()));
 
         let ignored = out.failed && task.ignore_errors;
         let status = classify_status(&out, task.ignore_errors);
-        self.update_recap(host, status);
-
-        if out.changed && (!out.failed || ignored) {
-            self.record_notifications(host, &task.notify);
-        }
-
-        let record = TaskRecord {
-            play: self.play.name.clone(),
-            task: rendered_task_name,
-            host: host.to_string(),
-            module: module_name.clone(),
-            is_handler,
-            status,
-            changed: out.changed,
-            failed: out.failed,
-            skipped: out.skipped,
-            ignored,
-            msg: out.msg,
-            diff: out.diff,
-            data: out.data,
-            item_results: Vec::new(),
-        };
-        if is_handler {
-            self.handlers_log.push(record);
+        let notify = if out.changed && (!out.failed || ignored) {
+            task.notify.clone()
         } else {
-            self.tasks_log.push(record);
-        }
+            Vec::new()
+        };
 
-        Ok(out.failed && !ignored)
+        Ok(SingleHostOutcome {
+            host: host.to_string(),
+            record: TaskRecord {
+                play: self.play.name.clone(),
+                task: rendered_task_name,
+                host: host.to_string(),
+                module: module_name.clone(),
+                is_handler,
+                status,
+                changed: out.changed,
+                failed: out.failed,
+                skipped: out.skipped,
+                ignored,
+                msg: out.msg,
+                diff: out.diff,
+                data: out.data,
+                item_results: Vec::new(),
+            },
+            new_facts: collected_facts,
+            registered,
+            notify,
+            failed: out.failed && !ignored,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_once(
-        &mut self,
+    fn execute_once_isolated(
+        &self,
         host: &str,
         module_name: &str,
         raw_args: &Value,
         effective_when: &[Value],
         task: &TaskSpec,
         check_mode: bool,
+        use_become: bool,
+        become_user: Option<&str>,
+        transport: Option<&dyn Transport>,
         vars: &mut BTreeMap<String, Value>,
+        collected_facts: &mut BTreeMap<String, Value>,
     ) -> Result<ModuleOutput, AnsibleError> {
         if !effective_when.is_empty() && !self.engine.eval_when(effective_when, vars)? {
             return Ok(ModuleOutput::skipped("Conditional result was False"));
         }
 
-        // Render module args using host vars (for `assert`, preserve `that` expressions verbatim
-        // so `mod_assert` evaluates them as Jinja2 expressions).
         let rendered_args = if module_name == "assert" {
             render_assert_args(raw_args, self.engine, vars)?
         } else {
@@ -680,6 +1420,11 @@ impl PlayState<'_> {
             allow_commands: self.options.allow_commands,
             target_root: self.options.target_root.as_deref(),
             base_dir: self.options.base_dir.as_deref(),
+            role_name: self.current_role.as_deref(),
+            inventory_host: host,
+            use_become,
+            become_user,
+            transport,
             inline_files: &self.options.inline_files,
             template_engine: self.engine,
             host_vars: vars,
@@ -687,16 +1432,13 @@ impl PlayState<'_> {
 
         let mut out = execute_module(module_name, &rendered_args, &ctx)?;
 
-        // Persist any facts emitted by `set_fact` immediately.
         if !out.facts.is_empty() {
-            let entry = self.host_facts.entry(host.to_string()).or_default();
             for (k, v) in &out.facts {
-                entry.insert(k.clone(), v.clone());
+                collected_facts.insert(k.clone(), v.clone());
                 vars.insert(k.clone(), v.clone());
             }
         }
 
-        // Evaluate `changed_when` and `failed_when` if the task was not skipped.
         if !out.skipped && (task.changed_when.is_some() || task.failed_when.is_some()) {
             let mut eval_vars = vars.clone();
             let reg_val = out.to_registered_value();
@@ -727,28 +1469,51 @@ impl PlayState<'_> {
     ) -> BTreeMap<String, Value> {
         let empty = BTreeMap::new();
         let facts = self.host_facts.get(host).unwrap_or(&empty);
-        let mut vars = self.inventory.resolve_vars(
-            host,
-            &self.play.vars,
-            facts,
-            task_vars,
-            &self.options.extra_vars,
-        );
-        // Ensure play vars containing Jinja2 expressions can reference inventory vars cleanly.
-        let mut resolved_play_overrides = BTreeMap::new();
-        for (k, v) in &self.play.vars {
-            if !self.options.extra_vars.contains_key(k)
-                && !task_vars.contains_key(k)
-                && !facts.contains_key(k)
-            {
+        let mut vars = if let Some(cached_base) = self.cached_host_base_vars.get(host) {
+            let mut merged = self.role_defaults.clone();
+            for (k, v) in cached_base {
+                merged.insert(k.clone(), v.clone());
+            }
+            for (k, v) in self.effective_play_vars {
+                merged.insert(k.clone(), v.clone());
+            }
+            for (k, v) in self.role_vars.iter() {
+                merged.insert(k.clone(), v.clone());
+            }
+            for (k, v) in facts {
+                merged.insert(k.clone(), v.clone());
+            }
+            for (k, v) in task_vars {
+                merged.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &self.options.extra_vars {
+                merged.insert(k.clone(), v.clone());
+            }
+            merged
+        } else {
+            self.inventory.resolve_vars_with_roles(
+                host,
+                self.role_defaults,
+                self.effective_play_vars,
+                self.role_vars,
+                facts,
+                task_vars,
+                &self.options.extra_vars,
+            )
+        };
+
+        // Lazily render Jinja2 expressions inside play/role/default variables (matching Ansible's lazy templating).
+        let mut overrides = BTreeMap::new();
+        for (k, v) in &vars {
+            if matches!(v, Value::String(s) if s.contains("{{")) {
                 if let Ok(rv) = self.engine.render_value(v, &vars) {
                     if &rv != v {
-                        resolved_play_overrides.insert(k.clone(), rv);
+                        overrides.insert(k.clone(), rv);
                     }
                 }
             }
         }
-        for (k, v) in resolved_play_overrides {
+        for (k, v) in overrides {
             vars.insert(k, v);
         }
         vars
@@ -766,7 +1531,6 @@ impl PlayState<'_> {
 
     /// Flush notified handlers in handler definition order, deduplicated per host.
     fn flush_handlers(&mut self) -> Result<(), AnsibleError> {
-        // Loop up to a bounded depth in case a handler notifies another handler.
         for _ in 0..16 {
             let pending = std::mem::take(self.notified);
             let has_any = pending.values().any(|s| !s.is_empty());
@@ -774,8 +1538,9 @@ impl PlayState<'_> {
                 break;
             }
 
-            // Execute handlers in exact definition order inside `play.handlers`.
-            for handler in &self.play.handlers {
+            let handlers_snapshot = self.play_handlers.clone();
+            for ph in &handlers_snapshot {
+                let handler = &ph.spec;
                 let mut matched_hosts: Vec<String> = Vec::new();
                 for host in self.active_hosts.iter() {
                     if let Some(host_notifs) = pending.get(host) {
@@ -787,18 +1552,32 @@ impl PlayState<'_> {
                     }
                 }
 
+                if matched_hosts.is_empty() {
+                    continue;
+                }
+
+                let prev_role = self.current_role.clone();
+                if ph.role_name.is_some() {
+                    self.current_role = ph.role_name.clone();
+                }
+
+                let mut h_vars = ph.role_params.clone();
+                for (k, v) in &handler.vars {
+                    h_vars.insert(k.clone(), v.clone());
+                }
+
                 for host in matched_hosts {
-                    let failed = self.run_single_module_task_on_host(
+                    let outcome = self.execute_task_for_host_isolated(
                         &host,
                         handler,
-                        &handler.vars,
+                        &h_vars,
                         &handler.when,
                         true,
                     )?;
-                    if failed {
-                        self.active_hosts.remove(&host);
-                    }
+                    self.apply_host_outcome(outcome, true, true);
                 }
+
+                self.current_role = prev_role;
             }
         }
         Ok(())
@@ -819,6 +1598,139 @@ impl PlayState<'_> {
                 rec.ignored += 1;
             }
         }
+    }
+}
+
+fn load_role_yaml(
+    role_name: &str,
+    section: &str,
+    options: &RunOptions,
+) -> Result<Option<String>, AnsibleError> {
+    for ext in ["yml", "yaml"] {
+        let rel = format!("roles/{role_name}/{section}/main.{ext}");
+        if let Some(inline) = options.inline_files.get(&rel) {
+            return Ok(Some(inline.clone()));
+        }
+        if let Some(base) = &options.base_dir {
+            let candidate = base.join(&rel);
+            if candidate.is_file() {
+                let text = fs::read_to_string(&candidate)
+                    .map_err(|e| AnsibleError::io(candidate.display().to_string(), e))?;
+                return Ok(Some(text));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn load_task_file_content(
+    file_spec: &str,
+    current_role: Option<&str>,
+    options: &RunOptions,
+) -> Result<Option<String>, AnsibleError> {
+    if let Some(role) = current_role {
+        let role_key = format!("roles/{role}/tasks/{file_spec}");
+        if let Some(inline) = options.inline_files.get(&role_key) {
+            return Ok(Some(inline.clone()));
+        }
+        if let Some(base) = &options.base_dir {
+            let p = base.join(&role_key);
+            if p.is_file() {
+                let text = fs::read_to_string(&p)
+                    .map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
+                return Ok(Some(text));
+            }
+        }
+    }
+    load_optional_file(file_spec, current_role, options)
+}
+
+fn load_optional_file(
+    file_spec: &str,
+    current_role: Option<&str>,
+    options: &RunOptions,
+) -> Result<Option<String>, AnsibleError> {
+    if let Some(role) = current_role {
+        for sub in ["vars", "tasks", "files", "defaults"] {
+            let key = format!("roles/{role}/{sub}/{file_spec}");
+            if let Some(inline) = options.inline_files.get(&key) {
+                return Ok(Some(inline.clone()));
+            }
+        }
+    }
+    if let Some(inline) = options.inline_files.get(file_spec) {
+        return Ok(Some(inline.clone()));
+    }
+    let p = Path::new(file_spec);
+    if p.is_absolute() && p.is_file() {
+        let text =
+            fs::read_to_string(p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
+        return Ok(Some(text));
+    }
+    if let Some(base) = &options.base_dir {
+        if let Some(role) = current_role {
+            for sub in ["vars", "tasks", "files", "defaults"] {
+                let rp = base.join("roles").join(role).join(sub).join(p);
+                if rp.is_file() {
+                    let text = fs::read_to_string(&rp)
+                        .map_err(|e| AnsibleError::io(rp.display().to_string(), e))?;
+                    return Ok(Some(text));
+                }
+            }
+        }
+        let direct = base.join(p);
+        if direct.is_file() {
+            let text = fs::read_to_string(&direct)
+                .map_err(|e| AnsibleError::io(direct.display().to_string(), e))?;
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
+}
+
+fn extract_file_arg(args: &Value, module_name: &str) -> Result<String, AnsibleError> {
+    match args {
+        Value::String(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+        Value::Object(map) => {
+            if let Some(f) = map
+                .get("file")
+                .or_else(|| map.get("_raw_params"))
+                .and_then(|v| v.as_str())
+            {
+                if !f.trim().is_empty() {
+                    return Ok(f.trim().to_string());
+                }
+            }
+            Err(AnsibleError::Playbook(format!(
+                "{module_name} requires a 'file' path"
+            )))
+        }
+        _ => Err(AnsibleError::Playbook(format!(
+            "{module_name} requires a file path string or mapping with 'file'"
+        ))),
+    }
+}
+
+fn extract_role_name_arg(args: &Value, module_name: &str) -> Result<String, AnsibleError> {
+    match args {
+        Value::String(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+        Value::Object(map) => {
+            if let Some(n) = map
+                .get("name")
+                .or_else(|| map.get("role"))
+                .and_then(|v| v.as_str())
+            {
+                if !n.trim().is_empty() {
+                    return Ok(n.trim().to_string());
+                }
+            }
+            Err(AnsibleError::Playbook(format!(
+                "{module_name} requires a 'name' argument"
+            )))
+        }
+        _ => Err(AnsibleError::Playbook(format!(
+            "{module_name} requires a role name"
+        ))),
     }
 }
 
@@ -871,7 +1783,6 @@ pub fn should_run_tags(
     let is_never = task_tags.contains("never");
     let is_untagged = task_tags.is_empty();
 
-    // `never` tag: skipped unless explicitly requested via `never` or another of the task's tags.
     if is_never {
         let explicitly_requested = task_tags.iter().any(|t| inc.contains(t));
         if !explicitly_requested {
@@ -879,7 +1790,6 @@ pub fn should_run_tags(
         }
     }
 
-    // Apply `--skip-tags`.
     if !skip.is_empty() {
         if skip.contains("always") && is_always {
             return false;
@@ -898,7 +1808,6 @@ pub fn should_run_tags(
         }
     }
 
-    // Apply `--tags`.
     if inc.is_empty() || inc.contains("all") {
         return true;
     }

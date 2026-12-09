@@ -27,6 +27,7 @@ impl TemplateEngine {
         let mut env = Environment::new();
         env.set_undefined_behavior(UndefinedBehavior::Chainable);
         env.set_keep_trailing_newline(true);
+        env.set_trim_blocks(true);
 
         // Ansible filters
         env.add_filter("default", filter_default);

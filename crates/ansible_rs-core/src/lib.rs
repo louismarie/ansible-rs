@@ -5,23 +5,40 @@
 )]
 
 pub mod error;
+pub mod facts;
 pub mod inventory;
 pub mod modules;
 pub mod playbook;
 pub mod runner;
+pub mod ssh;
 pub mod template;
 pub mod value;
+pub mod vault;
 
 pub use error::AnsibleError;
+pub use facts::{gather_local_facts, inject_facts};
 pub use inventory::{
     expand_host_range, parse_ini_inventory, parse_ini_inventory_full, parse_inventory,
-    parse_inventory_file, parse_yaml_inventory, Inventory, ResolvedInventory,
+    parse_inventory_file, parse_inventory_file_with_vault, parse_inventory_with_vault,
+    parse_yaml_inventory, parse_yaml_inventory_with_vault, Inventory, ResolvedInventory,
 };
 pub use modules::{compute_unified_diff, sha256_hex, ModuleOutput};
-pub use playbook::{parse_playbook, parse_playbook_file, Play, Playbook, TaskAction, TaskSpec};
+pub use playbook::{
+    parse_playbook, parse_playbook_file, parse_playbook_file_with_vault, parse_playbook_with_vault,
+    parse_tasks_yaml_with_vault, parse_vars_yaml_with_vault, Play, Playbook, RoleRef, TaskAction,
+    TaskSpec,
+};
 pub use runner::{
     run_playbook, should_run_tags, HostRecap, LoopItemRecord, PlaybookReport, RunOptions,
     TaskRecord, TaskStatus,
 };
+pub use ssh::{
+    shell_escape, CommandResult, LocalTransport, MockSshTransport, SshConfig, SshTransport,
+    Transport,
+};
 pub use template::TemplateEngine;
 pub use value::{is_jinja_truthy, parse_extra_var, parse_ini_value, to_ansible_bool};
+pub use vault::{
+    decrypt_bytes, decrypt_string, encrypt_bytes, encrypt_bytes_with_salt, encrypt_string,
+    is_vault_encrypted, read_vault_password_file,
+};

@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
 use ansible_rs_core::{
-    parse_extra_var, parse_inventory_file, parse_playbook_file, run_playbook, PlaybookReport,
-    RunOptions, TaskRecord, TaskStatus,
+    decrypt_bytes, encrypt_bytes, is_vault_encrypted, parse_extra_var,
+    parse_inventory_file_with_vault, parse_playbook_file_with_vault, read_vault_password_file,
+    run_playbook, PlaybookReport, RunOptions, TaskRecord, TaskStatus,
 };
 use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -14,7 +16,7 @@ use std::process::ExitCode;
 #[command(
     name = "ansible-rs",
     version,
-    about = "Drop-in Rust playbook runner compatible with Ansible inventory, YAML playbooks, Jinja2 templates, and core modules."
+    about = "Drop-in Rust playbook runner compatible with Ansible inventory, YAML playbooks, Jinja2 templates, Vault AES256, roles, and core modules."
 )]
 struct Cli {
     /// Print target upstream compatibility info
@@ -31,6 +33,8 @@ enum Command {
     Playbook(PlaybookArgs),
     /// Inspect and query an Ansible inventory (`ansible-inventory` compatible)
     Inventory(InventoryArgs),
+    /// Encrypt, decrypt, or view Ansible Vault AES256 files (`ansible-vault` compatible)
+    Vault(VaultArgs),
 }
 
 #[derive(Debug, Args)]
@@ -66,9 +70,25 @@ struct PlaybookArgs {
     #[arg(short = 'e', long = "extra-vars")]
     extra_vars: Vec<String>,
 
-    /// Connection type (supports `local`)
+    /// Connection type (`local` or `ssh`)
     #[arg(short = 'c', long = "connection", default_value = "local")]
     connection: String,
+
+    /// Number of parallel host execution forks
+    #[arg(short = 'f', long = "forks", default_value_t = 5)]
+    forks: usize,
+
+    /// Privilege escalation (`--become`)
+    #[arg(short = 'b', long = "become")]
+    r#become: bool,
+
+    /// Privilege escalation target user (`--become-user`)
+    #[arg(long = "become-user")]
+    become_user: Option<String>,
+
+    /// Vault password file for decrypting encrypted files and inline `!vault` variables
+    #[arg(long = "vault-password-file")]
+    vault_password_file: Option<PathBuf>,
 
     /// Optional sandbox root directory for local target filesystem writes
     #[arg(long = "sandbox")]
@@ -96,6 +116,50 @@ struct InventoryArgs {
     /// Output an ASCII group/host hierarchy graph
     #[arg(long = "graph")]
     graph: bool,
+
+    /// Vault password file for decrypting encrypted inventory or `!vault` variables
+    #[arg(long = "vault-password-file")]
+    vault_password_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct VaultArgs {
+    #[command(subcommand)]
+    action: VaultAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum VaultAction {
+    /// Encrypt a file in-place (or to `--output`) in `$ANSIBLE_VAULT;1.1;AES256` format
+    Encrypt {
+        /// Path to vault password file
+        #[arg(long = "vault-password-file")]
+        vault_password_file: PathBuf,
+        /// Optional output file path (defaults to in-place)
+        #[arg(long = "output")]
+        output: Option<PathBuf>,
+        /// Target file to encrypt
+        file: PathBuf,
+    },
+    /// Decrypt a vaulted file in-place (or to `--output`)
+    Decrypt {
+        /// Path to vault password file
+        #[arg(long = "vault-password-file")]
+        vault_password_file: PathBuf,
+        /// Optional output file path (defaults to in-place)
+        #[arg(long = "output")]
+        output: Option<PathBuf>,
+        /// Target file to decrypt
+        file: PathBuf,
+    },
+    /// Decrypt a vaulted file and print its plaintext to stdout
+    View {
+        /// Path to vault password file
+        #[arg(long = "vault-password-file")]
+        vault_password_file: PathBuf,
+        /// Target file to view
+        file: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -130,9 +194,16 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some(Command::Vault(args)) => match handle_vault(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("ERROR! {err}");
+                ExitCode::from(1)
+            }
+        },
         None => {
             println!(
-                "ansible-rs v{} — use `ansible-rs playbook ...` or `ansible-rs inventory ...` (see `--help`).",
+                "ansible-rs v{} — use `ansible-rs playbook ...`, `ansible-rs inventory ...`, or `ansible-rs vault ...` (see `--help`).",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -141,16 +212,21 @@ fn main() -> ExitCode {
 }
 
 fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error>> {
-    if args.connection != "local" {
+    if args.connection != "local" && args.connection != "ssh" {
         return Err(format!(
-            "unsupported connection '{}': only 'local' connection is currently enabled",
+            "unsupported connection '{}': supported connections are 'local' and 'ssh'",
             args.connection
         )
         .into());
     }
 
-    let inventory = parse_inventory_file(&args.inventory)?;
-    let playbook = parse_playbook_file(&args.playbook)?;
+    let vault_password = match &args.vault_password_file {
+        Some(p) => Some(read_vault_password_file(p)?),
+        None => None,
+    };
+
+    let inventory = parse_inventory_file_with_vault(&args.inventory, vault_password.as_deref())?;
+    let playbook = parse_playbook_file_with_vault(&args.playbook, vault_password.as_deref())?;
 
     let mut extra_vars: BTreeMap<String, Value> = BTreeMap::new();
     for spec in &args.extra_vars {
@@ -171,6 +247,11 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
         target_root: args.sandbox,
         base_dir,
         allow_commands: true,
+        forks: args.forks.max(1),
+        connection: args.connection,
+        vault_password,
+        r#become: args.r#become,
+        become_user: args.become_user,
         inline_files: BTreeMap::new(),
     };
 
@@ -186,7 +267,11 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
 }
 
 fn handle_inventory(args: InventoryArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let inventory = parse_inventory_file(&args.inventory)?;
+    let vault_password = match &args.vault_password_file {
+        Some(p) => Some(read_vault_password_file(p)?),
+        None => None,
+    };
+    let inventory = parse_inventory_file_with_vault(&args.inventory, vault_password.as_deref())?;
 
     if let Some(host) = args.host {
         let vars = inventory.inventory_vars_for_host(&host);
@@ -199,11 +284,56 @@ fn handle_inventory(args: InventoryArgs) -> Result<(), Box<dyn std::error::Error
         return Ok(());
     }
 
-    // Default or explicit `--list` emits Ansible-compatible JSON inventory.
     let _ = args.list;
     let json = inventory.to_ansible_inventory_json();
     println!("{}", serde_json::to_string_pretty(&json)?);
     Ok(())
+}
+
+fn handle_vault(args: VaultArgs) -> Result<(), Box<dyn std::error::Error>> {
+    match args.action {
+        VaultAction::Encrypt {
+            vault_password_file,
+            output,
+            file,
+        } => {
+            let pw = read_vault_password_file(&vault_password_file)?;
+            let raw = fs::read(&file)?;
+            if let Ok(text) = std::str::from_utf8(&raw) {
+                if is_vault_encrypted(text) {
+                    return Err(format!("'{}' is already vault-encrypted", file.display()).into());
+                }
+            }
+            let encrypted = encrypt_bytes(&raw, &pw)?;
+            let dest = output.unwrap_or(file);
+            fs::write(&dest, encrypted.as_bytes())?;
+            println!("Encryption successful");
+            Ok(())
+        }
+        VaultAction::Decrypt {
+            vault_password_file,
+            output,
+            file,
+        } => {
+            let pw = read_vault_password_file(&vault_password_file)?;
+            let vault_text = fs::read_to_string(&file)?;
+            let plaintext = decrypt_bytes(&vault_text, &pw)?;
+            let dest = output.unwrap_or(file);
+            fs::write(&dest, plaintext)?;
+            println!("Decryption successful");
+            Ok(())
+        }
+        VaultAction::View {
+            vault_password_file,
+            file,
+        } => {
+            let pw = read_vault_password_file(&vault_password_file)?;
+            let vault_text = fs::read_to_string(&file)?;
+            let plaintext = decrypt_bytes(&vault_text, &pw)?;
+            print!("{}", String::from_utf8_lossy(&plaintext));
+            Ok(())
+        }
+    }
 }
 
 fn print_inventory_graph(

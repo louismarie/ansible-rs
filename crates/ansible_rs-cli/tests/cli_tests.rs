@@ -123,3 +123,96 @@ fn cli_playbook_check_diff_and_idempotent_apply() {
     assert_eq!(rep["recap"]["localhost"]["changed"], 0);
     assert_eq!(rep["handlers_executed"].as_array().map(Vec::len), Some(0));
 }
+
+#[test]
+fn cli_vault_encrypt_decrypt_view_and_playbook_inline_vault() {
+    let tmp = TempDir::new().expect("tmp");
+    let pw_file = tmp.path().join("vault.pass");
+    let secret_file = tmp.path().join("secret.txt");
+    fs::write(&pw_file, "cli-vault-secret\n").expect("pw");
+    fs::write(&secret_file, "api_key=sk_test_12345\n").expect("secret");
+
+    // Encrypt in-place
+    let enc = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["vault", "encrypt", "--vault-password-file"])
+        .arg(&pw_file)
+        .arg(&secret_file)
+        .output()
+        .expect("encrypt");
+    assert!(
+        enc.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enc.stderr)
+    );
+    let enc_text = fs::read_to_string(&secret_file).expect("read enc");
+    assert!(enc_text.starts_with("$ANSIBLE_VAULT;1.1;AES256\n"));
+
+    // View without modifying file
+    let view = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["vault", "view", "--vault-password-file"])
+        .arg(&pw_file)
+        .arg(&secret_file)
+        .output()
+        .expect("view");
+    assert!(view.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&view.stdout),
+        "api_key=sk_test_12345\n"
+    );
+
+    // Cross-interop with real `ansible-vault` when present in oracle/.venv
+    let oracle_vault = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../oracle/.venv/bin/ansible-vault");
+    if oracle_vault.is_file() {
+        // 1. ansible-rs encrypt -> ansible-vault decrypt
+        let py_view = Command::new(&oracle_vault)
+            .args(["view", "--vault-password-file"])
+            .arg(&pw_file)
+            .arg(&secret_file)
+            .output()
+            .expect("oracle vault view");
+        assert!(
+            py_view.status.success(),
+            "oracle ansible-vault failed to decrypt ansible-rs output: {}",
+            String::from_utf8_lossy(&py_view.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&py_view.stdout),
+            "api_key=sk_test_12345\n"
+        );
+
+        // 2. ansible-vault encrypt -> ansible-rs decrypt
+        let py_file = tmp.path().join("from_python.txt");
+        let payload = "db_password=from_upstream_ansible_vault_2026!\n";
+        fs::write(&py_file, payload).expect("write");
+        let py_enc = Command::new(&oracle_vault)
+            .args(["encrypt", "--vault-password-file"])
+            .arg(&pw_file)
+            .arg(&py_file)
+            .output()
+            .expect("oracle vault encrypt");
+        assert!(py_enc.status.success());
+
+        let rs_view = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+            .args(["vault", "view", "--vault-password-file"])
+            .arg(&pw_file)
+            .arg(&py_file)
+            .output()
+            .expect("rs view");
+        assert!(rs_view.status.success());
+        assert_eq!(String::from_utf8_lossy(&rs_view.stdout), payload);
+    }
+
+    // Decrypt in-place
+    let dec = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["vault", "decrypt", "--vault-password-file"])
+        .arg(&pw_file)
+        .arg(&secret_file)
+        .output()
+        .expect("decrypt");
+    assert!(dec.status.success());
+    assert_eq!(
+        fs::read_to_string(&secret_file).expect("read dec"),
+        "api_key=sk_test_12345\n"
+    );
+}

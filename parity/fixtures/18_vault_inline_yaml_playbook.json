@@ -1,0 +1,27 @@
+{
+  "inventory_format": "yaml",
+  "vault_password": "pass2-vault-secret",
+  "inventory": "all:\n  hosts:\n    localhost:\n      db_password: !vault |\n        $ANSIBLE_VAULT;1.1;AES256\n        63636630303865636465316432333965633432363236316363313437616461666136313965336536\n        3930313264336665323962303930313062383666663334370a313938356662626364313966353435\n        36636637643365383339346136613965343865316366383232343138363232356261363238336134\n        6532356131356232360a353163616638613561386338373530663636386264353438326466623631\n        6536\n",
+  "preseed_dirs": ["etc/secrets"],
+  "inline_files": {
+    "secrets.env.j2": "DB_PASS={{ db_password }}\nAPI_KEY={{ api_key }}\n"
+  },
+  "playbook": "- name: Deploy inline vaulted variables\n  hosts: localhost\n  gather_facts: false\n  vars:\n    api_key: !vault |\n      $ANSIBLE_VAULT;1.1;AES256\n      64663734333363343363376264653564616230656462343032626666343463373533393862366363\n      3032366537663933643038633461633166323462666131660a323738363532623066343835666233\n      37623133653233616266626332643761363432393234636533346561653630633361643831373130\n      3665633061373938300a393665383965646333353933643962636134316639663138393439343930\n      6139\n  tasks:\n    - name: Render vaulted config\n      template:\n        src: secrets.env.j2\n        dest: /etc/secrets/app.env\n        mode: \"0600\"\n",
+  "expected_vars": {
+    "localhost": {
+      "db_password": "pg_s3cr3t_2026"
+    }
+  },
+  "expected_recap": {
+    "localhost": { "ok": 1, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/secrets/app.env": {
+      "exists": true,
+      "content": "DB_PASS=pg_s3cr3t_2026\nAPI_KEY=tok_live_rust99\n",
+      "mode": "0600"
+    }
+  },
+  "verify_inventory_json": true,
+  "verify_idempotent": true
+}

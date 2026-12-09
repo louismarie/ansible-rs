@@ -1,0 +1,15 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Block rescue always with fail module\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Resilient deployment block\n      block:\n        - name: Write pre-fail marker\n          copy:\n            content: \"step1\\n\"\n            dest: /out/step1.txt\n            mode: \"0644\"\n        - name: Trigger controlled failure\n          fail:\n            msg: \"simulated deploy error\"\n        - name: Must not execute after failure\n          copy:\n            content: \"unreachable\\n\"\n            dest: /out/unreachable.txt\n      rescue:\n        - name: Write rescue marker with failed msg\n          copy:\n            content: \"rescued={{ ansible_failed_result.msg }}\\n\"\n            dest: /out/rescue.txt\n            mode: \"0644\"\n      always:\n        - name: Always write audit marker\n          copy:\n            content: \"cleanup=done\\n\"\n            dest: /out/always.txt\n            mode: \"0644\"\n    - name: Post-block task executes after rescue\n      copy:\n        content: \"continued=yes\\n\"\n        dest: /out/post.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 4, "changed": 4, "failed": 0, "rescued": 1 }
+  },
+  "expected_files": {
+    "out/step1.txt": { "exists": true, "content": "step1\n", "mode": "0644" },
+    "out/unreachable.txt": { "exists": false },
+    "out/rescue.txt": { "exists": true, "content": "rescued=simulated deploy error\n", "mode": "0644" },
+    "out/always.txt": { "exists": true, "content": "cleanup=done\n", "mode": "0644" },
+    "out/post.txt": { "exists": true, "content": "continued=yes\n", "mode": "0644" }
+  }
+}

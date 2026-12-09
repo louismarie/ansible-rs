@@ -1,0 +1,14 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Mid-play meta flush_handlers verification\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Write primary config\n      copy:\n        content: \"version=2\\n\"\n        dest: /out/primary.conf\n        mode: \"0644\"\n      notify: materialize reload marker\n    - name: Flush handlers mid-play\n      meta: flush_handlers\n    - name: Check that handler already materialized marker\n      stat:\n        path: /out/reloaded.marker\n      register: mstat\n    - name: Assert handler ran before subsequent task\n      assert:\n        that:\n          - mstat.stat.exists\n  handlers:\n    - name: materialize reload marker\n      copy:\n        content: \"flushed=true\\n\"\n        dest: /out/reloaded.marker\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 4, "changed": 2, "failed": 0 }
+  },
+  "expected_handlers": ["materialize reload marker"],
+  "expected_files": {
+    "out/primary.conf": { "exists": true, "content": "version=2\n", "mode": "0644" },
+    "out/reloaded.marker": { "exists": true, "content": "flushed=true\n", "mode": "0644" }
+  },
+  "verify_idempotent": true
+}

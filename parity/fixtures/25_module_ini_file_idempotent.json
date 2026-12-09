@@ -1,0 +1,22 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/app.ini": "[server]\nhost = 0.0.0.0\nport = 8000\nlegacy_flag = true\n"
+  },
+  "playbook": "- name: Manage INI configuration with ini_file\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Update server port\n      ini_file:\n        path: /etc/app.ini\n        section: server\n        option: port\n        value: \"9090\"\n    - name: Remove legacy flag\n      ini_file:\n        path: /etc/app.ini\n        section: server\n        option: legacy_flag\n        state: absent\n    - name: Add compact cache section\n      ini_file:\n        path: /etc/app.ini\n        section: cache\n        option: ttl\n        value: \"300\"\n        no_extra_spaces: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 3, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/app.ini": {
+      "exists": true,
+      "content": "[server]\nhost = 0.0.0.0\nport = 9090\n\n[cache]\nttl=300\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true,
+  "skip_live_oracle_playbook": true
+}

@@ -1,0 +1,28 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "mock_http_routes": {
+    "/api/health": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"service\":\"ansible-rs\",\"healthy\":true,\"nodes\":3}"
+    },
+    "/api/deploy": {
+      "status": 201,
+      "content_type": "application/json",
+      "body": "{\"deployment_id\":\"dep-42\",\"accepted\":true}"
+    }
+  },
+  "playbook": "- name: Exercise uri module against live local HTTP mock server\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: GET health endpoint\n      uri:\n        url: \"{{ mock_http_url }}/api/health\"\n        method: GET\n        return_content: true\n        status_code: [200]\n      register: health\n    - name: POST deployment payload\n      uri:\n        url: \"{{ mock_http_url }}/api/deploy\"\n        method: POST\n        body_format: json\n        body:\n          env: prod\n        status_code: [200, 201]\n        return_content: true\n      register: deploy\n    - name: Verify JSON responses from uri\n      assert:\n        that:\n          - health.status == 200\n          - health.json.healthy == true\n          - health.json.nodes == 3\n          - deploy.status == 201\n          - deploy.json.deployment_id == 'dep-42'\n    - name: Persist fetched status summary\n      copy:\n        content: \"service={{ health.json.service }} dep={{ deploy.json.deployment_id }}\\n\"\n        dest: /out/http_result.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 4, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "out/http_result.txt": {
+      "exists": true,
+      "content": "service=ansible-rs dep=dep-42\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

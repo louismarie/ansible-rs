@@ -1,0 +1,9 @@
+{
+  "benchmark_scale": {
+    "hosts": 500,
+    "tasks": 50
+  },
+  "options": {
+    "forks": 32
+  }
+}

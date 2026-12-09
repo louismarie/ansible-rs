@@ -1,5 +1,6 @@
 {
   "inventory": "[prod:children]\nweb\n\n[prod:vars]\nenv=prod\nhttp_port=80\n\n[web]\nweb1 ansible_host=10.0.0.1 http_port=8080\nweb2 ansible_host=10.0.0.2\n\n[web:vars]\nworker_procs=4\n",
+  "preseed_dirs": ["etc"],
   "playbook": "- name: Configure web\n  hosts: web\n  vars:\n    app_name: demo\n  tasks:\n    - name: Render config\n      template:\n        src: app.conf.j2\n        dest: \"/etc/{{ inventory_hostname }}-app.conf\"\n",
   "inline_files": {
     "app.conf.j2": "app={{ app_name }}\nhost={{ inventory_hostname }}\nport={{ http_port }}\nenv={{ env }}\nworkers={{ worker_procs }}\n"

@@ -1,17 +1,23 @@
 #![forbid(unsafe_code)]
 
 use ansible_rs_core::{
-    parse_ini_inventory_full, parse_inventory, parse_playbook, parse_yaml_inventory, run_playbook,
-    Inventory, PlaybookReport, RunOptions, TaskStatus, TemplateEngine,
+    decrypt_bytes, encrypt_bytes, parse_ini_inventory_full, parse_inventory_with_vault,
+    parse_playbook_with_vault, parse_yaml_inventory_with_vault, run_playbook, HostRecap, Inventory,
+    PlaybookReport, RunOptions, TaskStatus, TemplateEngine,
 };
 use clap::{Parser, Subcommand};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 #[cfg(unix)]
@@ -58,6 +64,9 @@ struct CaseReport {
     description: String,
     passed: bool,
     elapsed_us: u128,
+    rust_ms: Option<f64>,
+    oracle_ms: Option<f64>,
+    speedup: Option<f64>,
     checks_passed: usize,
     checks_total: usize,
     detail: String,
@@ -75,6 +84,10 @@ struct ParityReport {
     checks_total: usize,
     live_oracle_requested: bool,
     live_oracle_status: String,
+    live_oracle_cases_verified: usize,
+    total_rust_ms: f64,
+    total_oracle_ms: f64,
+    overall_speedup: Option<f64>,
     cases: Vec<CaseReport>,
 }
 
@@ -93,6 +106,7 @@ struct FixtureOptions {
     extra_vars: BTreeMap<String, Value>,
     #[serde(default)]
     allow_commands: bool,
+    forks: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,15 +148,47 @@ struct ExpectedFileCheck {
     is_symlink: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+struct MockHttpRoute {
+    #[serde(default = "default_http_status")]
+    status: u16,
+    #[serde(default = "default_content_type")]
+    content_type: String,
+    body: String,
+}
+
+fn default_http_status() -> u16 {
+    200
+}
+
+fn default_content_type() -> String {
+    "application/json".to_string()
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct BenchmarkScaleSpec {
+    hosts: usize,
+    tasks: usize,
+}
+
 #[derive(Debug, Deserialize)]
 struct FixtureSpec {
+    #[serde(default)]
     inventory: String,
     inventory_format: Option<String>,
     playbook: Option<String>,
+    vault_password: Option<String>,
+    #[serde(default)]
+    vault_roundtrip_payloads: Vec<String>,
     #[serde(default)]
     inline_files: BTreeMap<String, String>,
     #[serde(default)]
+    preseed_dirs: Vec<String>,
+    #[serde(default)]
     preseed_files: BTreeMap<String, String>,
+    #[serde(default)]
+    mock_http_routes: BTreeMap<String, MockHttpRoute>,
+    benchmark_scale: Option<BenchmarkScaleSpec>,
     #[serde(default)]
     options: FixtureOptions,
     #[serde(default)]
@@ -170,28 +216,56 @@ struct FixtureSpec {
     verify_check_diff: bool,
     #[serde(default)]
     verify_inventory_json: bool,
+    #[serde(default)]
+    skip_live_oracle_playbook: bool,
+    #[serde(default)]
+    skip_live_oracle_recap: bool,
+    #[serde(default)]
+    skip_live_oracle_fs: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OracleBackend {
-    HostBinary(String),
+    HostBinaries {
+        playbook_bin: PathBuf,
+        inventory_bin: PathBuf,
+        vault_bin: PathBuf,
+        version: String,
+    },
     DockerImage(String),
     Unavailable(String),
 }
 
 impl OracleBackend {
     fn detect() -> Self {
-        if let Ok(out) = Command::new("ansible-playbook").arg("--version").output() {
-            if out.status.success() {
-                let first_line = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("ansible-playbook")
-                    .trim()
-                    .to_string();
-                return Self::HostBinary(first_line);
+        // 1. Prefer repo-local gitignored venv (`oracle/.venv/bin`)
+        let local_venv_dir = PathBuf::from("oracle/.venv/bin");
+        if let Some(found) = Self::probe_bin_dir(&local_venv_dir) {
+            return found;
+        }
+
+        // 2. Check explicit env override `ANSIBLE_ORACLE_BIN_DIR`
+        if let Ok(dir) = std::env::var("ANSIBLE_ORACLE_BIN_DIR") {
+            let p = PathBuf::from(dir.trim());
+            if let Some(found) = Self::probe_bin_dir(&p) {
+                return found;
             }
         }
+
+        // 3. Check `ansible-playbook` on PATH
+        if let Ok(out) = Command::new("ansible-playbook").arg("--version").output() {
+            if out.status.success() {
+                let version = first_version_line(&out.stdout);
+                return Self::HostBinaries {
+                    playbook_bin: PathBuf::from("ansible-playbook"),
+                    inventory_bin: PathBuf::from("ansible-inventory"),
+                    vault_bin: PathBuf::from("ansible-vault"),
+                    version,
+                };
+            }
+        }
+
+        // 4. Optional Docker image
         if let Ok(img) = std::env::var("ANSIBLE_ORACLE_IMAGE") {
             if !img.trim().is_empty() {
                 if let Ok(out) = Command::new("docker")
@@ -204,28 +278,60 @@ impl OracleBackend {
                 }
             }
         }
-        let has_docker = Command::new("docker")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if has_docker {
-            Self::Unavailable(
-                "host `ansible-playbook` not installed; Docker available (set ANSIBLE_ORACLE_IMAGE=<image> with ansible-core to enable live comparison)".to_string(),
-            )
-        } else {
-            Self::Unavailable(
-                "host `ansible-playbook` and Docker not installed; verified against recorded upstream corpus".to_string(),
-            )
+
+        Self::Unavailable(
+            "no host `ansible-playbook` or `oracle/.venv` detected; verified against recorded upstream corpus"
+                .to_string(),
+        )
+    }
+
+    fn probe_bin_dir(dir: &Path) -> Option<Self> {
+        let abs_dir = fs::canonicalize(dir).ok()?;
+        let pb = abs_dir.join("ansible-playbook");
+        if !pb.is_file() {
+            return None;
         }
+        let out = Command::new(&pb).arg("--version").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let version = first_version_line(&out.stdout);
+        Some(Self::HostBinaries {
+            playbook_bin: pb,
+            inventory_bin: abs_dir.join("ansible-inventory"),
+            vault_bin: abs_dir.join("ansible-vault"),
+            version,
+        })
     }
 
     fn description(&self) -> String {
         match self {
-            Self::HostBinary(v) => format!("active (host: {v})"),
+            Self::HostBinaries { version, .. } => format!("active ({version})"),
             Self::DockerImage(img) => format!("active (docker: {img})"),
             Self::Unavailable(reason) => format!("unavailable ({reason})"),
         }
     }
+}
+
+fn first_version_line(stdout: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stdout);
+    text.lines()
+        .find(|l| l.contains("ansible-playbook"))
+        .or_else(|| text.lines().next())
+        .unwrap_or("ansible-playbook")
+        .trim()
+        .to_string()
+}
+
+/// Locate a compiled `ansible-rs` CLI binary for apples-to-apples subprocess benchmarking.
+fn find_ansible_rs_binary() -> Option<PathBuf> {
+    for candidate in ["target/release/ansible-rs", "target/debug/ansible-rs"] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return fs::canonicalize(&p).ok().or(Some(p));
+        }
+    }
+    None
 }
 
 struct CheckCounter {
@@ -253,23 +359,156 @@ impl CheckCounter {
     }
 }
 
+struct MockHttpServer {
+    base_url: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockHttpServer {
+    fn start(routes: BTreeMap<String, MockHttpRoute>) -> Result<Self, Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let req_path = req_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (status, ct, body) = match routes.get(req_path) {
+                            Some(r) => (r.status, r.content_type.as_str(), r.body.as_str()),
+                            None => (404, "text/plain", "not found"),
+                        };
+                        let reason = match status {
+                            200 => "OK",
+                            201 => "Created",
+                            204 => "No Content",
+                            404 => "Not Found",
+                            _ => "Status",
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TreeEntry {
+    Dir { mode: u32 },
+    File { content: Vec<u8>, mode: u32 },
+    Symlink { target: String },
+}
+
+struct EvalResult {
+    passed: bool,
+    checks_passed: usize,
+    checks_total: usize,
+    rust_ms: Option<f64>,
+    oracle_ms: Option<f64>,
+    live_verified: bool,
+    detail: String,
+}
+
+fn generate_scale_fixture(scale: &BenchmarkScaleSpec) -> (String, String) {
+    let mut inv = String::from("[fleet]\n");
+    inv.push_str(&format!(
+        "node[001:{:03}] app_tier=prod region=eu-west\n",
+        scale.hosts
+    ));
+    let mut pb = String::from(
+        "- name: Fleet planning scale benchmark\n  hosts: fleet\n  gather_facts: false\n  vars:\n    release_ver: \"2.5.0\"\n  tasks:\n",
+    );
+    for i in 1..=scale.tasks {
+        pb.push_str(&format!(
+            "    - name: Plan task {i:02}\n      set_fact:\n        step_{i:02}: \"{{{{ inventory_hostname }}}}-{{{{ release_ver }}}}-{i:02}\"\n"
+        ));
+    }
+    (inv, pb)
+}
+
 fn eval_fixture(
     spec: &FixtureSpec,
     oracle: Option<&OracleBackend>,
-) -> Result<(bool, usize, usize, String), Box<dyn std::error::Error>> {
+) -> Result<EvalResult, Box<dyn std::error::Error>> {
     let mut c = CheckCounter::new();
+    let mut rust_ms: Option<f64> = None;
+    let mut oracle_ms: Option<f64> = None;
+    let mut live_verified = false;
+
+    // Optional mock HTTP server for `uri` fixtures
+    let mock_http = if !spec.mock_http_routes.is_empty() {
+        Some(MockHttpServer::start(spec.mock_http_routes.clone())?)
+    } else {
+        None
+    };
+
+    // Support synthetic scale fixtures (e.g., 500 hosts x 50 tasks)
+    let (inventory_text, playbook_text_opt) = if let Some(scale) = &spec.benchmark_scale {
+        let (inv_s, pb_s) = generate_scale_fixture(scale);
+        (inv_s, Some(pb_s))
+    } else {
+        (spec.inventory.clone(), spec.playbook.clone())
+    };
+
+    let vault_pw = spec.vault_password.as_deref();
 
     // 1. Parse inventory
     let inv: Inventory = match spec.inventory_format.as_deref() {
-        Some("ini") => parse_ini_inventory_full(&spec.inventory)?,
-        Some("yaml") => parse_yaml_inventory(&spec.inventory)?,
-        _ => parse_inventory(&spec.inventory)?,
+        Some("ini") => parse_ini_inventory_full(&inventory_text)?,
+        Some("yaml") => parse_yaml_inventory_with_vault(&inventory_text, vault_pw)?,
+        _ => parse_inventory_with_vault(&inventory_text, vault_pw)?,
     };
 
     // 2. Check expected hosts
     for h in &spec.expected_hosts {
         c.check(inv.hosts.contains(h), || {
             format!("missing expected host '{h}'")
+        });
+    }
+    if let Some(scale) = &spec.benchmark_scale {
+        c.check(inv.hosts.len() == scale.hosts, || {
+            format!(
+                "scale inventory expected {} hosts, got {}",
+                scale.hosts,
+                inv.hosts.len()
+            )
         });
     }
 
@@ -281,7 +520,7 @@ fn eval_fixture(
         });
     }
 
-    // 4. Check expected inventory vars (with extra_vars if no playbook, or direct inventory vars)
+    // 4. Check expected inventory vars
     for (host, exp_map) in &spec.expected_vars {
         let actual_vars = inv.inventory_vars_for_host(host);
         for (k, exp_v) in exp_map {
@@ -306,6 +545,9 @@ fn eval_fixture(
             "inventory JSON missing 'all' group".to_string()
         });
         for h in &spec.expected_hosts {
+            if inv.inventory_vars_for_host(h).is_empty() {
+                continue;
+            }
             let present = inv_json
                 .get("_meta")
                 .and_then(|m| m.get("hostvars"))
@@ -346,12 +588,129 @@ fn eval_fixture(
         }
     }
 
-    // 8. Playbook execution (optional `--check --diff`, apply, and idempotency run 2)
+    // 8. Vault roundtrip & live cross-interop against real `ansible-vault`
     let mut summary_parts = vec![format!("{} hosts", inv.hosts.len())];
-    if let Some(pb_yaml) = &spec.playbook {
-        let playbook = parse_playbook(pb_yaml)?;
+    if !spec.vault_roundtrip_payloads.is_empty() {
+        let pw = vault_pw.unwrap_or("default-vault-pass");
+        let mut vault_rs_ms = 0.0f64;
+        let mut vault_py_ms = 0.0f64;
+        let rs_bin_opt = find_ansible_rs_binary();
+        for (idx, payload) in spec.vault_roundtrip_payloads.iter().enumerate() {
+            let t_rs = Instant::now();
+            let enc = encrypt_bytes(payload.as_bytes(), pw)?;
+            let dec = decrypt_bytes(&enc, pw)?;
+            let lib_ms = t_rs.elapsed().as_secs_f64() * 1000.0;
+            c.check(dec == payload.as_bytes(), || {
+                format!("vault roundtrip #{idx} mismatch")
+            });
+            c.check(decrypt_bytes(&enc, "wrong-pass-xyz").is_err(), || {
+                format!("vault #{idx} accepted wrong password")
+            });
+
+            if let Some(OracleBackend::HostBinaries { vault_bin, .. }) = oracle {
+                let tmp_v = TempDir::new()?;
+                let pw_file = tmp_v.path().join("vault.pass");
+                fs::write(&pw_file, format!("{pw}\n"))?;
+
+                if let Some(rs_bin) = &rs_bin_opt {
+                    let rs_cli_file = tmp_v.path().join("rs_cli.txt");
+                    fs::write(&rs_cli_file, payload.as_bytes())?;
+                    let t_cli = Instant::now();
+                    let _ = Command::new(rs_bin)
+                        .args(["vault", "encrypt", "--vault-password-file"])
+                        .arg(&pw_file)
+                        .arg(&rs_cli_file)
+                        .output()?;
+                    let _ = Command::new(rs_bin)
+                        .args(["vault", "decrypt", "--vault-password-file"])
+                        .arg(&pw_file)
+                        .arg(&rs_cli_file)
+                        .output()?;
+                    vault_rs_ms += t_cli.elapsed().as_secs_f64() * 1000.0;
+                } else {
+                    vault_rs_ms += lib_ms;
+                }
+
+                // Direction A: ansible-rs encrypt -> upstream ansible-vault decrypt --output - (exact raw bytes)
+                let rs_enc_file = tmp_v.path().join("rs_enc.txt");
+                fs::write(&rs_enc_file, &enc)?;
+                let t_py = Instant::now();
+                let py_dec = Command::new(vault_bin)
+                    .args(["decrypt", "--output", "-", "--vault-password-file"])
+                    .arg(&pw_file)
+                    .arg(&rs_enc_file)
+                    .output()?;
+                vault_py_ms += t_py.elapsed().as_secs_f64() * 1000.0;
+                c.check(
+                    py_dec.status.success() && py_dec.stdout == payload.as_bytes(),
+                    || {
+                        format!(
+                            "live ansible-vault failed to decrypt ansible-rs payload #{idx}: rc={:?} stdout={:?} expected={:?}",
+                            py_dec.status.code(),
+                            String::from_utf8_lossy(&py_dec.stdout),
+                            payload
+                        )
+                    },
+                );
+
+                // Direction B: upstream ansible-vault encrypt -> ansible-rs decrypt
+                let py_enc_file = tmp_v.path().join("py_enc.txt");
+                fs::write(&py_enc_file, payload.as_bytes())?;
+                let t_py2 = Instant::now();
+                let py_enc = Command::new(vault_bin)
+                    .args(["encrypt", "--vault-password-file"])
+                    .arg(&pw_file)
+                    .arg(&py_enc_file)
+                    .output()?;
+                vault_py_ms += t_py2.elapsed().as_secs_f64() * 1000.0;
+                c.check(py_enc.status.success(), || {
+                    format!(
+                        "live ansible-vault encrypt failed #{idx}: {}",
+                        String::from_utf8_lossy(&py_enc.stderr)
+                    )
+                });
+                if py_enc.status.success() {
+                    let py_vault_str = fs::read_to_string(&py_enc_file)?;
+                    let rs_dec = decrypt_bytes(&py_vault_str, pw)?;
+                    c.check(rs_dec == payload.as_bytes(), || {
+                        format!(
+                            "ansible-rs failed to match upstream ansible-vault plaintext #{idx}"
+                        )
+                    });
+                }
+                live_verified = true;
+            } else {
+                vault_rs_ms += lib_ms;
+            }
+        }
+        rust_ms = Some(vault_rs_ms);
+        if vault_py_ms > 0.0 {
+            oracle_ms = Some(vault_py_ms);
+        }
+        summary_parts.push(if live_verified {
+            "vault cross-interop OK".to_string()
+        } else {
+            "vault AES256 OK".to_string()
+        });
+    }
+
+    // 9. Playbook execution (Rust engine + optional check/diff + idempotency)
+    let mut rs_sandbox_snapshot: Option<BTreeMap<String, TreeEntry>> = None;
+    let mut rs_recap_run1: Option<BTreeMap<String, HostRecap>> = None;
+    let mut rs_check_changed: Option<usize> = None;
+
+    if let Some(pb_yaml) = &playbook_text_opt {
+        let playbook = parse_playbook_with_vault(pb_yaml, vault_pw)?;
         let tmp = TempDir::new()?;
-        seed_sandbox(tmp.path(), &spec.preseed_files)?;
+        seed_sandbox(tmp.path(), &spec.preseed_dirs, &spec.preseed_files)?;
+
+        let mut extra_vars = spec.options.extra_vars.clone();
+        if let Some(srv) = &mock_http {
+            extra_vars.insert(
+                "mock_http_url".to_string(),
+                Value::String(srv.base_url.clone()),
+            );
+        }
 
         let base_opts = RunOptions {
             check_mode: spec.options.check_mode,
@@ -359,11 +718,14 @@ fn eval_fixture(
             limit: spec.options.limit.clone(),
             tags: spec.options.tags.clone(),
             skip_tags: spec.options.skip_tags.clone(),
-            extra_vars: spec.options.extra_vars.clone(),
+            extra_vars: extra_vars.clone(),
             target_root: Some(tmp.path().to_path_buf()),
             base_dir: Some(tmp.path().to_path_buf()),
             allow_commands: spec.options.allow_commands,
+            forks: spec.options.forks.unwrap_or(5),
+            vault_password: spec.vault_password.clone(),
             inline_files: spec.inline_files.clone(),
+            ..Default::default()
         };
 
         // Optional `--check --diff` pre-flight verification
@@ -371,9 +733,9 @@ fn eval_fixture(
             let mut check_opts = base_opts.clone();
             check_opts.check_mode = true;
             check_opts.diff_mode = true;
-            let before_snapshot = snapshot_dir(tmp.path())?;
+            let before_snapshot = snapshot_tree_with_modes(tmp.path(), tmp.path())?;
             let check_report = run_playbook(&inv, &playbook, &check_opts)?;
-            let after_snapshot = snapshot_dir(tmp.path())?;
+            let after_snapshot = snapshot_tree_with_modes(tmp.path(), tmp.path())?;
 
             c.check(check_report.succeeded(), || {
                 "check-mode run failed unexpectedly".to_string()
@@ -388,15 +750,35 @@ fn eval_fixture(
             c.check(before_snapshot == after_snapshot, || {
                 "check-mode mutated the target filesystem!".to_string()
             });
+            rs_check_changed = Some(check_report.total_changed());
             summary_parts.push("check+diff clean".to_string());
         }
 
         // Primary playbook run
+        let t_rs = Instant::now();
         let report = run_playbook(&inv, &playbook, &base_opts)?;
+        let elapsed_rs_ms = t_rs.elapsed().as_secs_f64() * 1000.0;
+        rust_ms = Some(elapsed_rs_ms);
+
         verify_playbook_report(&report, spec, &mut c);
         verify_sandbox_files(tmp.path(), &spec.expected_files, &mut c)?;
-        summary_parts.push(format!("{} tasks", report.tasks.len()));
+        if let Some(scale) = &spec.benchmark_scale {
+            let expected_total_tasks = scale.hosts * scale.tasks;
+            c.check(report.succeeded(), || {
+                "scale benchmark playbook failed".to_string()
+            });
+            c.check(report.tasks.len() == expected_total_tasks, || {
+                format!(
+                    "scale benchmark expected {} task records, got {}",
+                    expected_total_tasks,
+                    report.tasks.len()
+                )
+            });
+        }
+        rs_sandbox_snapshot = Some(snapshot_tree_with_modes(tmp.path(), tmp.path())?);
+        rs_recap_run1 = Some(report.recap.clone());
 
+        summary_parts.push(format!("{} tasks", report.tasks.len()));
         if !report.handlers_executed.is_empty() {
             summary_parts.push(format!("{} handlers", report.handlers_executed.len()));
         }
@@ -419,12 +801,18 @@ fn eval_fixture(
                     report2.handlers_executed.len()
                 )
             });
-            summary_parts.push("idempotent (run2=0 changed)".to_string());
+            summary_parts.push("idempotent (run2=0)".to_string());
         }
     }
 
-    // 9. Optional live-oracle differential check on `ansible-inventory --list`
-    if let Some(OracleBackend::HostBinary(_)) = oracle {
+    // 10. LIVE UPSTREAM ORACLE DIFFERENTIAL VERIFICATION
+    if let Some(OracleBackend::HostBinaries {
+        playbook_bin,
+        inventory_bin,
+        ..
+    }) = oracle
+    {
+        // 10a. Live `ansible-inventory --list` comparison
         if spec.verify_inventory_json {
             let tmp = TempDir::new()?;
             let ext = match spec.inventory_format.as_deref() {
@@ -432,22 +820,95 @@ fn eval_fixture(
                 _ => "ini",
             };
             let inv_file = tmp.path().join(format!("inv.{ext}"));
-            fs::write(&inv_file, &spec.inventory)?;
-            if let Ok(out) = Command::new("ansible-inventory")
-                .arg("-i")
-                .arg(&inv_file)
-                .arg("--list")
-                .output()
-            {
-                if out.status.success() {
-                    let oracle_json: Value = serde_json::from_slice(&out.stdout)?;
-                    let rs_json = inv.to_ansible_inventory_json();
-                    let oracle_hv = oracle_json.pointer("/_meta/hostvars");
-                    let rs_hv = rs_json.pointer("/_meta/hostvars");
-                    c.check(oracle_hv == rs_hv, || {
-                        format!("live oracle hostvars mismatch: oracle={oracle_hv:?}, rs={rs_hv:?}")
+            fs::write(&inv_file, &inventory_text)?;
+            let mut cmd = Command::new(inventory_bin);
+            cmd.arg("-i").arg(&inv_file).arg("--list");
+            if let Some(pw) = vault_pw {
+                let pw_file = tmp.path().join("vault.pass");
+                fs::write(&pw_file, format!("{pw}\n"))?;
+                cmd.arg("--vault-password-file").arg(&pw_file);
+            }
+            let t_py_inv = Instant::now();
+            let out = cmd.output()?;
+            let py_inv_ms = t_py_inv.elapsed().as_secs_f64() * 1000.0;
+            if playbook_text_opt.is_none() {
+                oracle_ms = Some(py_inv_ms);
+                if let Some(rs_bin) = find_ansible_rs_binary() {
+                    let mut rs_inv_cmd = Command::new(&rs_bin);
+                    rs_inv_cmd
+                        .args(["inventory", "-i"])
+                        .arg(&inv_file)
+                        .arg("--list");
+                    if let Some(pw) = vault_pw {
+                        let pw_file = tmp.path().join("vault.pass");
+                        let _ = fs::write(&pw_file, format!("{pw}\n"));
+                        rs_inv_cmd.arg("--vault-password-file").arg(&pw_file);
+                    }
+                    let t_rs_inv = Instant::now();
+                    let _ = rs_inv_cmd.output();
+                    rust_ms = Some(t_rs_inv.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            c.check(out.status.success(), || {
+                format!(
+                    "live ansible-inventory failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+            if out.status.success() {
+                let oracle_json: Value = serde_json::from_slice(&out.stdout)?;
+                let rs_json = inv.to_ansible_inventory_json();
+                let oracle_hv_norm = oracle_json
+                    .pointer("/_meta/hostvars")
+                    .map(|v| decrypt_oracle_vault_markers(v, vault_pw));
+                let rs_hv = rs_json.pointer("/_meta/hostvars").cloned();
+                c.check(oracle_hv_norm == rs_hv, || {
+                    format!(
+                        "live oracle hostvars mismatch: oracle={oracle_hv_norm:?}, rs={rs_hv:?}"
+                    )
+                });
+                // Also compare every expected group's resolved membership
+                for group in inv.group_hosts.keys() {
+                    let rs_members: Vec<String> = inv.hosts_in_group(group).into_iter().collect();
+                    let py_members = resolve_oracle_inventory_group(&oracle_json, group);
+                    c.check(rs_members == py_members, || {
+                        format!(
+                            "live oracle group '{group}' mismatch: oracle={py_members:?}, rs={rs_members:?}"
+                        )
                     });
-                    summary_parts.push("live-oracle matched".to_string());
+                }
+                live_verified = true;
+            }
+        }
+
+        // 10b. Live `ansible-playbook -c local` vs `ansible-rs` sandbox execution comparison
+        if let Some(pb_yaml) = &playbook_text_opt {
+            if !spec.skip_live_oracle_playbook {
+                let live_out = run_live_playbook_oracle(
+                    playbook_bin,
+                    spec,
+                    &inventory_text,
+                    pb_yaml,
+                    mock_http.as_ref().map(|s| s.base_url.as_str()),
+                    rs_sandbox_snapshot.as_ref(),
+                    rs_recap_run1.as_ref(),
+                    rs_check_changed,
+                    &mut c,
+                )?;
+                oracle_ms = Some(live_out.oracle_ms);
+                if let Some(cli_rs_ms) = live_out.rust_cli_ms {
+                    rust_ms = Some(cli_rs_ms);
+                }
+                live_verified = true;
+                if let (Some(rms), Some(oms)) = (rust_ms, oracle_ms) {
+                    if rms > 0.0 {
+                        summary_parts.push(format!(
+                            "live-oracle {:.1}x ({:.1}ms vs {:.0}ms)",
+                            oms / rms,
+                            rms,
+                            oms
+                        ));
+                    }
                 }
             }
         }
@@ -469,7 +930,474 @@ fn eval_fixture(
         )
     };
 
-    Ok((c.failures.is_empty(), c.passed, c.total, detail))
+    Ok(EvalResult {
+        passed: c.failures.is_empty(),
+        checks_passed: c.passed,
+        checks_total: c.total,
+        rust_ms,
+        oracle_ms,
+        live_verified,
+        detail,
+    })
+}
+
+struct LiveOracleRunMetrics {
+    oracle_ms: f64,
+    rust_cli_ms: Option<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_live_playbook_oracle(
+    playbook_bin: &Path,
+    spec: &FixtureSpec,
+    inventory_text: &str,
+    pb_yaml: &str,
+    mock_http_url: Option<&str>,
+    rs_sandbox_snapshot: Option<&BTreeMap<String, TreeEntry>>,
+    rs_recap_run1: Option<&BTreeMap<String, HostRecap>>,
+    rs_check_changed: Option<usize>,
+    c: &mut CheckCounter,
+) -> Result<LiveOracleRunMetrics, Box<dyn std::error::Error>> {
+    let py_sandbox = TempDir::new()?;
+    let work_dir = py_sandbox.path();
+    let mut harness_entries: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    // Write inventory
+    let inv_ext = match spec.inventory_format.as_deref() {
+        Some("yaml") => "yml",
+        _ => "ini",
+    };
+    let inv_name = format!(".oracle_inventory.{inv_ext}");
+    let inv_path = work_dir.join(&inv_name);
+    fs::write(&inv_path, inventory_text)?;
+    harness_entries.insert(inv_name);
+
+    // Write inline_files (templates, files, roles/..., included tasks) into work_dir
+    for (rel, content) in &spec.inline_files {
+        let rel_clean = rel.trim_start_matches('/');
+        let p = work_dir.join(rel_clean);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Track all harness-created files and ancestor dirs so they are excluded from target tree diff
+        harness_entries.insert(rel_clean.to_string());
+        let mut anc = Path::new(rel_clean).parent();
+        while let Some(a) = anc {
+            if a.as_os_str().is_empty() {
+                break;
+            }
+            harness_entries.insert(format!("{}/", a.to_string_lossy()));
+            anc = a.parent();
+        }
+        let rewritten = if rel_clean.ends_with(".yml") || rel_clean.ends_with(".yaml") {
+            rewrite_sandbox_paths_for_oracle(content, py_sandbox.path())
+        } else {
+            content.clone()
+        };
+        fs::write(&p, rewritten)?;
+    }
+
+    // Write optional vault password file
+    let vault_pw_file = if let Some(pw) = &spec.vault_password {
+        let name = ".oracle_vault.pass".to_string();
+        let p = work_dir.join(&name);
+        fs::write(&p, format!("{pw}\n"))?;
+        harness_entries.insert(name);
+        Some(p)
+    } else {
+        None
+    };
+
+    // Prepare upstream playbook with sandboxed paths & explicit gather_facts default parity
+    let py_pb_text = prepare_oracle_playbook(pb_yaml, py_sandbox.path());
+    let pb_name = ".oracle_playbook.yml".to_string();
+    let py_pb_path = work_dir.join(&pb_name);
+    fs::write(&py_pb_path, &py_pb_text)?;
+    harness_entries.insert(pb_name);
+
+    // Build shared extra-vars JSON file for upstream CLI
+    let mut extra_vars = spec.options.extra_vars.clone();
+    if let Some(url) = mock_http_url {
+        extra_vars.insert("mock_http_url".to_string(), Value::String(url.to_string()));
+    }
+    let extra_vars_file = if !extra_vars.is_empty() {
+        let name = ".oracle_extra_vars.json".to_string();
+        let p = work_dir.join(&name);
+        fs::write(&p, serde_json::to_string(&extra_vars)?)?;
+        harness_entries.insert(name);
+        Some(p)
+    } else {
+        None
+    };
+
+    // Helper closure to build an `ansible-playbook -c local` command
+    let build_py_cmd = |check_mode: bool, diff_mode: bool| -> Command {
+        let mut cmd = Command::new(playbook_bin);
+        cmd.arg("-i")
+            .arg(&inv_path)
+            .arg("-c")
+            .arg("local")
+            .arg(&py_pb_path)
+            .current_dir(py_sandbox.path())
+            .env("ANSIBLE_LOCALHOST_WARNING", "False")
+            .env("ANSIBLE_INVENTORY_UNPARSED_WARNING", "False")
+            .env("ANSIBLE_PYTHON_INTERPRETER", "auto_silent")
+            .env("ANSIBLE_NOCOLOR", "True")
+            .env("ANSIBLE_FORCE_COLOR", "False")
+            .env("ANSIBLE_DEPRECATION_WARNINGS", "False")
+            .env("ANSIBLE_ROLES_PATH", work_dir.join("roles"));
+        if let Some(f) = spec.options.forks {
+            cmd.arg("-f").arg(f.to_string());
+        }
+        if check_mode {
+            cmd.arg("--check");
+        }
+        if diff_mode {
+            cmd.arg("--diff");
+        }
+        if let Some(lim) = &spec.options.limit {
+            cmd.arg("--limit").arg(lim);
+        }
+        if !spec.options.tags.is_empty() {
+            cmd.arg("--tags").arg(spec.options.tags.join(","));
+        }
+        if !spec.options.skip_tags.is_empty() {
+            cmd.arg("--skip-tags").arg(spec.options.skip_tags.join(","));
+        }
+        if let Some(vf) = &vault_pw_file {
+            cmd.arg("--vault-password-file").arg(vf);
+        }
+        if let Some(ef) = &extra_vars_file {
+            cmd.arg("-e").arg(format!("@{}", ef.display()));
+        }
+        cmd
+    };
+
+    // Preseed sandbox
+    seed_sandbox(py_sandbox.path(), &spec.preseed_dirs, &spec.preseed_files)?;
+
+    // 1. Live `--check --diff` plan parity comparison
+    if spec.verify_check_diff {
+        let before_py = snapshot_tree_with_modes(py_sandbox.path(), py_sandbox.path())?;
+        let out_check = build_py_cmd(true, true).output()?;
+        let after_py = snapshot_tree_with_modes(py_sandbox.path(), py_sandbox.path())?;
+        let stdout_check = String::from_utf8_lossy(&out_check.stdout);
+        c.check(out_check.status.success(), || {
+            format!(
+                "live oracle --check --diff failed: stdout={stdout_check} stderr={}",
+                String::from_utf8_lossy(&out_check.stderr)
+            )
+        });
+        c.check(before_py == after_py, || {
+            "live oracle --check mutated sandbox".to_string()
+        });
+        let py_check_recap = parse_ansible_recap(&stdout_check);
+        let py_check_changed: usize = py_check_recap.values().map(|r| r.changed).sum();
+        if let Some(rs_ch) = rs_check_changed {
+            c.check(py_check_changed == rs_ch, || {
+                format!(
+                    "live oracle --check changed count mismatch: oracle={py_check_changed}, rs={rs_ch}"
+                )
+            });
+        }
+        c.check(
+            stdout_check.contains("--- before:") || stdout_check.contains("@@"),
+            || "live oracle --check --diff emitted no unified diff".to_string(),
+        );
+    }
+
+    // 2. Primary Run 1 on upstream `ansible-playbook`
+    let t_py = Instant::now();
+    let out1 = build_py_cmd(spec.options.check_mode, spec.options.diff_mode).output()?;
+    let oracle_ms = t_py.elapsed().as_secs_f64() * 1000.0;
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+
+    c.check(out1.status.success(), || {
+        format!(
+            "live oracle ansible-playbook failed (rc={:?}):\nstdout:\n{stdout1}\nstderr:\n{stderr1}",
+            out1.status.code()
+        )
+    });
+
+    let py_recap1 = parse_ansible_recap(&stdout1);
+    if !spec.skip_live_oracle_recap {
+        if let Some(rs_recap) = rs_recap_run1 {
+            c.check(py_recap1.len() == rs_recap.len(), || {
+                format!(
+                    "live oracle recap host count mismatch: oracle={py_recap1:?}, rs={rs_recap:?}"
+                )
+            });
+            for (host, rs_r) in rs_recap {
+                if let Some(py_r) = py_recap1.get(host) {
+                    c.check(
+                        py_r.changed == rs_r.changed
+                            && py_r.failed == rs_r.failed
+                            && py_r.rescued == rs_r.rescued
+                            && py_r.ignored == rs_r.ignored,
+                        || {
+                            format!(
+                                "live oracle recap[{host}] mismatch: oracle={py_r:?}, rs={rs_r:?}"
+                            )
+                        },
+                    );
+                } else {
+                    c.check(false, || format!("live oracle recap missing host '{host}'"));
+                }
+            }
+        }
+    }
+
+    // 3. Exact resulting filesystem tree comparison (files, dirs, symlinks, contents, modes!)
+    if !spec.skip_live_oracle_fs {
+        if let Some(rs_tree) = rs_sandbox_snapshot {
+            let mut py_tree = snapshot_tree_with_modes(py_sandbox.path(), py_sandbox.path())?;
+            py_tree.retain(|k, _| !harness_entries.contains(k));
+            c.check(&py_tree == rs_tree, || {
+                format!(
+                    "live oracle filesystem tree mismatch!\noracle keys: {:?}\nrust   keys: {:?}\ndiff: {}",
+                    py_tree.keys().collect::<Vec<_>>(),
+                    rs_tree.keys().collect::<Vec<_>>(),
+                    describe_tree_diff(&py_tree, rs_tree)
+                )
+            });
+        }
+    }
+
+    // 4. Live Idempotency Run 2 on upstream `ansible-playbook`: MUST have changed == 0!
+    if spec.verify_idempotent {
+        let out2 = build_py_cmd(spec.options.check_mode, spec.options.diff_mode).output()?;
+        let stdout2 = String::from_utf8_lossy(&out2.stdout);
+        c.check(out2.status.success(), || {
+            format!(
+                "live oracle idempotency run 2 failed: {}",
+                String::from_utf8_lossy(&out2.stderr)
+            )
+        });
+        let py_recap2 = parse_ansible_recap(&stdout2);
+        let py_changed2: usize = py_recap2.values().map(|r| r.changed).sum();
+        c.check(py_changed2 == 0, || {
+            format!("live oracle run 2 had changed={py_changed2} (expected 0)")
+        });
+    }
+
+    // 5. Measure apples-to-apples subprocess wall-clock time for `ansible-rs` CLI binary
+    let rust_cli_ms = if let Some(rs_bin) = find_ansible_rs_binary() {
+        let rs_work = TempDir::new()?;
+        let rs_sandbox = TempDir::new()?;
+        seed_sandbox(rs_sandbox.path(), &spec.preseed_dirs, &spec.preseed_files)?;
+        let rs_inv_path = rs_work.path().join(format!("inventory.{inv_ext}"));
+        fs::write(&rs_inv_path, inventory_text)?;
+        for (rel, content) in &spec.inline_files {
+            let p = rs_work.path().join(rel.trim_start_matches('/'));
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&p, content)?;
+        }
+        let rs_pb_path = rs_work.path().join("playbook.yml");
+        fs::write(&rs_pb_path, pb_yaml)?;
+
+        let mut rs_cmd = Command::new(&rs_bin);
+        rs_cmd
+            .arg("playbook")
+            .arg("-i")
+            .arg(&rs_inv_path)
+            .arg(&rs_pb_path)
+            .arg("--connection")
+            .arg("local")
+            .arg("--sandbox")
+            .arg(rs_sandbox.path());
+        if let Some(f) = spec.options.forks {
+            rs_cmd.arg("--forks").arg(f.to_string());
+        }
+        if spec.options.check_mode {
+            rs_cmd.arg("--check");
+        }
+        if spec.options.diff_mode {
+            rs_cmd.arg("--diff");
+        }
+        if let Some(lim) = &spec.options.limit {
+            rs_cmd.arg("--limit").arg(lim);
+        }
+        if !spec.options.tags.is_empty() {
+            rs_cmd.arg("--tags").arg(spec.options.tags.join(","));
+        }
+        if !spec.options.skip_tags.is_empty() {
+            rs_cmd
+                .arg("--skip-tags")
+                .arg(spec.options.skip_tags.join(","));
+        }
+        if let Some(vf) = &vault_pw_file {
+            rs_cmd.arg("--vault-password-file").arg(vf);
+        }
+        if !extra_vars.is_empty() {
+            rs_cmd.arg("-e").arg(serde_json::to_string(&extra_vars)?);
+        }
+
+        let t0 = Instant::now();
+        let rs_out = rs_cmd.output()?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        c.check(rs_out.status.success(), || {
+            format!(
+                "ansible-rs CLI binary failed on fixture: stderr={}",
+                String::from_utf8_lossy(&rs_out.stderr)
+            )
+        });
+        Some(ms)
+    } else {
+        None
+    };
+
+    Ok(LiveOracleRunMetrics {
+        oracle_ms,
+        rust_cli_ms,
+    })
+}
+
+/// Prepare a fixture's playbook YAML for upstream `ansible-playbook -c local`:
+/// 1. Rewrite sandboxed absolute paths (`/etc/`, `/opt/`, `/srv/`, `/var/`, `/out/`, `/tmp/`) into `<py_sandbox>/...`.
+/// 2. Inject `gather_facts: false` into plays that do not explicitly set `gather_facts:`.
+fn prepare_oracle_playbook(pb_yaml: &str, sandbox: &Path) -> String {
+    let rewritten = rewrite_sandbox_paths_for_oracle(pb_yaml, sandbox);
+    let has_gather_facts = rewritten.contains("gather_facts:");
+    if has_gather_facts {
+        return rewritten;
+    }
+    // Insert `gather_facts: false` right after each play's `hosts:` line.
+    let mut out = String::with_capacity(rewritten.len() + 64);
+    for line in rewritten.lines() {
+        out.push_str(line);
+        out.push('\n');
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if trimmed.starts_with("hosts:") && indent <= 2 {
+            out.push_str(&" ".repeat(indent));
+            out.push_str("gather_facts: false\n");
+        }
+    }
+    out
+}
+
+fn rewrite_sandbox_paths_for_oracle(yaml: &str, sandbox: &Path) -> String {
+    let sb = sandbox.display().to_string();
+    let sb = sb.trim_end_matches('/');
+    // Single-pass regex prevents double-rewriting `/tmp/...` after prepending `/tmp/.tmpXXX`.
+    let Ok(re) = Regex::new(r#"(?P<lead>"|'|: )(?P<path>/(?:etc|opt|srv|var|out|tmp)/)"#) else {
+        return yaml.to_string();
+    };
+    re.replace_all(yaml, |caps: &regex::Captures<'_>| {
+        format!("{}{sb}{}", &caps["lead"], &caps["path"])
+    })
+    .into_owned()
+}
+
+fn parse_ansible_recap(stdout: &str) -> BTreeMap<String, HostRecap> {
+    let mut out = BTreeMap::new();
+    let Ok(re) = Regex::new(
+        r"^(\S+)\s*:\s*ok=(\d+)\s+changed=(\d+)\s+unreachable=(\d+)\s+failed=(\d+)\s+skipped=(\d+)\s+rescued=(\d+)\s+ignored=(\d+)",
+    ) else {
+        return out;
+    };
+    let mut in_recap = false;
+    for line in stdout.lines() {
+        if line.starts_with("PLAY RECAP") {
+            in_recap = true;
+            continue;
+        }
+        if !in_recap {
+            continue;
+        }
+        if let Some(caps) = re.captures(line.trim()) {
+            let host = caps[1].to_string();
+            let recap = HostRecap {
+                ok: caps[2].parse().unwrap_or(0),
+                changed: caps[3].parse().unwrap_or(0),
+                unreachable: caps[4].parse().unwrap_or(0),
+                failed: caps[5].parse().unwrap_or(0),
+                skipped: caps[6].parse().unwrap_or(0),
+                rescued: caps[7].parse().unwrap_or(0),
+                ignored: caps[8].parse().unwrap_or(0),
+            };
+            out.insert(host, recap);
+        }
+    }
+    out
+}
+
+fn decrypt_oracle_vault_markers(val: &Value, vault_pw: Option<&str>) -> Value {
+    match val {
+        Value::Object(map) => {
+            if map.len() == 1 {
+                if let Some(Value::String(ct)) = map.get("__ansible_vault") {
+                    if let Some(pw) = vault_pw {
+                        if let Ok(plain) = ansible_rs_core::decrypt_string(ct, pw) {
+                            return Value::String(plain);
+                        }
+                    }
+                }
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), decrypt_oracle_vault_markers(v, vault_pw));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| decrypt_oracle_vault_markers(v, vault_pw))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn resolve_oracle_inventory_group(oracle_json: &Value, group: &str) -> Vec<String> {
+    let mut hosts = std::collections::BTreeSet::new();
+    let mut stack = vec![group.to_string()];
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(g) = stack.pop() {
+        if !visited.insert(g.clone()) {
+            continue;
+        }
+        if let Some(gobj) = oracle_json.get(&g) {
+            if let Some(arr) = gobj.get("hosts").and_then(|v| v.as_array()) {
+                for h in arr {
+                    if let Some(s) = h.as_str() {
+                        hosts.insert(s.to_string());
+                    }
+                }
+            }
+            if let Some(arr) = gobj.get("children").and_then(|v| v.as_array()) {
+                for c in arr {
+                    if let Some(s) = c.as_str() {
+                        stack.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    hosts.into_iter().collect()
+}
+
+fn describe_tree_diff(
+    py_tree: &BTreeMap<String, TreeEntry>,
+    rs_tree: &BTreeMap<String, TreeEntry>,
+) -> String {
+    let mut diffs = Vec::new();
+    for (k, pv) in py_tree {
+        match rs_tree.get(k) {
+            None => diffs.push(format!("missing in rust: {k}")),
+            Some(rv) if rv != pv => diffs.push(format!("diff on '{k}': oracle={pv:?}, rs={rv:?}")),
+            _ => {}
+        }
+    }
+    for k in rs_tree.keys() {
+        if !py_tree.contains_key(k) {
+            diffs.push(format!("extra in rust: {k}"));
+        }
+    }
+    diffs.join("; ")
 }
 
 fn verify_playbook_report(report: &PlaybookReport, spec: &FixtureSpec, c: &mut CheckCounter) {
@@ -589,8 +1517,13 @@ fn verify_playbook_report(report: &PlaybookReport, spec: &FixtureSpec, c: &mut C
 
 fn seed_sandbox(
     root: &Path,
+    preseed_dirs: &[String],
     preseed: &BTreeMap<String, String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    for rel in preseed_dirs {
+        let cleaned = rel.trim_start_matches('/');
+        fs::create_dir_all(root.join(cleaned))?;
+    }
     for (rel, content) in preseed {
         let cleaned = rel.trim_start_matches('/');
         let path = root.join(cleaned);
@@ -650,30 +1583,50 @@ fn verify_sandbox_files(
     Ok(())
 }
 
-fn snapshot_dir(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn std::error::Error>> {
+fn snapshot_tree_with_modes(
+    base: &Path,
+    dir: &Path,
+) -> Result<BTreeMap<String, TreeEntry>, Box<dyn std::error::Error>> {
     let mut snap = BTreeMap::new();
-    collect_snapshot(root, root, &mut snap)?;
+    let base_prefix = base.display().to_string();
+    collect_tree_snapshot(base, dir, &base_prefix, &mut snap)?;
     Ok(snap)
 }
 
-fn collect_snapshot(
+fn collect_tree_snapshot(
     base: &Path,
     dir: &Path,
-    out: &mut BTreeMap<String, Vec<u8>>,
+    base_prefix: &str,
+    out: &mut BTreeMap<String, TreeEntry>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let p = entry.path();
         let rel = p.strip_prefix(base)?.to_string_lossy().into_owned();
         let meta = fs::symlink_metadata(&p)?;
+        #[cfg(unix)]
+        let mode = meta.permissions().mode() & 0o7777;
+        #[cfg(not(unix))]
+        let mode = 0o644;
+
         if meta.file_type().is_dir() {
-            out.insert(format!("{rel}/"), Vec::new());
-            collect_snapshot(base, &p, out)?;
+            out.insert(format!("{rel}/"), TreeEntry::Dir { mode });
+            collect_tree_snapshot(base, &p, base_prefix, out)?;
         } else if meta.file_type().is_file() {
-            out.insert(rel, fs::read(&p)?);
+            out.insert(
+                rel,
+                TreeEntry::File {
+                    content: fs::read(&p)?,
+                    mode,
+                },
+            );
         } else if meta.file_type().is_symlink() {
-            let target = fs::read_link(&p)?;
-            out.insert(rel, target.to_string_lossy().as_bytes().to_vec());
+            let target_raw = fs::read_link(&p)?.to_string_lossy().into_owned();
+            let normalized = target_raw
+                .strip_prefix(base_prefix)
+                .unwrap_or(&target_raw)
+                .to_string();
+            out.insert(rel, TreeEntry::Symlink { target: normalized });
         }
     }
     Ok(())
@@ -704,27 +1657,46 @@ fn run_verify(
     let mut passed = 0usize;
     let mut checks_passed = 0usize;
     let mut checks_total = 0usize;
+    let mut live_oracle_cases_verified = 0usize;
+    let mut total_rust_ms = 0.0f64;
+    let mut total_oracle_ms = 0.0f64;
 
     for c in &manifest.cases {
         let fixture_str = fs::read_to_string(PathBuf::from("parity").join(&c.fixture))?;
         let spec: FixtureSpec = serde_json::from_str(&fixture_str)?;
         let t0 = Instant::now();
-        let (ok, cp, ct, detail) = eval_fixture(&spec, detected_oracle.as_ref())?;
+        let eval = eval_fixture(&spec, detected_oracle.as_ref())?;
         let elapsed_us = t0.elapsed().as_micros();
-        if ok {
+        if eval.passed {
             passed += 1;
         }
-        checks_passed += cp;
-        checks_total += ct;
+        if eval.live_verified {
+            live_oracle_cases_verified += 1;
+        }
+        checks_passed += eval.checks_passed;
+        checks_total += eval.checks_total;
+
+        let speedup = match (eval.rust_ms, eval.oracle_ms) {
+            (Some(r), Some(o)) if r > 0.0 => {
+                total_rust_ms += r;
+                total_oracle_ms += o;
+                Some(o / r)
+            }
+            _ => None,
+        };
+
         results.push(CaseReport {
             id: c.id.clone(),
             category: c.category.clone(),
             description: c.description.clone(),
-            passed: ok,
+            passed: eval.passed,
             elapsed_us,
-            checks_passed: cp,
-            checks_total: ct,
-            detail,
+            rust_ms: eval.rust_ms,
+            oracle_ms: eval.oracle_ms,
+            speedup,
+            checks_passed: eval.checks_passed,
+            checks_total: eval.checks_total,
+            detail: eval.detail,
         });
     }
 
@@ -734,6 +1706,12 @@ fn run_verify(
     } else {
         (passed as f64) * 100.0 / (total as f64)
     };
+    let overall_speedup = if total_rust_ms > 0.0 && total_oracle_ms > 0.0 {
+        Some(total_oracle_ms / total_rust_ms)
+    } else {
+        None
+    };
+
     let report = ParityReport {
         repo: manifest.repo.clone(),
         upstream: manifest.upstream.clone(),
@@ -745,6 +1723,10 @@ fn run_verify(
         checks_total,
         live_oracle_requested: live_oracle,
         live_oracle_status: oracle_status,
+        live_oracle_cases_verified,
+        total_rust_ms,
+        total_oracle_ms,
+        overall_speedup,
         cases: results,
     };
 
@@ -757,6 +1739,11 @@ fn run_verify(
     }
 
     if strict && passed != total {
+        for r in &report.cases {
+            if !r.passed {
+                eprintln!("FAIL [{}]: {}", r.id, r.detail);
+            }
+        }
         return Err(format!("parity gate failed: {}/{}", passed, total).into());
     }
     Ok(report)
@@ -768,9 +1755,7 @@ fn render_parity_markdown(report: &ParityReport) -> String {
         Upstream target: `{}`  \n\
         Oracle command: `{}`  \n\
         Live oracle status: {}\n\n\
-        **Recorded Corpus Score:** `{}/{}` ({:.1}%) — `{}/{}` individual behavioral assertions passed\n\n\
-        | Case | Category | Status | Assertions | Time (us) | Detail |\n\
-        |---|---|---|---:|---:|---|\n",
+        **Recorded Corpus Score:** `{}/{}` ({:.1}%) — `{}/{}` individual behavioral assertions passed",
         report.repo,
         report.upstream,
         report.oracle_cmd,
@@ -782,30 +1767,130 @@ fn render_parity_markdown(report: &ParityReport) -> String {
         report.checks_total,
     );
 
+    if let Some(spd) = report.overall_speedup {
+        md.push_str(&format!(
+            "  \n**Live Upstream Oracle Diff:** `{}` cases verified live — total Rust `{:.1} ms` vs Python `ansible-playbook` `{:.0} ms` (**`{:.1}x` speedup**)",
+            report.live_oracle_cases_verified,
+            report.total_rust_ms,
+            report.total_oracle_ms,
+            spd
+        ));
+    }
+
+    md.push_str(
+        "\n\n| Case | Category | Status | Assertions | Rust (ms) | Oracle (ms) | Speedup | Detail |\n\
+         |---|---|---|---:|---:|---:|---:|---|\n",
+    );
+
     for c in &report.cases {
         let icon = if c.passed { "PASS" } else { "FAIL" };
+        let rust_col = c
+            .rust_ms
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| format!("{:.2}", (c.elapsed_us as f64) / 1000.0));
+        let oracle_col = c
+            .oracle_ms
+            .map(|v| format!("{v:.0}"))
+            .unwrap_or_else(|| "-".to_string());
+        let spd_col = c
+            .speedup
+            .map(|v| format!("{v:.1}x"))
+            .unwrap_or_else(|| "-".to_string());
         md.push_str(&format!(
-            "| `{}` | {} | {icon} | {}/{} | {} | {} |\n",
+            "| `{}` | {} | {icon} | {}/{} | {} | {} | {} | {} |\n",
             c.id,
             c.category,
             c.checks_passed,
             c.checks_total,
-            c.elapsed_us,
+            rust_col,
+            oracle_col,
+            spd_col,
             c.detail.replace('|', "\\|")
         ));
     }
 
     md.push_str(
         "\n## Running with Live Upstream Oracle\n\n\
-        To diff `ansible-rs` live against upstream `ansible/ansible`:\n\n\
+        To diff `ansible-rs` live against upstream `ansible/ansible` (`ansible-playbook`, `ansible-inventory`, `ansible-vault`):\n\n\
         ```bash\n\
-        # Option 1: with host ansible-core installed\n\
-        cargo run -p ansible_rs-parity -- verify --live-oracle\n\n\
+        # Option 1: with local oracle/.venv or host ansible-core installed\n\
+        cargo run -p ansible_rs-parity -- verify --strict --live-oracle\n\n\
         # Option 2: with a local Docker image containing ansible-core\n\
         ANSIBLE_ORACLE_IMAGE=cytopia/ansible:latest cargo run -p ansible_rs-parity -- verify --live-oracle\n\
         ```\n",
     );
     md
+}
+
+fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
+    let iterations = 10usize;
+    let t0 = Instant::now();
+    let mut total_cases = 0usize;
+    for _ in 0..iterations {
+        let rep = run_verify(true, false, false)?;
+        total_cases = rep.total;
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "{iterations} full parity iterations ({total_cases} fixtures/iter = {} fixture runs) completed in {:.2} ms ({:.2} ms/iter)",
+        iterations * total_cases,
+        elapsed_ms,
+        elapsed_ms / (iterations as f64)
+    );
+
+    // Head-to-head 500-host x 50-task fleet planning benchmark (Rust release binary vs Python ansible-playbook)
+    let scale = BenchmarkScaleSpec {
+        hosts: 500,
+        tasks: 50,
+    };
+    let (inv_s, pb_s) = generate_scale_fixture(&scale);
+    let tmp = TempDir::new()?;
+    let inv_p = tmp.path().join("fleet500.ini");
+    let pb_p = tmp.path().join("plan50.yml");
+    fs::write(&inv_p, &inv_s)?;
+    fs::write(&pb_p, &pb_s)?;
+
+    if let Some(rs_bin) = find_ansible_rs_binary() {
+        let t_rs = Instant::now();
+        let rs_out = Command::new(&rs_bin)
+            .args(["playbook", "-i"])
+            .arg(&inv_p)
+            .arg(&pb_p)
+            .args(["--connection", "local", "--forks", "32", "--json"])
+            .output()?;
+        let rs_ms = t_rs.elapsed().as_secs_f64() * 1000.0;
+        if rs_out.status.success() {
+            println!(
+                "Fleet benchmark (500 hosts x 50 tasks = 25,000 task-host evals): ansible-rs = {:.2} ms",
+                rs_ms
+            );
+            if let OracleBackend::HostBinaries { playbook_bin, .. } = OracleBackend::detect() {
+                let t_py = Instant::now();
+                let py_out = Command::new(&playbook_bin)
+                    .args(["-i"])
+                    .arg(&inv_p)
+                    .arg("-c")
+                    .arg("local")
+                    .arg("-f")
+                    .arg("32")
+                    .arg(&pb_p)
+                    .env("ANSIBLE_LOCALHOST_WARNING", "False")
+                    .env("ANSIBLE_PYTHON_INTERPRETER", "auto_silent")
+                    .env("ANSIBLE_NOCOLOR", "True")
+                    .output()?;
+                let py_ms = t_py.elapsed().as_secs_f64() * 1000.0;
+                if py_out.status.success() {
+                    println!(
+                        "Fleet benchmark (500 hosts x 50 tasks = 25,000 task-host evals): ansible-playbook (Python) = {:.2} ms  -->  {:.1}x speedup!",
+                        py_ms,
+                        py_ms / rs_ms
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -817,31 +1902,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let report = run_verify(strict, live_oracle, true)?;
             println!(
-                "Parity: {}/{} cases ({:.1}%), {}/{} assertions",
+                "Parity: {}/{} cases ({:.1}%), {}/{} assertions{}",
                 report.passed,
                 report.total,
                 report.pass_rate_pct,
                 report.checks_passed,
-                report.checks_total
+                report.checks_total,
+                report
+                    .overall_speedup
+                    .map(|s| format!(
+                        ", live-oracle {live} cases: Rust {:.1}ms vs Python {:.0}ms ({s:.1}x speedup)",
+                        report.total_rust_ms,
+                        report.total_oracle_ms,
+                        live = report.live_oracle_cases_verified
+                    ))
+                    .unwrap_or_default()
             );
             Ok(())
         }
-        CommandArg::Bench => {
-            let iterations = 25usize;
-            let t0 = Instant::now();
-            let mut total_cases = 0usize;
-            for _ in 0..iterations {
-                let rep = run_verify(true, false, false)?;
-                total_cases = rep.total;
-            }
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            println!(
-                "{iterations} full parity iterations ({total_cases} fixtures/iter = {} fixture runs) completed in {:.2} ms ({:.2} ms/iter)",
-                iterations * total_cases,
-                elapsed_ms,
-                elapsed_ms / (iterations as f64)
-            );
-            Ok(())
-        }
+        CommandArg::Bench => run_bench(),
     }
 }

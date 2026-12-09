@@ -1,9 +1,19 @@
 use crate::error::AnsibleError;
+use crate::vault;
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeMap;
 
 /// Convert a `serde_yaml::Value` into a deterministic `serde_json::Value`.
 pub fn yaml_to_json(val: serde_yaml::Value) -> Result<Value, AnsibleError> {
+    yaml_to_json_with_vault(val, None)
+}
+
+/// Convert a `serde_yaml::Value` into a deterministic `serde_json::Value`,
+/// decrypting any `!vault` tagged scalars when `vault_password` is provided.
+pub fn yaml_to_json_with_vault(
+    val: serde_yaml::Value,
+    vault_password: Option<&str>,
+) -> Result<Value, AnsibleError> {
     match val {
         serde_yaml::Value::Null => Ok(Value::Null),
         serde_yaml::Value::Bool(b) => Ok(Value::Bool(b)),
@@ -24,7 +34,7 @@ pub fn yaml_to_json(val: serde_yaml::Value) -> Result<Value, AnsibleError> {
         serde_yaml::Value::Sequence(seq) => {
             let mut out = Vec::with_capacity(seq.len());
             for item in seq {
-                out.push(yaml_to_json(item)?);
+                out.push(yaml_to_json_with_vault(item, vault_password)?);
             }
             Ok(Value::Array(out))
         }
@@ -32,7 +42,7 @@ pub fn yaml_to_json(val: serde_yaml::Value) -> Result<Value, AnsibleError> {
             let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
             for (k, v) in map {
                 let key = yaml_key_to_string(&k);
-                sorted.insert(key, yaml_to_json(v)?);
+                sorted.insert(key, yaml_to_json_with_vault(v, vault_password)?);
             }
             let mut obj = Map::new();
             for (k, v) in sorted {
@@ -40,7 +50,24 @@ pub fn yaml_to_json(val: serde_yaml::Value) -> Result<Value, AnsibleError> {
             }
             Ok(Value::Object(obj))
         }
-        serde_yaml::Value::Tagged(tagged) => yaml_to_json(tagged.value),
+        serde_yaml::Value::Tagged(tagged) => {
+            if tagged.tag == "!vault" {
+                let serde_yaml::Value::String(ciphertext) = tagged.value else {
+                    return Err(AnsibleError::Vault(
+                        "!vault tagged value must be a string".to_string(),
+                    ));
+                };
+                let Some(pw) = vault_password else {
+                    return Err(AnsibleError::Vault(
+                        "encountered !vault encrypted variable but no vault password was provided"
+                            .to_string(),
+                    ));
+                };
+                let plaintext = vault::decrypt_string(&ciphertext, pw)?;
+                return Ok(Value::String(plaintext));
+            }
+            yaml_to_json_with_vault(tagged.value, vault_password)
+        }
     }
 }
 

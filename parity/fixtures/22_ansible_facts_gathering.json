@@ -1,0 +1,19 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "facts.txt.j2": "os_family={{ ansible_facts.os_family }}\ndistribution={{ ansible_facts.distribution }}\narch={{ ansible_facts.architecture }}\nhostname={{ ansible_facts.hostname }}\nvcpus={{ ansible_facts.processor_vcpus }}\nyear={{ ansible_facts.date_time.year }}\n"
+  },
+  "playbook": "- name: Gather local ansible_facts\n  hosts: localhost\n  gather_facts: true\n  tasks:\n    - name: Assert core facts gathered\n      assert:\n        that:\n          - ansible_facts.os_family is defined\n          - ansible_facts.distribution is defined\n          - ansible_facts.architecture is defined\n          - ansible_facts.hostname is defined\n          - ansible_facts.processor_vcpus >= 1\n          - ansible_facts.env is defined\n          - ansible_facts.date_time.year | length == 4\n    - name: Render facts report\n      template:\n        src: facts.txt.j2\n        dest: /out/facts.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "out/facts.txt": {
+      "exists": true,
+      "contains": ["os_family=", "distribution=", "arch=", "hostname=", "vcpus=", "year="],
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

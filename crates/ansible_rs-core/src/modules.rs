@@ -1,19 +1,27 @@
 use crate::error::AnsibleError;
+use crate::facts;
 use crate::playbook::parse_free_form_kv;
+use crate::ssh::Transport;
 use crate::template::TemplateEngine;
 use crate::value::{split_tokens, to_ansible_bool, value_to_string};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use similar::TextDiff;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+
+static TEMPFILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Execution context passed to each module invocation.
 pub struct ModuleContext<'a> {
@@ -22,6 +30,11 @@ pub struct ModuleContext<'a> {
     pub allow_commands: bool,
     pub target_root: Option<&'a Path>,
     pub base_dir: Option<&'a Path>,
+    pub role_name: Option<&'a str>,
+    pub inventory_host: &'a str,
+    pub use_become: bool,
+    pub become_user: Option<&'a str>,
+    pub transport: Option<&'a dyn Transport>,
     pub inline_files: &'a BTreeMap<String, String>,
     pub template_engine: &'a TemplateEngine,
     pub host_vars: &'a BTreeMap<String, Value>,
@@ -118,6 +131,31 @@ pub fn execute_module(
             let args = normalize_args_map(raw_args);
             mod_lineinfile(&args, ctx)
         }
+        "replace" => {
+            let args = normalize_args_map(raw_args);
+            mod_replace(&args, ctx)
+        }
+        "blockinfile" => {
+            let args = normalize_args_map(raw_args);
+            mod_blockinfile(&args, ctx)
+        }
+        "ini_file" => {
+            let args = normalize_args_map(raw_args);
+            mod_ini_file(&args, ctx)
+        }
+        "tempfile" => {
+            let args = normalize_args_map(raw_args);
+            mod_tempfile(&args, ctx)
+        }
+        "fail" => {
+            let args = normalize_args_map(raw_args);
+            mod_fail(&args)
+        }
+        "uri" => {
+            let args = normalize_args_map(raw_args);
+            mod_uri(&args, ctx)
+        }
+        "setup" | "gather_facts" => mod_gather_facts(ctx),
         "stat" => {
             let args = normalize_args_map(raw_args);
             mod_stat(&args, ctx)
@@ -201,35 +239,82 @@ pub fn resolve_target_path(
     Ok(out)
 }
 
-fn read_source_content(src: &str, ctx: &ModuleContext<'_>) -> Result<String, AnsibleError> {
+fn read_source_content(
+    src: &str,
+    subdir: &str,
+    ctx: &ModuleContext<'_>,
+) -> Result<String, AnsibleError> {
+    // 1. Check role-scoped inline files first when executing inside a role.
+    if let Some(role) = ctx.role_name {
+        let role_inline = format!("roles/{role}/{subdir}/{src}");
+        if let Some(inline) = ctx.inline_files.get(&role_inline) {
+            return Ok(inline.clone());
+        }
+        let alt_subdir = if subdir == "templates" {
+            "files"
+        } else {
+            "templates"
+        };
+        let role_alt = format!("roles/{role}/{alt_subdir}/{src}");
+        if let Some(inline) = ctx.inline_files.get(&role_alt) {
+            return Ok(inline.clone());
+        }
+    }
+
+    // 2. Check playbook-level inline files.
     if let Some(inline) = ctx.inline_files.get(src) {
         return Ok(inline.clone());
     }
+    let prefixed = format!("{subdir}/{src}");
+    if let Some(inline) = ctx.inline_files.get(&prefixed) {
+        return Ok(inline.clone());
+    }
+
+    // 3. Check filesystem paths (role search paths first, then base_dir).
     let src_path = Path::new(src);
-    let resolved = if src_path.is_absolute() {
-        src_path.to_path_buf()
-    } else if let Some(base) = ctx.base_dir {
-        let direct = base.join(src_path);
-        if direct.exists() {
-            direct
-        } else {
-            let in_templates = base.join("templates").join(src_path);
-            if in_templates.exists() {
-                in_templates
-            } else {
-                let in_files = base.join("files").join(src_path);
-                if in_files.exists() {
-                    in_files
-                } else {
-                    direct
-                }
+    if src_path.is_absolute() {
+        return fs::read_to_string(src_path)
+            .map_err(|e| AnsibleError::io(src_path.display().to_string(), e));
+    }
+
+    if let Some(base) = ctx.base_dir {
+        if let Some(role) = ctx.role_name {
+            let role_candidate = base.join("roles").join(role).join(subdir).join(src_path);
+            if role_candidate.exists() {
+                return fs::read_to_string(&role_candidate)
+                    .map_err(|e| AnsibleError::io(role_candidate.display().to_string(), e));
+            }
+            let role_direct = base.join("roles").join(role).join(src_path);
+            if role_direct.exists() {
+                return fs::read_to_string(&role_direct)
+                    .map_err(|e| AnsibleError::io(role_direct.display().to_string(), e));
             }
         }
-    } else {
-        src_path.to_path_buf()
-    };
+        let direct = base.join(src_path);
+        if direct.exists() {
+            return fs::read_to_string(&direct)
+                .map_err(|e| AnsibleError::io(direct.display().to_string(), e));
+        }
+        let in_subdir = base.join(subdir).join(src_path);
+        if in_subdir.exists() {
+            return fs::read_to_string(&in_subdir)
+                .map_err(|e| AnsibleError::io(in_subdir.display().to_string(), e));
+        }
+        let in_templates = base.join("templates").join(src_path);
+        if in_templates.exists() {
+            return fs::read_to_string(&in_templates)
+                .map_err(|e| AnsibleError::io(in_templates.display().to_string(), e));
+        }
+        let in_files = base.join("files").join(src_path);
+        if in_files.exists() {
+            return fs::read_to_string(&in_files)
+                .map_err(|e| AnsibleError::io(in_files.display().to_string(), e));
+        }
+        return fs::read_to_string(&direct)
+            .map_err(|e| AnsibleError::io(direct.display().to_string(), e));
+    }
 
-    fs::read_to_string(&resolved).map_err(|e| AnsibleError::io(resolved.display().to_string(), e))
+    fs::read_to_string(src_path).map_err(|e| AnsibleError::io(src_path.display().to_string(), e))
 }
 
 fn parse_mode(val: &Value) -> Result<u32, AnsibleError> {
@@ -359,10 +444,23 @@ fn mod_file(
             } else {
                 out.changed = true;
                 if !ctx.check_mode {
+                    // Collect all ancestor directories that do not yet exist so `mode` is applied
+                    // to every newly-created intermediate directory (matching upstream `ansible.builtin.file`).
+                    let mut to_create = Vec::new();
+                    let mut cur = target.as_path();
+                    while !cur.exists() {
+                        to_create.push(cur.to_path_buf());
+                        match cur.parent() {
+                            Some(p) if !p.as_os_str().is_empty() => cur = p,
+                            _ => break,
+                        }
+                    }
                     fs::create_dir_all(&target)
                         .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
                     if let Some(m) = desired_mode {
-                        let _ = apply_mode(&target, m, false)?;
+                        for dir in to_create.into_iter().rev() {
+                            let _ = apply_mode(&dir, m, false)?;
+                        }
                     }
                 }
             }
@@ -509,7 +607,7 @@ fn mod_copy(
     let content = if let Some(c) = args.get("content") {
         value_to_string(c)
     } else if let Some(src) = get_str_arg(args, &["src"]) {
-        read_source_content(&src, ctx)?
+        read_source_content(&src, "files", ctx)?
     } else {
         return Ok(ModuleOutput::failed(
             "copy module requires either 'content' or 'src'",
@@ -537,7 +635,7 @@ fn mod_template(
     let template_src = if let Some(inline) = args.get("template_content") {
         value_to_string(inline)
     } else if let Some(src) = get_str_arg(args, &["src"]) {
-        read_source_content(&src, ctx)?
+        read_source_content(&src, "templates", ctx)?
     } else {
         return Ok(ModuleOutput::failed("template module requires 'src'"));
     };
@@ -555,7 +653,6 @@ fn write_content_idempotent(
     force: bool,
     ctx: &ModuleContext<'_>,
 ) -> Result<ModuleOutput, AnsibleError> {
-    let dest = resolve_target_path(raw_dest, ctx.target_root, ctx.base_dir)?;
     let mut out = ModuleOutput::ok();
     out.data
         .insert("dest".to_string(), Value::String(raw_dest.to_string()));
@@ -563,6 +660,43 @@ fn write_content_idempotent(
         "checksum".to_string(),
         Value::String(sha256_hex(desired_content.as_bytes())),
     );
+
+    // If an explicit remote transport (e.g. SSH / MockSSH) is attached, perform remote read/write.
+    if let Some(transport) = ctx.transport {
+        let remote_path = PathBuf::from(raw_dest);
+        let existing_bytes = transport.read_file(&remote_path, ctx.use_become, ctx.become_user)?;
+        let existing = existing_bytes
+            .as_ref()
+            .map(|b| String::from_utf8_lossy(b).into_owned());
+        if existing.is_some() && !force {
+            return Ok(out);
+        }
+        let content_differs = existing.as_deref() != Some(desired_content);
+        if content_differs {
+            out.changed = true;
+            if ctx.diff_mode {
+                let before = existing.as_deref().unwrap_or("");
+                out.diff = Some(compute_unified_diff(
+                    &format!("before: {raw_dest}"),
+                    before,
+                    &format!("after: {raw_dest}"),
+                    desired_content,
+                ));
+            }
+            if !ctx.check_mode {
+                transport.write_file(
+                    &remote_path,
+                    desired_content.as_bytes(),
+                    desired_mode,
+                    ctx.use_become,
+                    ctx.become_user,
+                )?;
+            }
+        }
+        return Ok(out);
+    }
+
+    let dest = resolve_target_path(raw_dest, ctx.target_root, ctx.base_dir)?;
 
     let existing = if dest.exists() {
         Some(
@@ -982,36 +1116,43 @@ fn mod_command(
         return Ok(out);
     }
 
-    let mut command = if use_shell {
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(&cmd_str);
-        c
+    let (rc, stdout_raw, stderr_raw) = if let Some(transport) = ctx.transport {
+        let chdir_path = chdir.as_deref().map(Path::new);
+        let res = transport.exec_command(&cmd_str, chdir_path, ctx.use_become, ctx.become_user)?;
+        (res.rc, res.stdout, res.stderr)
     } else {
-        let parts = split_tokens(&cmd_str);
-        let Some(prog) = parts.first() else {
-            return Ok(ModuleOutput::failed("empty command"));
+        let mut command = if use_shell {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(&cmd_str);
+            c
+        } else {
+            let parts = split_tokens(&cmd_str);
+            let Some(prog) = parts.first() else {
+                return Ok(ModuleOutput::failed("empty command"));
+            };
+            let mut c = Command::new(unquote_token(prog));
+            for arg in parts.iter().skip(1) {
+                c.arg(unquote_token(arg));
+            }
+            c
         };
-        let mut c = Command::new(unquote_token(prog));
-        for arg in parts.iter().skip(1) {
-            c.arg(unquote_token(arg));
+
+        if let Some(dir) = chdir {
+            let resolved_dir = resolve_target_path(&dir, ctx.target_root, ctx.base_dir)?;
+            command.current_dir(resolved_dir);
+        } else if let Some(root) = ctx.target_root {
+            command.current_dir(root);
         }
-        c
+
+        let output = command.output().map_err(|e| {
+            AnsibleError::module("command", format!("failed to execute '{cmd_str}': {e}"))
+        })?;
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
     };
-
-    if let Some(dir) = chdir {
-        let resolved_dir = resolve_target_path(&dir, ctx.target_root, ctx.base_dir)?;
-        command.current_dir(resolved_dir);
-    } else if let Some(root) = ctx.target_root {
-        command.current_dir(root);
-    }
-
-    let output = command.output().map_err(|e| {
-        AnsibleError::module("command", format!("failed to execute '{cmd_str}': {e}"))
-    })?;
-
-    let rc = output.status.code().unwrap_or(-1);
-    let stdout_raw = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr_raw = String::from_utf8_lossy(&output.stderr).into_owned();
     let stdout = stdout_raw.trim_end_matches('\n').to_string();
     let stderr = stderr_raw.trim_end_matches('\n').to_string();
     let stdout_lines: Vec<Value> = stdout
@@ -1049,4 +1190,933 @@ fn unquote_token(tok: &str) -> String {
     } else {
         tok.to_string()
     }
+}
+
+fn convert_py_backrefs(rep: &str) -> String {
+    let mut out = String::with_capacity(rep.len());
+    let chars: Vec<char> = rep.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars.get(i).copied().unwrap_or_default();
+        let next = chars.get(i + 1).copied();
+        if ch == '\\' && next.is_some_and(|c| c.is_ascii_digit()) {
+            out.push('$');
+            i += 1;
+            while let Some(&d) = chars.get(i) {
+                if d.is_ascii_digit() {
+                    out.push(d);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    out
+}
+
+// ---------- Module: replace ----------
+
+fn mod_replace(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let Some(raw_path) = get_str_arg(args, &["path", "dest", "name"]) else {
+        return Ok(ModuleOutput::failed("replace module requires 'path'"));
+    };
+    let Some(pattern) = get_str_arg(args, &["regexp"]) else {
+        return Ok(ModuleOutput::failed("replace module requires 'regexp'"));
+    };
+    let replacement = get_str_arg(args, &["replace"]).unwrap_or_default();
+    let after_pat = get_str_arg(args, &["after"]);
+    let before_pat = get_str_arg(args, &["before"]);
+    let desired_mode = match args.get("mode") {
+        Some(v) if !v.is_null() => Some(parse_mode(v)?),
+        _ => None,
+    };
+
+    let target = resolve_target_path(&raw_path, ctx.target_root, ctx.base_dir)?;
+    if !target.exists() {
+        return Ok(ModuleOutput::failed(format!(
+            "Path '{raw_path}' does not exist"
+        )));
+    }
+
+    let before_text = fs::read_to_string(&target)
+        .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
+
+    let re = RegexBuilder::new(&pattern).multi_line(true).build()?;
+    let rust_rep = convert_py_backrefs(&replacement);
+
+    // Optional `after` / `before` section scoping (matching Ansible's replace module).
+    let section_start = if let Some(after_s) = &after_pat {
+        let are = RegexBuilder::new(after_s).multi_line(true).build()?;
+        are.find(&before_text).map(|m| m.end())
+    } else {
+        Some(0)
+    };
+    let section_end = if let Some(before_s) = &before_pat {
+        let bre = RegexBuilder::new(before_s).multi_line(true).build()?;
+        let search_from = section_start.unwrap_or(0);
+        before_text
+            .get(search_from..)
+            .and_then(|slice| bre.find(slice).map(|m| search_from + m.start()))
+    } else {
+        Some(before_text.len())
+    };
+
+    let after_text = match (section_start, section_end) {
+        (Some(start), Some(end)) if start <= end => {
+            let prefix = before_text.get(..start).unwrap_or("");
+            let middle = before_text.get(start..end).unwrap_or("");
+            let suffix = before_text.get(end..).unwrap_or("");
+            let replaced = re.replace_all(middle, rust_rep.as_str());
+            format!("{prefix}{replaced}{suffix}")
+        }
+        _ => before_text.clone(),
+    };
+
+    let mut out = ModuleOutput::ok();
+    out.data
+        .insert("path".to_string(), Value::String(raw_path.clone()));
+
+    if after_text != before_text {
+        out.changed = true;
+        out.msg = Some("replacements made".to_string());
+        if ctx.diff_mode {
+            out.diff = Some(compute_unified_diff(
+                &format!("before: {raw_path}"),
+                &before_text,
+                &format!("after: {raw_path}"),
+                &after_text,
+            ));
+        }
+        if !ctx.check_mode {
+            fs::write(&target, after_text.as_bytes())
+                .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
+        }
+    }
+
+    if let Some(mode) = desired_mode {
+        if target.exists() && apply_mode(&target, mode, ctx.check_mode)? {
+            out.changed = true;
+        }
+    }
+
+    Ok(out)
+}
+
+// ---------- Module: blockinfile ----------
+
+fn mod_blockinfile(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let Some(raw_path) = get_str_arg(args, &["path", "dest", "name"]) else {
+        return Ok(ModuleOutput::failed("blockinfile module requires 'path'"));
+    };
+    let state = get_str_arg(args, &["state"]).unwrap_or_else(|| "present".to_string());
+    let block_text = get_str_arg(args, &["block", "content"]).unwrap_or_default();
+    let marker = get_str_arg(args, &["marker"])
+        .unwrap_or_else(|| "# {mark} ANSIBLE MANAGED BLOCK".to_string());
+    let marker_begin = get_str_arg(args, &["marker_begin"]).unwrap_or_else(|| "BEGIN".to_string());
+    let marker_end = get_str_arg(args, &["marker_end"]).unwrap_or_else(|| "END".to_string());
+    let create = get_bool_arg(args, "create", false);
+    let insertafter = get_str_arg(args, &["insertafter"]);
+    let insertbefore = get_str_arg(args, &["insertbefore"]);
+    let desired_mode = match args.get("mode") {
+        Some(v) if !v.is_null() => Some(parse_mode(v)?),
+        _ => None,
+    };
+
+    let begin_line = marker.replace("{mark}", &marker_begin);
+    let end_line = marker.replace("{mark}", &marker_end);
+
+    let target = resolve_target_path(&raw_path, ctx.target_root, ctx.base_dir)?;
+    let mut out = ModuleOutput::ok();
+    out.data
+        .insert("path".to_string(), Value::String(raw_path.clone()));
+
+    let existed = target.exists();
+    if !existed {
+        if state == "absent" {
+            out.msg = Some(format!("File '{raw_path}' does not exist"));
+            return Ok(out);
+        }
+        if !create {
+            return Ok(ModuleOutput::failed(format!(
+                "Path '{raw_path}' does not exist (set create: true to create it)"
+            )));
+        }
+    }
+
+    let before_text = if existed {
+        fs::read_to_string(&target)
+            .map_err(|e| AnsibleError::io(target.display().to_string(), e))?
+    } else {
+        String::new()
+    };
+
+    let mut lines: Vec<String> = if before_text.is_empty() {
+        Vec::new()
+    } else {
+        before_text.lines().map(String::from).collect()
+    };
+
+    // Locate existing marker block (if any).
+    let existing_begin = lines.iter().position(|l| l == &begin_line);
+    let existing_end = existing_begin.and_then(|b| {
+        lines
+            .get(b + 1..)
+            .and_then(|rest| rest.iter().position(|l| l == &end_line))
+            .map(|rel| b + 1 + rel)
+    });
+
+    let effective_absent = state == "absent" || block_text.is_empty();
+
+    let desired_block_lines: Vec<String> = if effective_absent {
+        Vec::new()
+    } else {
+        let mut blk = Vec::new();
+        blk.push(begin_line.clone());
+        let trimmed_end = block_text.trim_end_matches('\n');
+        for l in trimmed_end.split('\n') {
+            blk.push(l.to_string());
+        }
+        blk.push(end_line.clone());
+        blk
+    };
+
+    match (existing_begin, existing_end) {
+        (Some(b), Some(e)) => {
+            lines.splice(b..=e, desired_block_lines);
+        }
+        _ => {
+            if !effective_absent {
+                let insert_pos =
+                    find_block_insert_pos(&lines, insertafter.as_deref(), insertbefore.as_deref())?;
+                lines.splice(insert_pos..insert_pos, desired_block_lines);
+            }
+        }
+    }
+
+    let after_text = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+
+    if after_text != before_text || (!existed && create && !effective_absent) {
+        out.changed = true;
+        out.msg = Some(if effective_absent {
+            "Block removed".to_string()
+        } else {
+            "Block inserted".to_string()
+        });
+        if ctx.diff_mode {
+            out.diff = Some(compute_unified_diff(
+                &format!("before: {raw_path}"),
+                &before_text,
+                &format!("after: {raw_path}"),
+                &after_text,
+            ));
+        }
+        if !ctx.check_mode {
+            if let Some(parent) = target.parent() {
+                if !parent.exists() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
+                }
+            }
+            fs::write(&target, after_text.as_bytes())
+                .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
+        }
+    }
+
+    if let Some(mode) = desired_mode {
+        if target.exists() && apply_mode(&target, mode, ctx.check_mode)? {
+            out.changed = true;
+        }
+    }
+
+    Ok(out)
+}
+
+fn find_block_insert_pos(
+    lines: &[String],
+    insertafter: Option<&str>,
+    insertbefore: Option<&str>,
+) -> Result<usize, AnsibleError> {
+    if let Some(ib) = insertbefore {
+        if ib.eq_ignore_ascii_case("BOF") {
+            return Ok(0);
+        }
+        let re = Regex::new(ib)?;
+        if let Some(pos) = lines.iter().rposition(|l| re.is_match(l)) {
+            return Ok(pos);
+        }
+    }
+    if let Some(ia) = insertafter {
+        if !ia.eq_ignore_ascii_case("EOF") {
+            let re = Regex::new(ia)?;
+            if let Some(pos) = lines.iter().rposition(|l| re.is_match(l)) {
+                return Ok(pos + 1);
+            }
+        }
+    }
+    Ok(lines.len())
+}
+
+// ---------- Module: ini_file ----------
+
+fn mod_ini_file(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let Some(raw_path) = get_str_arg(args, &["path", "dest"]) else {
+        return Ok(ModuleOutput::failed("ini_file module requires 'path'"));
+    };
+    let section = get_str_arg(args, &["section"]);
+    let option = get_str_arg(args, &["option"]);
+    let value = get_str_arg(args, &["value"]);
+    let state = get_str_arg(args, &["state"]).unwrap_or_else(|| "present".to_string());
+    let create = get_bool_arg(args, "create", true);
+    let no_extra_spaces = get_bool_arg(args, "no_extra_spaces", false);
+    let desired_mode = match args.get("mode") {
+        Some(v) if !v.is_null() => Some(parse_mode(v)?),
+        _ => None,
+    };
+
+    let target = resolve_target_path(&raw_path, ctx.target_root, ctx.base_dir)?;
+    let mut out = ModuleOutput::ok();
+    out.data
+        .insert("path".to_string(), Value::String(raw_path.clone()));
+
+    let existed = target.exists();
+    if !existed {
+        if state == "absent" {
+            return Ok(out);
+        }
+        if !create {
+            return Ok(ModuleOutput::failed(format!(
+                "Destination '{raw_path}' does not exist"
+            )));
+        }
+    }
+
+    let before_text = if existed {
+        fs::read_to_string(&target)
+            .map_err(|e| AnsibleError::io(target.display().to_string(), e))?
+    } else {
+        String::new()
+    };
+
+    let mut lines: Vec<String> = if before_text.is_empty() {
+        Vec::new()
+    } else {
+        before_text.lines().map(String::from).collect()
+    };
+
+    let sep = if no_extra_spaces { "=" } else { " = " };
+
+    // Find target section span [sec_header_idx, sec_end_idx).
+    let (sec_header, sec_start, sec_end) = find_ini_section(&lines, section.as_deref());
+
+    match state.as_str() {
+        "present" => {
+            if let Some(opt_name) = &option {
+                let desired_line = match &value {
+                    Some(v) => format!("{opt_name}{sep}{v}"),
+                    None => opt_name.clone(),
+                };
+                if let Some(start) = sec_start {
+                    // Search existing option within section [start..sec_end)
+                    let mut found_idx = None;
+                    for idx in start..sec_end {
+                        if let Some(l) = lines.get(idx) {
+                            let trimmed = l.trim();
+                            if trimmed.starts_with('#') || trimmed.starts_with(';') {
+                                continue;
+                            }
+                            if let Some((k, _)) = trimmed.split_once('=') {
+                                if k.trim() == opt_name {
+                                    found_idx = Some(idx);
+                                    break;
+                                }
+                            } else if trimmed == opt_name {
+                                found_idx = Some(idx);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(idx) = found_idx {
+                        if lines.get(idx).map(String::as_str) != Some(desired_line.as_str()) {
+                            if let Some(slot) = lines.get_mut(idx) {
+                                *slot = desired_line;
+                            }
+                        }
+                    } else {
+                        // Insert right after last non-blank line in section.
+                        let mut insert_at = sec_end;
+                        while insert_at > start
+                            && lines
+                                .get(insert_at - 1)
+                                .is_some_and(|l| l.trim().is_empty())
+                        {
+                            insert_at -= 1;
+                        }
+                        lines.insert(insert_at, desired_line);
+                    }
+                } else {
+                    // Section doesn't exist yet -> append section header and option.
+                    if let Some(sec_name) = &section {
+                        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                            lines.push(String::new());
+                        }
+                        lines.push(format!("[{sec_name}]"));
+                    }
+                    lines.push(desired_line);
+                }
+            } else if let Some(sec_name) = &section {
+                if sec_header.is_none() {
+                    if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                        lines.push(String::new());
+                    }
+                    lines.push(format!("[{sec_name}]"));
+                }
+            }
+        }
+        "absent" => {
+            if let Some(opt_name) = &option {
+                if let Some(start) = sec_start {
+                    let mut to_remove = Vec::new();
+                    for idx in start..sec_end {
+                        if let Some(l) = lines.get(idx) {
+                            let trimmed = l.trim();
+                            if trimmed.starts_with('#') || trimmed.starts_with(';') {
+                                continue;
+                            }
+                            if let Some((k, _)) = trimmed.split_once('=') {
+                                if k.trim() == opt_name {
+                                    to_remove.push(idx);
+                                }
+                            } else if trimmed == opt_name {
+                                to_remove.push(idx);
+                            }
+                        }
+                    }
+                    for idx in to_remove.into_iter().rev() {
+                        lines.remove(idx);
+                    }
+                }
+            } else if let Some(hdr) = sec_header {
+                lines.drain(hdr..sec_end);
+            }
+        }
+        other => {
+            return Ok(ModuleOutput::failed(format!(
+                "invalid state '{other}' for ini_file"
+            )));
+        }
+    }
+
+    let after_text = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+
+    if after_text != before_text || (!existed && create && state == "present") {
+        out.changed = true;
+        out.msg = Some(if state == "absent" {
+            "option/section removed".to_string()
+        } else {
+            "option/section changed".to_string()
+        });
+        if ctx.diff_mode {
+            out.diff = Some(compute_unified_diff(
+                &format!("before: {raw_path}"),
+                &before_text,
+                &format!("after: {raw_path}"),
+                &after_text,
+            ));
+        }
+        if !ctx.check_mode {
+            if let Some(parent) = target.parent() {
+                if !parent.exists() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
+                }
+            }
+            fs::write(&target, after_text.as_bytes())
+                .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
+        }
+    }
+
+    if let Some(mode) = desired_mode {
+        if target.exists() && apply_mode(&target, mode, ctx.check_mode)? {
+            out.changed = true;
+        }
+    }
+
+    Ok(out)
+}
+
+fn find_ini_section(
+    lines: &[String],
+    section: Option<&str>,
+) -> (Option<usize>, Option<usize>, usize) {
+    let Some(target_sec) = section else {
+        // Sectionless top-level options: [0 .. first_section_header)
+        let first_hdr = lines
+            .iter()
+            .position(|l| {
+                let t = l.trim();
+                t.starts_with('[') && t.ends_with(']')
+            })
+            .unwrap_or(lines.len());
+        return (None, Some(0), first_hdr);
+    };
+
+    let want_hdr = format!("[{target_sec}]");
+    let mut header_idx = None;
+    let mut end_idx = lines.len();
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            if header_idx.is_some() {
+                end_idx = idx;
+                break;
+            }
+            if t == want_hdr {
+                header_idx = Some(idx);
+            }
+        }
+    }
+
+    match header_idx {
+        Some(h) => (Some(h), Some(h + 1), end_idx),
+        None => (None, None, lines.len()),
+    }
+}
+
+// ---------- Module: tempfile ----------
+
+fn mod_tempfile(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let state = get_str_arg(args, &["state"]).unwrap_or_else(|| "file".to_string());
+    let prefix = get_str_arg(args, &["prefix"]).unwrap_or_else(|| "ansible.".to_string());
+    let suffix = get_str_arg(args, &["suffix"]).unwrap_or_default();
+    let base_dir_arg = get_str_arg(args, &["path"]);
+
+    let parent_dir = match &base_dir_arg {
+        Some(p) => resolve_target_path(p, ctx.target_root, ctx.base_dir)?,
+        None => match ctx.target_root {
+            Some(root) => root.join("tmp"),
+            None => std::env::temp_dir(),
+        },
+    };
+
+    let seq = TEMPFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let name = format!("{prefix}{seq:04x}{nanos:06x}{suffix}");
+    let created_path = parent_dir.join(&name);
+
+    // Compute the reported path (relative to target_root if sandboxed, matching Ansible target paths).
+    let reported_path = match (&base_dir_arg, ctx.target_root) {
+        (Some(p), Some(_)) => {
+            let trimmed = p.trim_end_matches('/');
+            format!("{trimmed}/{name}")
+        }
+        (None, Some(_)) => format!("/tmp/{name}"),
+        _ => created_path.display().to_string(),
+    };
+
+    let mut out = ModuleOutput::ok();
+    out.changed = true;
+    out.data
+        .insert("path".to_string(), Value::String(reported_path));
+    out.data
+        .insert("state".to_string(), Value::String(state.clone()));
+
+    if !ctx.check_mode {
+        if !parent_dir.exists() {
+            fs::create_dir_all(&parent_dir)
+                .map_err(|e| AnsibleError::io(parent_dir.display().to_string(), e))?;
+        }
+        match state.as_str() {
+            "file" => {
+                fs::write(&created_path, b"")
+                    .map_err(|e| AnsibleError::io(created_path.display().to_string(), e))?;
+            }
+            "directory" => {
+                fs::create_dir_all(&created_path)
+                    .map_err(|e| AnsibleError::io(created_path.display().to_string(), e))?;
+            }
+            other => {
+                return Ok(ModuleOutput::failed(format!(
+                    "invalid state '{other}' for tempfile (expected 'file' or 'directory')"
+                )));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+// ---------- Module: fail ----------
+
+fn mod_fail(args: &Map<String, Value>) -> Result<ModuleOutput, AnsibleError> {
+    let msg =
+        get_str_arg(args, &["msg"]).unwrap_or_else(|| "Failed as requested from task".to_string());
+    Ok(ModuleOutput::failed(msg))
+}
+
+// ---------- Module: setup / gather_facts ----------
+
+fn mod_gather_facts(ctx: &ModuleContext<'_>) -> Result<ModuleOutput, AnsibleError> {
+    let gathered = facts::gather_local_facts(ctx.inventory_host);
+    let mut out = ModuleOutput::ok();
+    let mut nested = Map::new();
+    for (k, v) in gathered {
+        out.facts.insert(format!("ansible_{k}"), v.clone());
+        nested.insert(k, v);
+    }
+    let facts_val = Value::Object(nested);
+    out.facts
+        .insert("ansible_facts".to_string(), facts_val.clone());
+    out.data.insert("ansible_facts".to_string(), facts_val);
+    Ok(out)
+}
+
+// ---------- Module: uri (pure Rust HTTP/1.1 client) ----------
+
+fn mod_uri(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let Some(url) = get_str_arg(args, &["url"]) else {
+        return Ok(ModuleOutput::failed("uri module requires 'url'"));
+    };
+    let method = get_str_arg(args, &["method"])
+        .unwrap_or_else(|| "GET".to_string())
+        .to_ascii_uppercase();
+    let return_content = get_bool_arg(args, "return_content", false);
+    let body_format = get_str_arg(args, &["body_format"]).unwrap_or_else(|| "raw".to_string());
+    let dest_arg = get_str_arg(args, &["dest"]);
+    let creates = get_str_arg(args, &["creates"]);
+    let removes = get_str_arg(args, &["removes"]);
+    let timeout_secs = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(30);
+
+    if let Some(c) = creates {
+        let p = resolve_target_path(&c, ctx.target_root, ctx.base_dir)?;
+        if p.exists() {
+            return Ok(ModuleOutput::skipped(format!(
+                "skipped, since '{c}' exists"
+            )));
+        }
+    }
+    if let Some(r) = removes {
+        let p = resolve_target_path(&r, ctx.target_root, ctx.base_dir)?;
+        if !p.exists() {
+            return Ok(ModuleOutput::skipped(format!(
+                "skipped, since '{r}' does not exist"
+            )));
+        }
+    }
+
+    let allowed_codes = parse_status_codes(args.get("status_code"));
+
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(Value::Object(hmap)) = args.get("headers") {
+        for (k, v) in hmap {
+            headers.insert(k.clone(), value_to_string(v));
+        }
+    }
+
+    let body_bytes: Vec<u8> = match args.get("body") {
+        Some(v) if !v.is_null() => {
+            if body_format.eq_ignore_ascii_case("json") {
+                if !headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("content-type"))
+                {
+                    headers.insert("Content-Type".to_string(), "application/json".to_string());
+                }
+                match v {
+                    Value::String(s) => s.as_bytes().to_vec(),
+                    other => serde_json::to_vec(other)?,
+                }
+            } else {
+                value_to_string(v).into_bytes()
+            }
+        }
+        _ => Vec::new(),
+    };
+
+    let (host, port, path_and_query) = parse_http_url(&url)?;
+
+    if ctx.check_mode && dest_arg.is_some() {
+        let mut out = ModuleOutput::ok();
+        out.changed = true;
+        out.data.insert("url".to_string(), Value::String(url));
+        return Ok(out);
+    }
+
+    let resp = send_http_request(
+        &host,
+        port,
+        &method,
+        &path_and_query,
+        &headers,
+        &body_bytes,
+        Duration::from_secs(timeout_secs),
+    )?;
+
+    let status_ok = allowed_codes.contains(&resp.status);
+    let mut out = ModuleOutput::ok();
+    out.failed = !status_ok;
+    out.msg = Some(format!("OK ({} bytes)", resp.body.len()));
+    if !status_ok {
+        out.msg = Some(format!(
+            "Status code was {} and not {:?}: HTTP {}",
+            resp.status, allowed_codes, resp.status_text
+        ));
+    }
+
+    out.data
+        .insert("status".to_string(), Value::Number(resp.status.into()));
+    out.data.insert("url".to_string(), Value::String(url));
+    for (hk, hv) in &resp.headers {
+        out.data.insert(
+            hk.to_ascii_lowercase().replace('-', "_"),
+            Value::String(hv.clone()),
+        );
+    }
+
+    let body_str = String::from_utf8_lossy(&resp.body).into_owned();
+    if return_content {
+        out.data
+            .insert("content".to_string(), Value::String(body_str.clone()));
+    }
+    let is_json_ct = resp.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("json")
+    });
+    if is_json_ct
+        || body_str.trim_start().starts_with('{')
+        || body_str.trim_start().starts_with('[')
+    {
+        if let Ok(parsed_json) = serde_json::from_str::<Value>(&body_str) {
+            out.data.insert("json".to_string(), parsed_json);
+        }
+    }
+
+    if let Some(raw_dest) = dest_arg {
+        let dest_path = resolve_target_path(&raw_dest, ctx.target_root, ctx.base_dir)?;
+        let existing = fs::read(&dest_path).ok();
+        if existing.as_deref() != Some(resp.body.as_slice()) {
+            out.changed = true;
+            if !ctx.check_mode {
+                if let Some(parent) = dest_path.parent() {
+                    if !parent.exists() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
+                    }
+                }
+                fs::write(&dest_path, &resp.body)
+                    .map_err(|e| AnsibleError::io(dest_path.display().to_string(), e))?;
+            }
+        }
+        out.data.insert("path".to_string(), Value::String(raw_dest));
+    }
+
+    Ok(out)
+}
+
+fn parse_status_codes(val: Option<&Value>) -> Vec<u16> {
+    match val {
+        None | Some(Value::Null) => vec![200],
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|u| u16::try_from(u).ok())
+            .map(|c| vec![c])
+            .unwrap_or_else(|| vec![200]),
+        Some(Value::String(s)) => s
+            .parse::<u16>()
+            .map(|c| vec![c])
+            .unwrap_or_else(|_| vec![200]),
+        Some(Value::Array(arr)) => {
+            let codes: Vec<u16> = arr
+                .iter()
+                .filter_map(|v| {
+                    v.as_u64()
+                        .and_then(|u| u16::try_from(u).ok())
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u16>().ok()))
+                })
+                .collect();
+            if codes.is_empty() {
+                vec![200]
+            } else {
+                codes
+            }
+        }
+        _ => vec![200],
+    }
+}
+
+fn parse_http_url(url: &str) -> Result<(String, u16, String), AnsibleError> {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return Err(AnsibleError::module(
+            "uri",
+            format!("unsupported URL scheme in '{url}' (expected http://)"),
+        ));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let port = p_str.parse::<u16>().map_err(|e| {
+            AnsibleError::module("uri", format!("invalid port '{p_str}' in URL '{url}': {e}"))
+        })?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.is_empty() {
+        return Err(AnsibleError::module(
+            "uri",
+            format!("missing host in URL '{url}'"),
+        ));
+    }
+    Ok((host, port, path.to_string()))
+}
+
+struct HttpResponse {
+    status: u16,
+    status_text: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn send_http_request(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &BTreeMap<String, String>,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<HttpResponse, AnsibleError> {
+    let addr = format!("{host}:{port}");
+    let mut stream = TcpStream::connect(&addr)
+        .map_err(|e| AnsibleError::module("uri", format!("failed to connect to '{addr}': {e}")))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: ansible-rs\r\nConnection: close\r\n"
+    );
+    if !body.is_empty() {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| AnsibleError::module("uri", format!("HTTP write failed: {e}")))?;
+    if !body.is_empty() {
+        stream
+            .write_all(body)
+            .map_err(|e| AnsibleError::module("uri", format!("HTTP body write failed: {e}")))?;
+    }
+    let _ = stream.flush();
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| AnsibleError::module("uri", format!("HTTP read failed: {e}")))?;
+
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| {
+            AnsibleError::module("uri", "malformed HTTP response: missing header terminator")
+        })?;
+    let header_bytes = raw.get(..split_pos).unwrap_or(&[]);
+    let body_raw = raw.get(split_pos + 4..).unwrap_or(&[]);
+
+    let header_str = String::from_utf8_lossy(header_bytes);
+    let mut hlines = header_str.lines();
+    let status_line = hlines.next().unwrap_or("");
+    let mut sp = status_line.splitn(3, ' ');
+    let _http_ver = sp.next();
+    let status: u16 = sp
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            AnsibleError::module("uri", format!("invalid HTTP status line '{status_line}'"))
+        })?;
+    let status_text = sp.next().unwrap_or("").trim().to_string();
+
+    let mut resp_headers = BTreeMap::new();
+    let mut is_chunked = false;
+    for line in hlines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+            resp_headers.insert(key, val);
+        }
+    }
+
+    let decoded_body = if is_chunked {
+        decode_chunked(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+
+    Ok(HttpResponse {
+        status,
+        status_text,
+        headers: resp_headers,
+        body: decoded_body,
+    })
+}
+
+fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") {
+        let size_line = String::from_utf8_lossy(data.get(..crlf).unwrap_or(&[]));
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_size) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        data = data.get(crlf + 2..).unwrap_or(&[]);
+        if chunk_size == 0 {
+            break;
+        }
+        let take = chunk_size.min(data.len());
+        out.extend_from_slice(data.get(..take).unwrap_or(&[]));
+        data = data.get(take..).unwrap_or(&[]);
+        if data.starts_with(b"\r\n") {
+            data = data.get(2..).unwrap_or(&[]);
+        }
+    }
+    out
 }

@@ -1,0 +1,41 @@
+{
+  "inventory_format": "yaml",
+  "vault_password": "pass2-vault-secret",
+  "inventory": "all:\n  vars:\n    org: acme\n    tier: base\n  children:\n    eu_west:\n      vars:\n        region: eu-west-1\n      children:\n        web:\n          vars:\n            tier: frontend\n            http_port: 443\n          hosts:\n            web[01:03].eu:\n              canary: false\n            web04.eu:\n              canary: true\n              http_port: 8443\n        db:\n          vars:\n            tier: database\n            vault_secret: !vault |\n              $ANSIBLE_VAULT;1.1;AES256\n              31333465376337633233626266343733613861326234316364653137666263646162653365623135\n              3261373435346435313864616463313265393731323062660a353631633961303333636363633938\n              62363937333561366436373536653865373132376230323366336563353764636462643863656537\n              3135343965303165350a623965653835366534323065376163663730376263373765326438656137\n              3865\n          hosts:\n            db[01:02].eu:\n",
+  "expected_hosts": [
+    "web01.eu",
+    "web02.eu",
+    "web03.eu",
+    "web04.eu",
+    "db01.eu",
+    "db02.eu"
+  ],
+  "expected_groups": {
+    "eu_west": ["db01.eu", "db02.eu", "web01.eu", "web02.eu", "web03.eu", "web04.eu"],
+    "web": ["web01.eu", "web02.eu", "web03.eu", "web04.eu"],
+    "db": ["db01.eu", "db02.eu"]
+  },
+  "expected_vars": {
+    "web01.eu": {
+      "org": "acme",
+      "region": "eu-west-1",
+      "tier": "frontend",
+      "http_port": 443,
+      "canary": false
+    },
+    "web04.eu": {
+      "org": "acme",
+      "region": "eu-west-1",
+      "tier": "frontend",
+      "http_port": 8443,
+      "canary": true
+    },
+    "db01.eu": {
+      "org": "acme",
+      "region": "eu-west-1",
+      "tier": "database",
+      "vault_secret": "vault_inv_ok"
+    }
+  },
+  "verify_inventory_json": true
+}

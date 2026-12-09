@@ -1163,3 +1163,462 @@ r#"- name: Generated idempotent playbook
         prop_assert_eq!(run2.total_changed(), 0);
     }
 }
+
+// =========================================================================
+// Pass 2 Unit & Property Tests: Vault, Roles, Includes, Facts, Parallel, SSH, New Modules
+// =========================================================================
+
+#[test]
+fn vault_encrypt_decrypt_roundtrip_and_tamper_detection() {
+    use ansible_rs_core::{
+        decrypt_bytes, decrypt_string, encrypt_bytes, encrypt_string, is_vault_encrypted,
+    };
+
+    let secret = "super-secret-db-password-2026!\nline2: éàü";
+    let pw = "correct-horse-battery-staple";
+
+    let enc = encrypt_string(secret, pw).expect("encrypt");
+    assert!(is_vault_encrypted(&enc));
+    assert!(enc.starts_with("$ANSIBLE_VAULT;1.1;AES256\n"));
+
+    let dec = decrypt_string(&enc, pw).expect("decrypt");
+    assert_eq!(dec, secret);
+
+    // Wrong password must fail HMAC verification cleanly.
+    assert!(decrypt_string(&enc, "wrong-password").is_err());
+
+    // Tampered ciphertext must fail HMAC verification cleanly.
+    let mut tampered = enc.clone();
+    if let Some(last) = tampered.pop() {
+        let alt = if last == 'a' { 'b' } else { 'a' };
+        tampered.push(alt);
+    }
+    assert!(decrypt_string(&tampered, pw).is_err());
+
+    // Binary payload including 0-byte, 16-byte exact block boundary, and arbitrary bytes.
+    for len in [0usize, 1, 15, 16, 17, 32, 63, 64, 100] {
+        let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37)).collect();
+        let enc_b = encrypt_bytes(&payload, pw).expect("encrypt bytes");
+        let dec_b = decrypt_bytes(&enc_b, pw).expect("decrypt bytes");
+        assert_eq!(dec_b, payload);
+    }
+}
+
+#[test]
+fn vault_inline_yaml_tag_in_inventory_and_playbook() {
+    use ansible_rs_core::{encrypt_string, parse_inventory_with_vault, parse_playbook_with_vault};
+
+    let pw = "vault-pass-42";
+    let enc_db = encrypt_string("p@ssw0rd_db", pw).expect("enc");
+    let enc_api = encrypt_string("tok_live_999", pw).expect("enc");
+
+    let indent = |s: &str| -> String {
+        s.lines()
+            .map(|l| format!("          {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let inv_yaml = format!(
+        "all:\n  hosts:\n    localhost:\n      db_pass: !vault |\n{}\n",
+        indent(&enc_db)
+    );
+    // Without password, parsing inline !vault must return a typed error.
+    assert!(parse_inventory_with_vault(&inv_yaml, None).is_err());
+
+    let inv = parse_inventory_with_vault(&inv_yaml, Some(pw)).expect("inv");
+    assert_eq!(
+        inv.inventory_vars_for_host("localhost")["db_pass"],
+        json!("p@ssw0rd_db")
+    );
+
+    let pb_yaml = format!(
+        "- name: Vault inline test\n  hosts: localhost\n  vars:\n    api_token: !vault |\n{}\n  tasks:\n    - name: Verify decrypted vars\n      assert:\n        that:\n          - db_pass == 'p@ssw0rd_db'\n          - api_token == 'tok_live_999'\n",
+        indent(&enc_api)
+    );
+    let pb = parse_playbook_with_vault(&pb_yaml, Some(pw)).expect("pb");
+    let report = run_playbook(&inv, &pb, &RunOptions::default()).expect("run");
+    assert!(report.succeeded());
+    assert_eq!(report.recap["localhost"].ok, 1);
+}
+
+#[test]
+fn roles_precedence_templates_and_handlers() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[web]\nlocalhost inv_override=from_inv\n").expect("inv");
+
+    let mut inline_files = BTreeMap::new();
+    inline_files.insert(
+        "roles/nginx/defaults/main.yml".to_string(),
+        "port: 80\ninv_override: from_default\nrole_var_wins: from_default\n".to_string(),
+    );
+    inline_files.insert(
+        "roles/nginx/vars/main.yml".to_string(),
+        "role_var_wins: from_role_vars\n".to_string(),
+    );
+    inline_files.insert(
+        "roles/nginx/templates/nginx.conf.j2".to_string(),
+        "port={{ port }}\ninv={{ inv_override }}\nrv={{ role_var_wins }}\nparam={{ role_param }}\n"
+            .to_string(),
+    );
+    inline_files.insert(
+        "roles/nginx/tasks/main.yml".to_string(),
+        r#"
+- name: Deploy nginx config from role template
+  template:
+    src: nginx.conf.j2
+    dest: /etc/nginx/nginx.conf
+  notify: reload nginx
+"#
+        .to_string(),
+    );
+    inline_files.insert(
+        "roles/nginx/handlers/main.yml".to_string(),
+        r#"
+- name: reload nginx
+  debug:
+    msg: "reloaded nginx on port {{ port }}"
+"#
+        .to_string(),
+    );
+
+    let pb = parse_playbook(
+        r#"
+- name: Apply nginx role
+  hosts: web
+  vars:
+    role_var_wins: from_play_vars
+  roles:
+    - role: nginx
+      vars:
+        role_param: custom_param
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        inline_files,
+        ..Default::default()
+    };
+
+    let rep = run_playbook(&inv, &pb, &opts).expect("run");
+    assert!(rep.succeeded());
+    assert_eq!(rep.handlers_executed.len(), 1);
+    assert_eq!(rep.handlers_executed[0].task, "reload nginx");
+    let rendered = fs::read_to_string(tmp.path().join("etc/nginx/nginx.conf")).expect("read");
+    assert_eq!(
+        rendered,
+        "port=80\ninv=from_inv\nrv=from_role_vars\nparam=custom_param\n"
+    );
+}
+
+#[test]
+fn include_tasks_and_import_tasks_with_vars_when_and_loop() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[all]\nlocalhost\n").expect("inv");
+
+    let mut inline_files = BTreeMap::new();
+    inline_files.insert(
+        "static_part.yml".to_string(),
+        "- name: Imported copy\n  copy:\n    content: \"static={{ tag_val }}\\n\"\n    dest: /out/static.txt\n"
+            .to_string(),
+    );
+    inline_files.insert(
+        "dynamic_part.yml".to_string(),
+        "- name: Write loop item file\n  copy:\n    content: \"svc={{ svc_item }}\\n\"\n    dest: \"/out/{{ svc_item }}.txt\"\n"
+            .to_string(),
+    );
+
+    let pb = parse_playbook(
+        r#"
+- name: Include and import tasks
+  hosts: localhost
+  tasks:
+    - import_tasks: static_part.yml
+      vars:
+        tag_val: imported_ok
+    - include_tasks: dynamic_part.yml
+      loop:
+        - api
+        - worker
+      loop_control:
+        loop_var: svc_item
+      when: svc_item != 'skip_me'
+    - include_tasks: dynamic_part.yml
+      vars:
+        svc_item: skipped_one
+      when: false
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        inline_files,
+        ..Default::default()
+    };
+    let rep = run_playbook(&inv, &pb, &opts).expect("run");
+    assert!(rep.succeeded());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("out/static.txt")).expect("read"),
+        "static=imported_ok\n"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("out/api.txt")).expect("read"),
+        "svc=api\n"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("out/worker.txt")).expect("read"),
+        "svc=worker\n"
+    );
+    assert!(!tmp.path().join("out/skipped_one.txt").exists());
+}
+
+#[test]
+fn gather_facts_populates_real_local_ansible_facts() {
+    let inv = parse_ini_inventory_full("[all]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Gather facts check
+  hosts: localhost
+  gather_facts: true
+  tasks:
+    - name: Verify core facts exist
+      assert:
+        that:
+          - ansible_facts.os_family is defined
+          - ansible_facts.distribution is defined
+          - ansible_facts.architecture is defined
+          - ansible_facts.hostname is defined
+          - ansible_facts.processor_vcpus >= 1
+          - ansible_facts.env is defined
+          - ansible_facts.date_time.year | length == 4
+          - ansible_os_family == ansible_facts.os_family
+"#,
+    )
+    .expect("pb");
+
+    let rep = run_playbook(&inv, &pb, &RunOptions::default()).expect("run");
+    assert!(rep.succeeded(), "report: {rep:?}");
+    assert_eq!(rep.recap["localhost"].ok, 2);
+}
+
+#[test]
+fn parallel_forks_execution_is_deterministic_across_hosts() {
+    let inv = parse_ini_inventory_full("[fleet]\nnode[01:20] tier=prod\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Parallel fleet run
+  hosts: fleet
+  tasks:
+    - name: Compute host fact
+      set_fact:
+        label: "{{ inventory_hostname }}-{{ tier }}"
+    - name: Emit host greeting
+      debug:
+        msg: "hello {{ label }}"
+"#,
+    )
+    .expect("pb");
+
+    let opts_serial = RunOptions {
+        forks: 1,
+        ..Default::default()
+    };
+    let opts_parallel = RunOptions {
+        forks: 8,
+        ..Default::default()
+    };
+
+    let rep_serial = run_playbook(&inv, &pb, &opts_serial).expect("serial");
+    let rep_parallel = run_playbook(&inv, &pb, &opts_parallel).expect("parallel");
+    assert!(rep_parallel.succeeded());
+    assert_eq!(rep_serial.recap, rep_parallel.recap);
+    assert_eq!(rep_serial.tasks, rep_parallel.tasks);
+    assert_eq!(rep_serial.host_facts, rep_parallel.host_facts);
+}
+
+#[test]
+fn ssh_transport_config_wrapping_and_mock_execution() {
+    use ansible_rs_core::{MockSshTransport, SshConfig, SshTransport, Transport};
+    use std::path::Path;
+
+    let mut vars = BTreeMap::new();
+    vars.insert("ansible_host".to_string(), json!("10.20.30.40"));
+    vars.insert("ansible_port".to_string(), json!(2222));
+    vars.insert("ansible_user".to_string(), json!("deploy"));
+    vars.insert(
+        "ansible_ssh_private_key_file".to_string(),
+        json!("/home/deploy/.ssh/id_ed25519"),
+    );
+
+    let cfg = SshConfig::from_host_vars("web01", &vars, Path::new("/tmp/cp"));
+    let ssh_args = cfg.build_ssh_args("uptime");
+    assert!(ssh_args.contains(&"ControlMaster=auto".to_string()));
+    assert!(ssh_args.contains(&"ControlPersist=60s".to_string()));
+    assert!(ssh_args.contains(&"2222".to_string()));
+    assert!(ssh_args.contains(&"deploy@10.20.30.40".to_string()));
+    assert!(ssh_args.contains(&"/home/deploy/.ssh/id_ed25519".to_string()));
+
+    let sudo_cmd = SshTransport::wrap_remote_command(
+        "systemctl reload nginx",
+        Some(Path::new("/etc/nginx")),
+        true,
+        Some("root"),
+    );
+    assert!(sudo_cmd.starts_with("sudo -n -u 'root' sh -c "));
+    assert!(sudo_cmd.contains("/etc/nginx"));
+
+    let mock = MockSshTransport::new();
+    mock.write_file(
+        Path::new("/etc/app.conf"),
+        b"port=8080\n",
+        Some(0o640),
+        true,
+        Some("root"),
+    )
+    .expect("write");
+    let got = mock
+        .read_file(Path::new("/etc/app.conf"), true, Some("root"))
+        .expect("read");
+    assert_eq!(got.as_deref(), Some(b"port=8080\n".as_slice()));
+    let cmds = mock.recorded();
+    assert_eq!(cmds.len(), 1);
+    assert!(cmds[0].contains("base64 -d"));
+    assert!(cmds[0].contains("chmod 0640"));
+}
+
+#[test]
+fn modules_replace_blockinfile_ini_file_tempfile_fail_and_uri() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // Spin up a tiny ephemeral local HTTP server for the `uri` module test.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"status":"ok","version":2}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let tmp = TempDir::new().expect("tmp");
+    fs::write(tmp.path().join("hosts.txt"), "host=old1\nhost=old2\n").expect("write");
+    fs::write(tmp.path().join("cfg.txt"), "header\n").expect("write");
+
+    let inv = parse_ini_inventory_full("[all]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(&format!(
+        r#"
+- name: New core modules test
+  hosts: localhost
+  tasks:
+    - name: Replace all host entries
+      replace:
+        path: /hosts.txt
+        regexp: "^host=(.+)$"
+        replace: "host=new_\\1"
+    - name: Manage blockinfile
+      blockinfile:
+        path: /cfg.txt
+        block: |
+          k1=v1
+          k2=v2
+    - name: Manage ini_file
+      ini_file:
+        path: /app.ini
+        section: server
+        option: port
+        value: "8080"
+        create: true
+    - name: Create tempfile
+      tempfile:
+        state: file
+        prefix: test_
+        suffix: .tmp
+      register: tf
+    - name: Fetch local HTTP endpoint via uri
+      uri:
+        url: "http://127.0.0.1:{}/health"
+        method: GET
+        return_content: true
+        status_code: [200]
+      register: http_res
+    - name: Verify uri JSON and tempfile
+      assert:
+        that:
+          - http_res.status == 200
+          - http_res.json.status == 'ok'
+          - http_res.json.version == 2
+          - tf.path is defined
+    - name: Test fail inside block rescue
+      block:
+        - name: Trigger explicit fail
+          fail:
+            msg: "controlled failure"
+      rescue:
+        - name: Capture failed task info
+          set_fact:
+            rescued_msg: "{{{{ ansible_failed_result.msg }}}}"
+"#,
+        addr.port()
+    ))
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        diff_mode: true,
+        ..Default::default()
+    };
+    let rep = run_playbook(&inv, &pb, &opts).expect("run");
+    let _ = server_handle.join();
+
+    assert!(rep.succeeded(), "report: {rep:?}");
+    assert_eq!(rep.recap["localhost"].rescued, 1);
+    assert_eq!(
+        rep.host_facts["localhost"]["rescued_msg"],
+        json!("controlled failure")
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("hosts.txt")).expect("read"),
+        "host=new_old1\nhost=new_old2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("cfg.txt")).expect("read"),
+        "header\n# BEGIN ANSIBLE MANAGED BLOCK\nk1=v1\nk2=v2\n# END ANSIBLE MANAGED BLOCK\n"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("app.ini")).expect("read"),
+        "[server]\nport = 8080\n"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+    #[test]
+    fn prop_vault_roundtrip_arbitrary_bytes(
+        data in proptest::collection::vec(any::<u8>(), 0..256),
+        pw in "[a-zA-Z0-9_!@#$%^&*()-]{1,32}"
+    ) {
+        let enc = ansible_rs_core::encrypt_bytes(&data, &pw).expect("encrypt");
+        let dec = ansible_rs_core::decrypt_bytes(&enc, &pw).expect("decrypt");
+        prop_assert_eq!(dec, data);
+    }
+
+    #[test]
+    fn fuzz_vault_decrypt_never_panics(input in ".*", pw in "[a-zA-Z0-9]{1,16}") {
+        let _ = ansible_rs_core::decrypt_bytes(&input, &pw);
+    }
+}

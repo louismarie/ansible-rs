@@ -1,5 +1,6 @@
 use crate::error::AnsibleError;
-use crate::value::{parse_ini_value, split_tokens, yaml_to_json};
+use crate::value::{parse_ini_value, split_tokens, yaml_to_json_with_vault};
+use crate::vault;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -12,15 +13,27 @@ pub struct Playbook {
     pub plays: Vec<Play>,
 }
 
+/// A role reference inside a play's `roles:` list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoleRef {
+    pub name: String,
+    pub vars: BTreeMap<String, Value>,
+    pub when: Vec<Value>,
+    pub tags: Vec<String>,
+}
+
 /// A single Ansible play.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Play {
     pub name: String,
     pub hosts: String,
     pub vars: BTreeMap<String, Value>,
+    pub vars_files: Vec<String>,
     pub gather_facts: bool,
     pub r#become: bool,
+    pub become_user: Option<String>,
     pub tags: Vec<String>,
+    pub roles: Vec<RoleRef>,
     pub pre_tasks: Vec<TaskSpec>,
     pub tasks: Vec<TaskSpec>,
     pub post_tasks: Vec<TaskSpec>,
@@ -61,6 +74,7 @@ pub struct TaskSpec {
     pub vars: BTreeMap<String, Value>,
     pub check_mode: Option<bool>,
     pub r#become: Option<bool>,
+    pub become_user: Option<String>,
 }
 
 /// Known task directive keys that are NOT module names.
@@ -95,8 +109,28 @@ const TASK_KEYWORDS: &[&str] = &[
 
 /// Parse a playbook YAML string into a `Playbook`.
 pub fn parse_playbook(yaml_str: &str) -> Result<Playbook, AnsibleError> {
-    let raw: serde_yaml::Value = serde_yaml::from_str(yaml_str)?;
-    let json = yaml_to_json(raw)?;
+    parse_playbook_with_vault(yaml_str, None)
+}
+
+/// Parse a playbook YAML string into a `Playbook`, decrypting full-file or inline `!vault` secrets.
+pub fn parse_playbook_with_vault(
+    yaml_str: &str,
+    vault_password: Option<&str>,
+) -> Result<Playbook, AnsibleError> {
+    let decrypted_owned;
+    let source = if vault::is_vault_encrypted(yaml_str) {
+        let Some(pw) = vault_password else {
+            return Err(AnsibleError::Vault(
+                "playbook is vault-encrypted but no vault password was provided".to_string(),
+            ));
+        };
+        decrypted_owned = vault::decrypt_string(yaml_str, pw)?;
+        decrypted_owned.as_str()
+    } else {
+        yaml_str
+    };
+    let raw: serde_yaml::Value = serde_yaml::from_str(source)?;
+    let json = yaml_to_json_with_vault(raw, vault_password)?;
     let Value::Array(items) = json else {
         return Err(AnsibleError::Playbook(
             "playbook root must be a YAML list of plays".to_string(),
@@ -112,9 +146,70 @@ pub fn parse_playbook(yaml_str: &str) -> Result<Playbook, AnsibleError> {
 
 /// Parse a playbook YAML file from disk.
 pub fn parse_playbook_file(path: &Path) -> Result<Playbook, AnsibleError> {
+    parse_playbook_file_with_vault(path, None)
+}
+
+/// Parse a playbook YAML file from disk with optional vault decryption.
+pub fn parse_playbook_file_with_vault(
+    path: &Path,
+    vault_password: Option<&str>,
+) -> Result<Playbook, AnsibleError> {
     let content =
         fs::read_to_string(path).map_err(|e| AnsibleError::io(path.display().to_string(), e))?;
-    parse_playbook(&content)
+    parse_playbook_with_vault(&content, vault_password)
+}
+
+/// Parse a standalone task list YAML (used by roles `tasks/main.yml`, `handlers/main.yml`,
+/// `include_tasks`, and `import_tasks`).
+pub fn parse_tasks_yaml_with_vault(
+    yaml_str: &str,
+    context_name: &str,
+    vault_password: Option<&str>,
+) -> Result<Vec<TaskSpec>, AnsibleError> {
+    let decrypted_owned;
+    let source = if vault::is_vault_encrypted(yaml_str) {
+        let Some(pw) = vault_password else {
+            return Err(AnsibleError::Vault(format!(
+                "task file '{context_name}' is vault-encrypted but no vault password was provided"
+            )));
+        };
+        decrypted_owned = vault::decrypt_string(yaml_str, pw)?;
+        decrypted_owned.as_str()
+    } else {
+        yaml_str
+    };
+    let raw: serde_yaml::Value = serde_yaml::from_str(source)?;
+    let json = yaml_to_json_with_vault(raw, vault_password)?;
+    parse_task_list(Some(json), context_name, "tasks")
+}
+
+/// Parse a YAML mapping of variables (used by role `defaults/main.yml`, `vars/main.yml`, `vars_files`).
+pub fn parse_vars_yaml_with_vault(
+    yaml_str: &str,
+    context_name: &str,
+    vault_password: Option<&str>,
+) -> Result<BTreeMap<String, Value>, AnsibleError> {
+    let decrypted_owned;
+    let source = if vault::is_vault_encrypted(yaml_str) {
+        let Some(pw) = vault_password else {
+            return Err(AnsibleError::Vault(format!(
+                "vars file '{context_name}' is vault-encrypted but no vault password was provided"
+            )));
+        };
+        decrypted_owned = vault::decrypt_string(yaml_str, pw)?;
+        decrypted_owned.as_str()
+    } else {
+        yaml_str
+    };
+    let raw: serde_yaml::Value = serde_yaml::from_str(source)?;
+    let json = yaml_to_json_with_vault(raw, vault_password)?;
+    match json {
+        Value::Null => Ok(BTreeMap::new()),
+        Value::Object(m) => Ok(m.into_iter().collect()),
+        other => Err(AnsibleError::Playbook(format!(
+            "vars file '{context_name}' must be a YAML mapping, got {other}"
+        ))),
+    }
 }
 
 fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
@@ -158,6 +253,8 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         }
     };
 
+    let vars_files = extract_string_list(map.remove("vars_files"))?;
+
     let gather_facts = map
         .remove("gather_facts")
         .and_then(|v| v.as_bool())
@@ -167,8 +264,12 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         .remove("become")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let become_user = map
+        .remove("become_user")
+        .and_then(|v| v.as_str().map(String::from));
 
     let tags = extract_string_list(map.remove("tags"))?;
+    let roles = parse_roles_list(map.remove("roles"), &name)?;
     let pre_tasks = parse_task_list(map.remove("pre_tasks"), &name, "pre_tasks")?;
     let tasks = parse_task_list(map.remove("tasks"), &name, "tasks")?;
     let post_tasks = parse_task_list(map.remove("post_tasks"), &name, "post_tasks")?;
@@ -183,9 +284,12 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         name,
         hosts,
         vars,
+        vars_files,
         gather_facts,
         r#become,
+        become_user,
         tags,
+        roles,
         pre_tasks,
         tasks,
         post_tasks,
@@ -193,6 +297,68 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         connection,
         check_mode,
     })
+}
+
+fn parse_roles_list(val: Option<Value>, play_name: &str) -> Result<Vec<RoleRef>, AnsibleError> {
+    match val {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.into_iter().enumerate() {
+                match item {
+                    Value::String(name) => out.push(RoleRef {
+                        name,
+                        vars: BTreeMap::new(),
+                        when: Vec::new(),
+                        tags: Vec::new(),
+                    }),
+                    Value::Object(mut m) => {
+                        let role_name = m
+                            .remove("role")
+                            .or_else(|| m.remove("name"))
+                            .and_then(|v| v.as_str().map(String::from))
+                            .ok_or_else(|| {
+                                AnsibleError::Playbook(format!(
+                                    "play '{play_name}' roles[{i}] mapping missing 'role' or 'name'"
+                                ))
+                            })?;
+                        let when = extract_conditions(m.remove("when"));
+                        let tags = extract_string_list(m.remove("tags"))?;
+                        let mut vars: BTreeMap<String, Value> = match m.remove("vars") {
+                            Some(Value::Object(vm)) => vm.into_iter().collect(),
+                            Some(Value::Null) | None => BTreeMap::new(),
+                            Some(_) => {
+                                return Err(AnsibleError::Playbook(format!(
+                                    "play '{play_name}' role '{role_name}' 'vars' must be a mapping"
+                                )));
+                            }
+                        };
+                        // Any remaining non-keyword keys are role parameters (e.g. `{ role: nginx, port: 80 }`).
+                        for (k, v) in m {
+                            if !TASK_KEYWORDS.contains(&k.as_str()) {
+                                vars.insert(k, v);
+                            }
+                        }
+                        out.push(RoleRef {
+                            name: role_name,
+                            vars,
+                            when,
+                            tags,
+                        });
+                    }
+                    other => {
+                        return Err(AnsibleError::Playbook(format!(
+                            "play '{play_name}' roles[{i}] must be a string or mapping, got {other}"
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(AnsibleError::Playbook(format!(
+            "play '{play_name}' 'roles' must be a list"
+        ))),
+    }
 }
 
 fn parse_task_list(
@@ -261,6 +427,9 @@ fn parse_task(
         .unwrap_or(false);
     let check_mode = map.remove("check_mode").and_then(|v| v.as_bool());
     let r#become = map.remove("become").and_then(|v| v.as_bool());
+    let become_user = map
+        .remove("become_user")
+        .and_then(|v| v.as_str().map(String::from));
 
     let vars = match map.remove("vars") {
         Some(Value::Object(m)) => m.into_iter().collect(),
@@ -300,6 +469,7 @@ fn parse_task(
             vars,
             check_mode,
             r#become,
+            become_user,
         });
     }
 
@@ -346,6 +516,7 @@ fn parse_task(
         vars,
         check_mode,
         r#become,
+        become_user,
     })
 }
 
@@ -374,10 +545,11 @@ fn merge_extra_task_args(module_name: &str, raw_args: Value, extra: Map<String, 
     }
 }
 
-/// Strip standard `ansible.builtin.` / `ansible.legacy.` FQCN prefix.
+/// Strip standard `ansible.builtin.` / `ansible.legacy.` / `community.general.` FQCN prefix.
 pub fn normalize_module_name(name: &str) -> String {
     name.strip_prefix("ansible.builtin.")
         .or_else(|| name.strip_prefix("ansible.legacy."))
+        .or_else(|| name.strip_prefix("community.general."))
         .unwrap_or(name)
         .to_string()
 }

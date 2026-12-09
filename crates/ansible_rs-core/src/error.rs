@@ -18,6 +18,12 @@ pub enum AnsibleError {
     #[error("module '{module}' error: {message}")]
     Module { module: String, message: String },
 
+    #[error("vault error: {0}")]
+    Vault(String),
+
+    #[error("ssh transport error: {0}")]
+    Ssh(String),
+
     #[error("I/O error on '{path}': {source}")]
     Io {
         path: String,
