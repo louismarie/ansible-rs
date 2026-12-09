@@ -1,0 +1,31 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "preseed_files": {
+    "srv/tree/a.log": "INFO ok\n",
+    "srv/tree/b.log": "ERROR critical failure occurred in service alpha\n",
+    "srv/tree/sub/c.log": "ERROR timeout in sub worker process beta\n",
+    "srv/tree/sub/skip.log": "ERROR ignored by exclude pattern\n",
+    "srv/tree/sub/deep/d.log": "ERROR deep file\n",
+    "srv/tree/.secret.log": "ERROR hidden log\n",
+    "srv/tree/note.txt": "ERROR wrong extension\n"
+  },
+  "playbook": "- name: Find recursive with patterns excludes contains size and file_type\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Find matching error logs recursively excluding skip.log\n      ansible.builtin.find:\n        paths: /srv/tree\n        patterns: '*.log'\n        excludes: 'skip.log'\n        contains: '^ERROR '\n        size: '10b'\n        recurse: true\n      register: err_logs\n    - name: Find directories recursively\n      ansible.builtin.find:\n        paths: /srv/tree\n        file_type: directory\n        recurse: true\n      register: dirs_found\n    - name: Find including hidden files at depth 1\n      ansible.builtin.find:\n        paths: /srv/tree\n        patterns: '*.log'\n        hidden: true\n        recurse: false\n      register: top_logs\n    - name: Write deterministic summary\n      copy:\n        content: \"err={{ err_logs.matched }} dirs={{ dirs_found.matched }} top={{ top_logs.matched }}\\n\"\n        dest: /out/find_summary.txt\n        mode: '0644'\n    - name: Assert exact find counts\n      assert:\n        that:\n          - err_logs.matched == 3\n          - dirs_found.matched == 2\n          - top_logs.matched == 3\n          - err_logs.examined >= err_logs.matched\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 5,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/find_summary.txt": {
+      "exists": true,
+      "content": "err=3 dirs=2 top=3\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
 use ansible_rs_core::{
-    decrypt_bytes, encrypt_bytes, parse_ini_inventory_full, parse_inventory_with_vault,
-    parse_playbook_with_vault, parse_yaml_inventory_with_vault, run_playbook, HostRecap, Inventory,
-    MockSshTransport, PlaybookReport, RunOptions, TaskStatus, TemplateEngine,
+    decrypt_bytes, encrypt_bytes, lint_playbook_str, parse_ini_inventory_full,
+    parse_inventory_file_with_keyring, parse_inventory_with_keyring, parse_playbook_with_keyring,
+    parse_yaml_inventory_with_keyring, run_playbook, HostRecap, Inventory, MockSshTransport,
+    PlaybookReport, RunOptions, TaskStatus, TemplateEngine, VaultKeyring,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -182,15 +183,44 @@ struct BenchmarkScaleSpec {
     mode: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+struct VaultRekeyCheck {
+    payload: String,
+    from_id: String,
+    from_password: String,
+    to_id: String,
+    to_password: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct LintFixtureCheck {
+    yaml: String,
+    expect_passed: bool,
+    #[serde(default)]
+    expected_rules: Vec<String>,
+    #[serde(default)]
+    forbidden_rules: Vec<String>,
+    expected_exit_code: Option<i32>,
+}
+
 #[derive(Debug, Deserialize)]
 struct FixtureSpec {
     #[serde(default)]
     inventory: String,
     inventory_format: Option<String>,
+    inventory_script: Option<String>,
+    #[serde(default)]
+    inventory_extra_files: BTreeMap<String, String>,
     playbook: Option<String>,
     vault_password: Option<String>,
     #[serde(default)]
+    vault_ids: BTreeMap<String, String>,
+    #[serde(default)]
     vault_roundtrip_payloads: Vec<String>,
+    #[serde(default)]
+    vault_rekey_checks: Vec<VaultRekeyCheck>,
+    #[serde(default)]
+    lint_checks: Vec<LintFixtureCheck>,
     #[serde(default)]
     inline_files: BTreeMap<String, String>,
     #[serde(default)]
@@ -249,6 +279,12 @@ struct FixtureSpec {
     verify_check_diff: bool,
     #[serde(default)]
     verify_inventory_json: bool,
+    #[serde(default)]
+    verify_inventory_graph: bool,
+    #[serde(default)]
+    verify_inventory_hosts: Vec<String>,
+    #[serde(default)]
+    verify_missing_host_error: bool,
     #[serde(default)]
     skip_live_oracle_playbook: bool,
     #[serde(default)]
@@ -750,13 +786,53 @@ fn eval_fixture(
     };
 
     let vault_pw = spec.vault_password.as_deref();
-
-    // 1. Parse inventory
-    let inv: Inventory = match spec.inventory_format.as_deref() {
-        Some("ini") => parse_ini_inventory_full(&inventory_text)?,
-        Some("yaml") => parse_yaml_inventory_with_vault(&inventory_text, vault_pw)?,
-        _ => parse_inventory_with_vault(&inventory_text, vault_pw)?,
+    let mut vault_kr = VaultKeyring::new();
+    for (lbl, pw) in &spec.vault_ids {
+        vault_kr.add(lbl.clone(), pw.clone());
+    }
+    if let Some(pw) = vault_pw {
+        vault_kr.add("default", pw);
+    }
+    let kr_opt = if vault_kr.is_empty() {
+        None
+    } else {
+        Some(&vault_kr)
     };
+
+    // 1. Parse inventory (supports static INI/YAML, executable dynamic script, and adjacent group_vars/host_vars)
+    let inv: Inventory =
+        if spec.inventory_script.is_some() || !spec.inventory_extra_files.is_empty() {
+            let inv_tmp = TempDir::new()?;
+            for (rel, content) in &spec.inventory_extra_files {
+                let p = inv_tmp.path().join(rel.trim_start_matches('/'));
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&p, content)?;
+            }
+            let inv_file = if let Some(script) = &spec.inventory_script {
+                let p = inv_tmp.path().join("dynamic_inventory.py");
+                fs::write(&p, script)?;
+                #[cfg(unix)]
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+                p
+            } else {
+                let ext = match spec.inventory_format.as_deref() {
+                    Some("yaml") => "yml",
+                    _ => "ini",
+                };
+                let p = inv_tmp.path().join(format!("hosts.{ext}"));
+                fs::write(&p, &inventory_text)?;
+                p
+            };
+            parse_inventory_file_with_keyring(&inv_file, kr_opt)?
+        } else {
+            match spec.inventory_format.as_deref() {
+                Some("ini") => parse_ini_inventory_full(&inventory_text)?,
+                Some("yaml") => parse_yaml_inventory_with_keyring(&inventory_text, kr_opt)?,
+                _ => parse_inventory_with_keyring(&inventory_text, kr_opt)?,
+            }
+        };
 
     // 2. Check expected hosts
     for h in &spec.expected_hosts {
@@ -956,13 +1032,212 @@ fn eval_fixture(
         });
     }
 
+    // 8b. Multi-vault `--vault-id` (v1.2) + `vault rekey` live cross-interop
+    if !spec.vault_rekey_checks.is_empty() {
+        let mut rk_rs_ms = 0.0f64;
+        let mut rk_py_ms = 0.0f64;
+        let rs_bin_opt = find_ansible_rs_binary();
+        for (idx, rk) in spec.vault_rekey_checks.iter().enumerate() {
+            let mut kr_from = VaultKeyring::new();
+            kr_from.add(&rk.from_id, &rk.from_password);
+            let mut kr_to = VaultKeyring::new();
+            kr_to.add(&rk.to_id, &rk.to_password);
+
+            let t0 = Instant::now();
+            let enc_v12 = kr_from.encrypt_bytes(rk.payload.as_bytes(), Some(&rk.from_id))?;
+            c.check(
+                enc_v12.starts_with(&format!("$ANSIBLE_VAULT;1.2;AES256;{}\n", rk.from_id)),
+                || format!("rekey #{idx}: expected 1.2 header for '{}'", rk.from_id),
+            );
+            let rekeyed = kr_from.rekey_bytes(&enc_v12, &kr_to, Some(&rk.to_id))?;
+            c.check(
+                rekeyed.starts_with(&format!("$ANSIBLE_VAULT;1.2;AES256;{}\n", rk.to_id)),
+                || format!("rekey #{idx}: expected 1.2 header for '{}'", rk.to_id),
+            );
+            let dec = kr_to.decrypt_bytes(&rekeyed)?;
+            let lib_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            c.check(dec == rk.payload.as_bytes(), || {
+                format!("rekey #{idx}: decrypted payload mismatch")
+            });
+            c.check(kr_from.decrypt_bytes(&rekeyed).is_err(), || {
+                format!("rekey #{idx}: old secret unexpectedly decrypted rekeyed file")
+            });
+
+            if let Some(OracleBackend::HostBinaries { vault_bin, .. }) = oracle {
+                let tmp_v = TempDir::new()?;
+                let p_from = tmp_v.path().join("from.pass");
+                let p_to = tmp_v.path().join("to.pass");
+                fs::write(&p_from, format!("{}\n", rk.from_password))?;
+                fs::write(&p_to, format!("{}\n", rk.to_password))?;
+                let from_spec = format!("{}@{}", rk.from_id, p_from.display());
+                let to_spec = format!("{}@{}", rk.to_id, p_to.display());
+
+                // Direction A: ansible-rs encrypt (v1.2) + rekey -> upstream ansible-vault view
+                let rs_file = tmp_v.path().join("rs_rekey.txt");
+                if let Some(rs_bin) = &rs_bin_opt {
+                    fs::write(&rs_file, rk.payload.as_bytes())?;
+                    let t_cli = Instant::now();
+                    let r1 = Command::new(rs_bin)
+                        .args([
+                            "vault",
+                            "encrypt",
+                            "--vault-id",
+                            &from_spec,
+                            "--encrypt-vault-id",
+                            &rk.from_id,
+                        ])
+                        .arg(&rs_file)
+                        .output()?;
+                    let r2 = Command::new(rs_bin)
+                        .args([
+                            "vault",
+                            "rekey",
+                            "--vault-id",
+                            &from_spec,
+                            "--new-vault-id",
+                            &to_spec,
+                        ])
+                        .arg(&rs_file)
+                        .output()?;
+                    rk_rs_ms += t_cli.elapsed().as_secs_f64() * 1000.0;
+                    c.check(r1.status.success() && r2.status.success(), || {
+                        format!(
+                            "ansible-rs CLI vault encrypt/rekey #{idx} failed: {} / {}",
+                            String::from_utf8_lossy(&r1.stderr),
+                            String::from_utf8_lossy(&r2.stderr)
+                        )
+                    });
+                } else {
+                    fs::write(&rs_file, &rekeyed)?;
+                    rk_rs_ms += lib_ms;
+                }
+
+                let t_py = Instant::now();
+                let py_view = Command::new(vault_bin)
+                    .args(["decrypt", "--output", "-", "--vault-id", &to_spec])
+                    .arg(&rs_file)
+                    .output()?;
+                rk_py_ms += t_py.elapsed().as_secs_f64() * 1000.0;
+                c.check(
+                    py_view.status.success() && py_view.stdout == rk.payload.as_bytes(),
+                    || {
+                        format!(
+                            "upstream ansible-vault failed to decrypt ansible-rs rekeyed #{idx}: rc={:?} stdout={:?} stderr={}",
+                            py_view.status.code(),
+                            String::from_utf8_lossy(&py_view.stdout),
+                            String::from_utf8_lossy(&py_view.stderr)
+                        )
+                    },
+                );
+
+                // Direction B: upstream ansible-vault encrypt + rekey -> ansible-rs decrypt
+                let py_file = tmp_v.path().join("py_rekey.txt");
+                fs::write(&py_file, rk.payload.as_bytes())?;
+                let t_py2 = Instant::now();
+                let pe1 = Command::new(vault_bin)
+                    .args([
+                        "encrypt",
+                        "--vault-id",
+                        &from_spec,
+                        "--encrypt-vault-id",
+                        &rk.from_id,
+                    ])
+                    .arg(&py_file)
+                    .output()?;
+                let pe2 = Command::new(vault_bin)
+                    .args([
+                        "rekey",
+                        "--vault-id",
+                        &from_spec,
+                        "--new-vault-id",
+                        &to_spec,
+                    ])
+                    .arg(&py_file)
+                    .output()?;
+                rk_py_ms += t_py2.elapsed().as_secs_f64() * 1000.0;
+                c.check(pe1.status.success() && pe2.status.success(), || {
+                    format!("upstream ansible-vault encrypt/rekey #{idx} failed")
+                });
+                if pe2.status.success() {
+                    let py_rekeyed = fs::read_to_string(&py_file)?;
+                    let rs_dec = kr_to.decrypt_bytes(&py_rekeyed)?;
+                    c.check(rs_dec == rk.payload.as_bytes(), || {
+                        format!("ansible-rs failed to decrypt upstream rekeyed #{idx}")
+                    });
+                }
+                live_verified = true;
+            } else {
+                rk_rs_ms += lib_ms;
+            }
+        }
+        rust_ms = Some(rust_ms.unwrap_or(0.0) + rk_rs_ms);
+        if rk_py_ms > 0.0 {
+            oracle_ms = Some(oracle_ms.unwrap_or(0.0) + rk_py_ms);
+        }
+        summary_parts.push(if live_verified {
+            "vault-id + rekey cross-interop OK".to_string()
+        } else {
+            "vault-id + rekey OK".to_string()
+        });
+    }
+
+    // 8c. Static playbook lint verification (`ansible-rs lint`)
+    if !spec.lint_checks.is_empty() {
+        let rs_bin_opt = find_ansible_rs_binary();
+        let t_lint = Instant::now();
+        for (idx, lc) in spec.lint_checks.iter().enumerate() {
+            let rep = lint_playbook_str(&lc.yaml, &format!("lint_case_{idx}.yml"));
+            c.check(rep.passed == lc.expect_passed, || {
+                format!(
+                    "lint #{idx} passed expected {}, got {} (findings={:?})",
+                    lc.expect_passed, rep.passed, rep.findings
+                )
+            });
+            let found_rules: std::collections::BTreeSet<&str> =
+                rep.findings.iter().map(|f| f.rule.as_str()).collect();
+            for er in &lc.expected_rules {
+                c.check(found_rules.contains(er.as_str()), || {
+                    format!("lint #{idx} missing expected rule '{er}' (found={found_rules:?})")
+                });
+            }
+            for fr in &lc.forbidden_rules {
+                c.check(!found_rules.contains(fr.as_str()), || {
+                    format!("lint #{idx} triggered forbidden rule '{fr}'")
+                });
+            }
+            if let Some(rs_bin) = &rs_bin_opt {
+                let tmp_l = TempDir::new()?;
+                let pb_p = tmp_l.path().join("pb.yml");
+                fs::write(&pb_p, &lc.yaml)?;
+                let out = Command::new(rs_bin).arg("lint").arg(&pb_p).output()?;
+                if let Some(exp_rc) = lc.expected_exit_code {
+                    c.check(out.status.code() == Some(exp_rc), || {
+                        format!(
+                            "lint CLI #{idx} exit expected {exp_rc}, got {:?}",
+                            out.status.code()
+                        )
+                    });
+                }
+                let parsed_json: Result<Value, _> = serde_json::from_slice(&out.stdout);
+                c.check(parsed_json.is_ok(), || {
+                    format!(
+                        "lint CLI #{idx} emitted invalid JSON: {}",
+                        String::from_utf8_lossy(&out.stdout)
+                    )
+                });
+            }
+        }
+        rust_ms = Some(t_lint.elapsed().as_secs_f64() * 1000.0);
+        summary_parts.push(format!("{} lint checks", spec.lint_checks.len()));
+    }
+
     // 9. Playbook execution (Rust engine + optional check/diff + idempotency)
     let mut rs_sandbox_snapshot: Option<BTreeMap<String, TreeEntry>> = None;
     let mut rs_recap_run1: Option<BTreeMap<String, HostRecap>> = None;
     let mut rs_check_changed: Option<usize> = None;
 
     if let Some(pb_yaml) = &playbook_text_opt {
-        let playbook = parse_playbook_with_vault(pb_yaml, vault_pw)?;
+        let playbook = parse_playbook_with_keyring(pb_yaml, kr_opt)?;
         let tmp = TempDir::new()?;
         seed_sandbox(
             tmp.path(),
@@ -998,6 +1273,7 @@ fn eval_fixture(
             allow_commands: spec.options.allow_commands,
             forks: spec.options.forks.unwrap_or(5),
             vault_password: spec.vault_password.clone(),
+            vault_keyring: vault_kr.clone(),
             inline_files: spec.inline_files.clone(),
             ..Default::default()
         };
@@ -1103,22 +1379,51 @@ fn eval_fixture(
         ..
     }) = oracle
     {
-        // 10a. Live `ansible-inventory --list` comparison
-        if spec.verify_inventory_json {
+        // 10a. Live `ansible-inventory --list` / `--graph` / `--host` comparison
+        if spec.verify_inventory_json
+            || spec.verify_inventory_graph
+            || !spec.verify_inventory_hosts.is_empty()
+        {
             let tmp = TempDir::new()?;
-            let ext = match spec.inventory_format.as_deref() {
-                Some("yaml") => "yml",
-                _ => "ini",
+            for (rel, content) in &spec.inventory_extra_files {
+                let p = tmp.path().join(rel.trim_start_matches('/'));
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&p, content)?;
+            }
+            let inv_file = if let Some(script) = &spec.inventory_script {
+                let p = tmp.path().join("dynamic_inventory.py");
+                fs::write(&p, script)?;
+                #[cfg(unix)]
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+                p
+            } else {
+                let ext = match spec.inventory_format.as_deref() {
+                    Some("yaml") => "yml",
+                    _ => "ini",
+                };
+                let p = tmp.path().join(format!("inv.{ext}"));
+                fs::write(&p, &inventory_text)?;
+                p
             };
-            let inv_file = tmp.path().join(format!("inv.{ext}"));
-            fs::write(&inv_file, &inventory_text)?;
-            let mut cmd = Command::new(inventory_bin);
-            cmd.arg("-i").arg(&inv_file).arg("--list");
+
+            let mut vault_args: Vec<String> = Vec::new();
+            for (lbl, pw) in &spec.vault_ids {
+                let pf = tmp.path().join(format!("vault_{lbl}.pass"));
+                fs::write(&pf, format!("{pw}\n"))?;
+                vault_args.push("--vault-id".to_string());
+                vault_args.push(format!("{lbl}@{}", pf.display()));
+            }
             if let Some(pw) = vault_pw {
                 let pw_file = tmp.path().join("vault.pass");
                 fs::write(&pw_file, format!("{pw}\n"))?;
-                cmd.arg("--vault-password-file").arg(&pw_file);
+                vault_args.push("--vault-password-file".to_string());
+                vault_args.push(pw_file.display().to_string());
             }
+
+            let mut cmd = Command::new(inventory_bin);
+            cmd.arg("-i").arg(&inv_file).arg("--list").args(&vault_args);
             let t_py_inv = Instant::now();
             let out = cmd.output()?;
             let py_inv_ms = t_py_inv.elapsed().as_secs_f64() * 1000.0;
@@ -1129,12 +1434,8 @@ fn eval_fixture(
                     rs_inv_cmd
                         .args(["inventory", "-i"])
                         .arg(&inv_file)
-                        .arg("--list");
-                    if let Some(pw) = vault_pw {
-                        let pw_file = tmp.path().join("vault.pass");
-                        let _ = fs::write(&pw_file, format!("{pw}\n"));
-                        rs_inv_cmd.arg("--vault-password-file").arg(&pw_file);
-                    }
+                        .arg("--list")
+                        .args(&vault_args);
                     let t_rs_inv = Instant::now();
                     let _ = rs_inv_cmd.output();
                     rust_ms = Some(t_rs_inv.elapsed().as_secs_f64() * 1000.0);
@@ -1142,7 +1443,7 @@ fn eval_fixture(
             }
             c.check(out.status.success(), || {
                 format!(
-                    "live ansible-inventory failed: {}",
+                    "live ansible-inventory --list failed: {}",
                     String::from_utf8_lossy(&out.stderr)
                 )
             });
@@ -1151,14 +1452,13 @@ fn eval_fixture(
                 let rs_json = inv.to_ansible_inventory_json();
                 let oracle_hv_norm = oracle_json
                     .pointer("/_meta/hostvars")
-                    .map(|v| decrypt_oracle_vault_markers(v, vault_pw));
+                    .map(|v| decrypt_oracle_vault_markers_keyring(v, kr_opt));
                 let rs_hv = rs_json.pointer("/_meta/hostvars").cloned();
                 c.check(oracle_hv_norm == rs_hv, || {
                     format!(
                         "live oracle hostvars mismatch: oracle={oracle_hv_norm:?}, rs={rs_hv:?}"
                     )
                 });
-                // Also compare every expected group's resolved membership
                 for group in inv.group_hosts.keys() {
                     let rs_members: Vec<String> = inv.hosts_in_group(group).into_iter().collect();
                     let py_members = resolve_oracle_inventory_group(&oracle_json, group);
@@ -1169,6 +1469,78 @@ fn eval_fixture(
                     });
                 }
                 live_verified = true;
+            }
+
+            if spec.verify_inventory_graph {
+                let g_out = Command::new(inventory_bin)
+                    .arg("-i")
+                    .arg(&inv_file)
+                    .arg("--graph")
+                    .args(&vault_args)
+                    .output()?;
+                c.check(g_out.status.success(), || {
+                    format!(
+                        "live ansible-inventory --graph failed: {}",
+                        String::from_utf8_lossy(&g_out.stderr)
+                    )
+                });
+                if g_out.status.success() {
+                    let py_graph = String::from_utf8_lossy(&g_out.stdout).to_string();
+                    let rs_graph = inv.to_ansible_inventory_graph("all", false);
+                    let mut py_lines: Vec<&str> = py_graph.lines().collect();
+                    let mut rs_lines: Vec<&str> = rs_graph.lines().collect();
+                    py_lines.sort();
+                    rs_lines.sort();
+                    c.check(py_lines == rs_lines, || {
+                        format!(
+                            "live oracle --graph mismatch:\noracle:\n{py_graph}\nrust:\n{rs_graph}"
+                        )
+                    });
+                    live_verified = true;
+                }
+            }
+
+            for host in &spec.verify_inventory_hosts {
+                let h_out = Command::new(inventory_bin)
+                    .arg("-i")
+                    .arg(&inv_file)
+                    .args(["--host", host])
+                    .args(&vault_args)
+                    .output()?;
+                c.check(h_out.status.success(), || {
+                    format!(
+                        "live ansible-inventory --host {host} failed: {}",
+                        String::from_utf8_lossy(&h_out.stderr)
+                    )
+                });
+                if h_out.status.success() {
+                    let py_hval: Value = serde_json::from_slice(&h_out.stdout)?;
+                    let py_norm = decrypt_oracle_vault_markers_keyring(&py_hval, kr_opt);
+                    let rs_hmap = inv.inventory_vars_for_host_checked(host)?;
+                    let rs_hval = serde_json::to_value(&rs_hmap)?;
+                    c.check(py_norm == rs_hval, || {
+                        format!(
+                            "live oracle --host {host} mismatch: oracle={py_norm:?}, rs={rs_hval:?}"
+                        )
+                    });
+                    live_verified = true;
+                }
+            }
+
+            if spec.verify_missing_host_error {
+                let py_miss = Command::new(inventory_bin)
+                    .arg("-i")
+                    .arg(&inv_file)
+                    .args(["--host", "__nonexistent_host_xyz__"])
+                    .output()?;
+                c.check(!py_miss.status.success(), || {
+                    "upstream ansible-inventory --host missing unexpectedly succeeded".to_string()
+                });
+                c.check(
+                    inv.inventory_vars_for_host_checked("__nonexistent_host_xyz__")
+                        .is_err(),
+                    || "ansible-rs inventory --host missing unexpectedly succeeded".to_string(),
+                );
             }
         }
 
@@ -1253,14 +1625,42 @@ fn run_live_playbook_oracle(
     let work_dir = py_sandbox.path();
     let mut harness_entries: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
-    // Write inventory
+    // Write inventory (static file or executable dynamic script) + optional group_vars/host_vars
+    for (rel, content) in &spec.inventory_extra_files {
+        let rel_clean = rel.trim_start_matches('/');
+        let p = work_dir.join(rel_clean);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        harness_entries.insert(rel_clean.to_string());
+        let mut anc = Path::new(rel_clean).parent();
+        while let Some(a) = anc {
+            if a.as_os_str().is_empty() {
+                break;
+            }
+            harness_entries.insert(format!("{}/", a.to_string_lossy()));
+            anc = a.parent();
+        }
+        fs::write(&p, content)?;
+    }
+
     let inv_ext = match spec.inventory_format.as_deref() {
         Some("yaml") => "yml",
         _ => "ini",
     };
-    let inv_name = format!(".oracle_inventory.{inv_ext}");
-    let inv_path = work_dir.join(&inv_name);
-    fs::write(&inv_path, inventory_text)?;
+    let (inv_name, inv_path) = if let Some(script) = &spec.inventory_script {
+        let name = ".oracle_dyn_inv.py".to_string();
+        let p = work_dir.join(&name);
+        fs::write(&p, script)?;
+        #[cfg(unix)]
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+        (name, p)
+    } else {
+        let name = format!(".oracle_inventory.{inv_ext}");
+        let p = work_dir.join(&name);
+        fs::write(&p, inventory_text)?;
+        (name, p)
+    };
     harness_entries.insert(inv_name);
 
     // Write inline_files (templates, files, roles/..., included tasks) into work_dir
@@ -1288,7 +1688,7 @@ fn run_live_playbook_oracle(
         fs::write(&p, rewritten)?;
     }
 
-    // Write optional vault password file
+    // Write optional vault password file & `--vault-id` files
     let vault_pw_file = if let Some(pw) = &spec.vault_password {
         let name = ".oracle_vault.pass".to_string();
         let p = work_dir.join(&name);
@@ -1298,6 +1698,14 @@ fn run_live_playbook_oracle(
     } else {
         None
     };
+    let mut vault_id_specs: Vec<String> = Vec::new();
+    for (lbl, pw) in &spec.vault_ids {
+        let name = format!(".oracle_vault_{lbl}.pass");
+        let p = work_dir.join(&name);
+        fs::write(&p, format!("{pw}\n"))?;
+        harness_entries.insert(name);
+        vault_id_specs.push(format!("{lbl}@{}", p.display()));
+    }
 
     // Prepare upstream playbook with sandboxed paths & explicit gather_facts default parity
     let py_pb_text = prepare_oracle_playbook(pb_yaml, py_sandbox.path());
@@ -1364,6 +1772,9 @@ fn run_live_playbook_oracle(
         }
         if let Some(vf) = &vault_pw_file {
             cmd.arg("--vault-password-file").arg(vf);
+        }
+        for vid in &vault_id_specs {
+            cmd.arg("--vault-id").arg(vid);
         }
         if let Some(ef) = &extra_vars_file {
             cmd.arg("-e").arg(format!("@{}", ef.display()));
@@ -1553,8 +1964,24 @@ fn run_live_playbook_oracle(
         seed_archives(rs_work.path(), &spec.preseed_archives)?;
         seed_raw_archives(rs_sandbox.path(), &spec.preseed_raw_archives)?;
         seed_raw_archives(rs_work.path(), &spec.preseed_raw_archives)?;
-        let rs_inv_path = rs_work.path().join(format!("inventory.{inv_ext}"));
-        fs::write(&rs_inv_path, inventory_text)?;
+        for (rel, content) in &spec.inventory_extra_files {
+            let p = rs_work.path().join(rel.trim_start_matches('/'));
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&p, content)?;
+        }
+        let rs_inv_path = if let Some(script) = &spec.inventory_script {
+            let p = rs_work.path().join("dynamic_inventory.py");
+            fs::write(&p, script)?;
+            #[cfg(unix)]
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+            p
+        } else {
+            let p = rs_work.path().join(format!("inventory.{inv_ext}"));
+            fs::write(&p, inventory_text)?;
+            p
+        };
         for (rel, content) in &spec.inline_files {
             let p = rs_work.path().join(rel.trim_start_matches('/'));
             if let Some(parent) = p.parent() {
@@ -1603,6 +2030,9 @@ fn run_live_playbook_oracle(
         }
         if let Some(vf) = &vault_pw_file {
             rs_cmd.arg("--vault-password-file").arg(vf);
+        }
+        for vid in &vault_id_specs {
+            rs_cmd.arg("--vault-id").arg(vid);
         }
         if !extra_vars.is_empty() {
             rs_cmd.arg("-e").arg(serde_json::to_string(&extra_vars)?);
@@ -1709,13 +2139,13 @@ fn parse_ansible_recap(stdout: &str) -> BTreeMap<String, HostRecap> {
     out
 }
 
-fn decrypt_oracle_vault_markers(val: &Value, vault_pw: Option<&str>) -> Value {
+fn decrypt_oracle_vault_markers_keyring(val: &Value, keyring: Option<&VaultKeyring>) -> Value {
     match val {
         Value::Object(map) => {
             if map.len() == 1 {
                 if let Some(Value::String(ct)) = map.get("__ansible_vault") {
-                    if let Some(pw) = vault_pw {
-                        if let Ok(plain) = ansible_rs_core::decrypt_string(ct, pw) {
+                    if let Some(kr) = keyring {
+                        if let Ok(plain) = kr.decrypt_string(ct) {
                             return Value::String(plain);
                         }
                     }
@@ -1723,13 +2153,13 @@ fn decrypt_oracle_vault_markers(val: &Value, vault_pw: Option<&str>) -> Value {
             }
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                out.insert(k.clone(), decrypt_oracle_vault_markers(v, vault_pw));
+                out.insert(k.clone(), decrypt_oracle_vault_markers_keyring(v, keyring));
             }
             Value::Object(out)
         }
         Value::Array(arr) => Value::Array(
             arr.iter()
-                .map(|v| decrypt_oracle_vault_markers(v, vault_pw))
+                .map(|v| decrypt_oracle_vault_markers_keyring(v, keyring))
                 .collect(),
         ),
         other => other.clone(),
@@ -2489,8 +2919,20 @@ fn eval_live_ssh_fixture(
         .playbook
         .as_deref()
         .ok_or("live_ssh_container fixture requires playbook")?;
-    let inv = parse_inventory_with_vault(&spec.inventory, spec.vault_password.as_deref())?;
-    let playbook = parse_playbook_with_vault(pb_yaml, spec.vault_password.as_deref())?;
+    let mut vault_kr = VaultKeyring::new();
+    for (lbl, pw) in &spec.vault_ids {
+        vault_kr.add(lbl.clone(), pw.clone());
+    }
+    if let Some(pw) = &spec.vault_password {
+        vault_kr.add("default", pw.clone());
+    }
+    let kr_opt = if vault_kr.is_empty() {
+        None
+    } else {
+        Some(&vault_kr)
+    };
+    let inv = parse_inventory_with_keyring(&spec.inventory, kr_opt)?;
+    let playbook = parse_playbook_with_keyring(pb_yaml, kr_opt)?;
 
     // Offline / deterministic CI mode: run full multi-task playbook through MockSshTransport!
     if oracle.is_none() {
@@ -2506,6 +2948,10 @@ fn eval_live_ssh_fixture(
             "fetch_dest".to_string(),
             Value::String("/fetched/app.conf".to_string()),
         );
+        extra_vars.insert(
+            "fetch_dir".to_string(),
+            Value::String("/fetched_tree".to_string()),
+        );
 
         let opts = RunOptions {
             target_root: Some(tmp.path().to_path_buf()),
@@ -2513,6 +2959,8 @@ fn eval_live_ssh_fixture(
             allow_commands: true,
             connection: "ssh".to_string(),
             extra_vars,
+            vault_password: spec.vault_password.clone(),
+            vault_keyring: vault_kr.clone(),
             inline_files: spec.inline_files.clone(),
             mock_ssh: Some(Arc::clone(&mock)),
             ..Default::default()
@@ -2620,6 +3068,7 @@ fn eval_live_ssh_fixture(
     let rs_local = TempDir::new()?;
     seed_archives(rs_local.path(), &spec.preseed_archives)?;
     let rs_fetch_dest = rs_local.path().join("fetched_app.conf");
+    let rs_fetch_dir = rs_local.path().join("fetched_tree");
     let mut rs_extra = spec.options.extra_vars.clone();
     rs_extra.insert(
         "ssh_root".to_string(),
@@ -2629,6 +3078,10 @@ fn eval_live_ssh_fixture(
         "fetch_dest".to_string(),
         Value::String(rs_fetch_dest.display().to_string()),
     );
+    rs_extra.insert(
+        "fetch_dir".to_string(),
+        Value::String(rs_fetch_dir.display().to_string()),
+    );
 
     let rs_opts = RunOptions {
         target_root: None,
@@ -2636,6 +3089,8 @@ fn eval_live_ssh_fixture(
         allow_commands: true,
         connection: "ssh".to_string(),
         extra_vars: rs_extra,
+        vault_password: spec.vault_password.clone(),
+        vault_keyring: vault_kr.clone(),
         inline_files: spec.inline_files.clone(),
         ..Default::default()
     };
@@ -2666,6 +3121,7 @@ fn eval_live_ssh_fixture(
     let py_inv_path = py_work.path().join("inv.ini");
     let py_pb_path = py_work.path().join("playbook.yml");
     let py_fetch_dest = py_work.path().join("fetched_app.conf");
+    let py_fetch_dir = py_work.path().join("fetched_tree");
     fs::write(&py_inv_path, &live_inv_text)?;
     fs::write(&py_pb_path, pb_yaml)?;
     for (rel, content) in &spec.inline_files {
@@ -2684,6 +3140,10 @@ fn eval_live_ssh_fixture(
     py_extra.insert(
         "fetch_dest".to_string(),
         Value::String(py_fetch_dest.display().to_string()),
+    );
+    py_extra.insert(
+        "fetch_dir".to_string(),
+        Value::String(py_fetch_dir.display().to_string()),
     );
     let py_extra_path = py_work.path().join("extra.json");
     fs::write(&py_extra_path, serde_json::to_string(&py_extra)?)?;
@@ -2746,12 +3206,45 @@ fn eval_live_ssh_fixture(
         )
     });
 
-    // 4. Compare fetched local files pulled over SSH (when playbook uses `fetch_dest`)!
+    // 4. Compare fetched local files pulled over SSH (when playbook uses `fetch_dest` or `fetch_dir`)!
     if pb_yaml.contains("fetch_dest") {
         let rs_fetched = fs::read_to_string(&rs_fetch_dest).unwrap_or_default();
         let py_fetched = fs::read_to_string(&py_fetch_dest).unwrap_or_default();
         c.check(!rs_fetched.is_empty() && rs_fetched == py_fetched, || {
             format!("live SSH fetched file mismatch: oracle={py_fetched:?}, rs={rs_fetched:?}")
+        });
+    }
+    if pb_yaml.contains("fetch_dir") {
+        let normalize_fetch_tree = |root: &Path, tag: &str| -> BTreeMap<String, Vec<u8>> {
+            let mut out = BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                if let Ok(rd) = fs::read_dir(&d) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.is_file() {
+                            if let (Ok(rel), Ok(bytes)) = (p.strip_prefix(root), fs::read(&p)) {
+                                let key = rel
+                                    .to_string_lossy()
+                                    .replace(&format!("/{tag}/"), "/SSH_ROOT/");
+                                out.insert(key, bytes);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let rs_tree = normalize_fetch_tree(&rs_fetch_dir, "ssh_rs");
+        let py_tree = normalize_fetch_tree(&py_fetch_dir, "ssh_py");
+        c.check(!rs_tree.is_empty() && rs_tree == py_tree, || {
+            format!(
+                "live SSH fetch_dir (flat=false) tree mismatch: oracle={:?}, rs={:?}",
+                py_tree.keys().collect::<Vec<_>>(),
+                rs_tree.keys().collect::<Vec<_>>()
+            )
         });
     }
 

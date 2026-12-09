@@ -7,6 +7,7 @@
 pub mod error;
 pub mod facts;
 pub mod inventory;
+pub mod lint;
 pub mod modules;
 pub mod playbook;
 pub mod runner;
@@ -18,14 +19,19 @@ pub mod vault;
 pub use error::AnsibleError;
 pub use facts::{gather_local_facts, inject_facts};
 pub use inventory::{
-    expand_host_range, parse_ini_inventory, parse_ini_inventory_full, parse_inventory,
-    parse_inventory_file, parse_inventory_file_with_vault, parse_inventory_with_vault,
-    parse_yaml_inventory, parse_yaml_inventory_with_vault, Inventory, ResolvedInventory,
+    expand_host_range, parse_dynamic_inventory_json, parse_ini_inventory, parse_ini_inventory_full,
+    parse_inventory, parse_inventory_file, parse_inventory_file_with_keyring,
+    parse_inventory_file_with_vault, parse_inventory_with_keyring, parse_inventory_with_vault,
+    parse_yaml_inventory, parse_yaml_inventory_with_keyring, parse_yaml_inventory_with_vault,
+    Inventory, ResolvedInventory,
 };
+pub use lint::{lint_playbook_file, lint_playbook_str, LintFinding, LintReport, LintSeverity};
 pub use modules::{compute_unified_diff, sha256_hex, validate_archive_entry_path, ModuleOutput};
 pub use playbook::{
-    compute_serial_batches, parse_playbook, parse_playbook_file, parse_playbook_file_with_vault,
-    parse_playbook_with_vault, parse_role_meta_yaml_with_vault, parse_tasks_yaml_with_vault,
+    compute_serial_batches, parse_playbook, parse_playbook_file, parse_playbook_file_with_keyring,
+    parse_playbook_file_with_vault, parse_playbook_with_keyring, parse_playbook_with_vault,
+    parse_role_meta_yaml_with_keyring, parse_role_meta_yaml_with_vault,
+    parse_tasks_yaml_with_keyring, parse_tasks_yaml_with_vault, parse_vars_yaml_with_keyring,
     parse_vars_yaml_with_vault, LoopControl, Play, Playbook, RoleMeta, RoleRef, SerialSpec,
     TaskAction, TaskSpec,
 };
@@ -34,12 +40,13 @@ pub use runner::{
     TaskRecord, TaskStatus,
 };
 pub use ssh::{
-    shell_escape, CommandResult, LocalTransport, MockSshTransport, RemoteStat, SshConfig,
-    SshTransport, Transport,
+    shell_escape, CommandResult, LocalTransport, MockSshTransport, RemoteDirEntry, RemoteStat,
+    SshConfig, SshTransport, Transport,
 };
 pub use template::{LookupContext, LookupGuard, TemplateEngine};
 pub use value::{is_jinja_truthy, parse_extra_var, parse_ini_value, to_ansible_bool};
 pub use vault::{
-    decrypt_bytes, decrypt_string, encrypt_bytes, encrypt_bytes_with_salt, encrypt_string,
-    is_vault_encrypted, read_vault_password_file,
+    decrypt_bytes, decrypt_string, encrypt_bytes, encrypt_bytes_with_label,
+    encrypt_bytes_with_salt, encrypt_bytes_with_salt_and_label, encrypt_string, is_vault_encrypted,
+    parse_vault_header_id, read_vault_password_file, VaultKeyring, VaultSecret,
 };

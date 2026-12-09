@@ -1,0 +1,42 @@
+{
+  "inventory": "[services]\nlocalhost service_name=checkout\n",
+  "preseed_dirs": [
+    "etc"
+  ],
+  "vault_ids": {
+    "app": "app-vault-secret-51",
+    "infra": "infra-vault-secret-62"
+  },
+  "inline_files": {
+    "vars/secrets.yml": "app_secret_key: !vault |\n  $ANSIBLE_VAULT;1.2;AES256;app\n  61656434373734653666613638613562653635396335396438346363336666353165323362653863\n  3033353536616231343838633636373938633130373530630a656339636230363030376139336264\n  35356335376636333534393735336431663265383862626161313330356361626233316232366638\n  6263396339376132300a623434643562363733396236613064633839656265613239663862356333\n  31303530333761633961656666323332386531613061383538633465333566646235\n",
+    "frags/01_base.conf": "service=checkout\n",
+    "frags/02_tail.conf": "tier=prod\n"
+  },
+  "playbook": "- name: End-to-end multi-vault assemble find slurp pipeline\n  hosts: services\n  gather_facts: false\n  vars_files:\n    - vars/secrets.yml\n  vars:\n    infra_token: !vault |\n      $ANSIBLE_VAULT;1.2;AES256;infra\n      34646663333336306532653330323132663733373161353564623731323235313836313739633731\n      6431343236393565643962353832303433303765343261300a316464653934666436373031343836\n      32393734653631316539313534366165396632356563316631393331643936616538316664663566\n      3862616163636164340a646437333333633263306333656462636663333033343161366437333430\n      31616533303839663832656430383163613363366439373564383134326336376232\n  tasks:\n    - name: Assemble base service config from controller fragments\n      ansible.builtin.assemble:\n        src: frags\n        dest: /etc/service.conf\n        remote_src: false\n        mode: '0644'\n    - name: Write combined vault secrets under no_log\n      copy:\n        content: \"APP={{ app_secret_key }}\\nINFRA={{ infra_token }}\\n\"\n        dest: /etc/service.secret\n        mode: '0600'\n      no_log: true\n    - name: Find service files in /etc\n      ansible.builtin.find:\n        paths: /etc/\n        patterns: 'service.*'\n      register: svc_files\n    - name: Slurp assembled service config\n      ansible.builtin.slurp:\n        src: /etc/service.conf\n      register: svc_slurp\n    - name: Assert full pipeline state\n      assert:\n        that:\n          - svc_files.matched == 2\n          - (svc_slurp.content | b64decode) == \"service=checkout\\ntier=prod\\n\"\n",
+  "forbidden_in_report_and_stdout": [
+    "VF_SECRET_ALPHA_5150",
+    "PB_SECRET_OMEGA_6260",
+    "app-vault-secret-51",
+    "infra-vault-secret-62"
+  ],
+  "expected_recap": {
+    "localhost": {
+      "ok": 5,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/service.conf": {
+      "exists": true,
+      "content": "service=checkout\ntier=prod\n",
+      "mode": "0644"
+    },
+    "etc/service.secret": {
+      "exists": true,
+      "content": "APP=VF_SECRET_ALPHA_5150\nINFRA=PB_SECRET_OMEGA_6260\n",
+      "mode": "0600"
+    }
+  },
+  "verify_idempotent": true
+}

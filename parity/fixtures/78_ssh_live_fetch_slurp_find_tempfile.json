@@ -1,0 +1,24 @@
+{
+  "live_ssh_container": true,
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_port=2222 ansible_user=deploy\n",
+  "playbook": "- name: Live SSH fetch slurp find and tempfile parity\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Create remote directory tree\n      file:\n        path: \"{{ ssh_root }}/logs/nested\"\n        state: directory\n        mode: '0755'\n    - name: Create remote log A\n      copy:\n        content: \"LEVEL=ERROR service=api\\n\"\n        dest: \"{{ ssh_root }}/logs/api.log\"\n        mode: '0644'\n    - name: Create remote log B\n      copy:\n        content: \"LEVEL=INFO service=web\\n\"\n        dest: \"{{ ssh_root }}/logs/nested/web.log\"\n        mode: '0644'\n    - name: Create remote log C\n      copy:\n        content: \"LEVEL=ERROR service=worker\\n\"\n        dest: \"{{ ssh_root }}/logs/nested/worker.log\"\n        mode: '0644'\n    - name: Find ERROR logs recursively over SSH\n      ansible.builtin.find:\n        paths: \"{{ ssh_root }}/logs\"\n        patterns: '*.log'\n        contains: 'LEVEL=ERROR'\n        recurse: true\n      register: found_err\n    - name: Slurp api.log over SSH\n      ansible.builtin.slurp:\n        src: \"{{ ssh_root }}/logs/api.log\"\n      register: slurped_api\n    - name: Create remote tempfile over SSH\n      ansible.builtin.tempfile:\n        state: file\n        prefix: ssh_tf_\n        suffix: .dat\n        path: \"{{ ssh_root }}\"\n      register: remote_tf\n      changed_when: false\n    - name: Clean up remote tempfile over SSH\n      file:\n        path: \"{{ remote_tf.path }}\"\n        state: absent\n      changed_when: false\n    - name: Fetch api.log with flat true over SSH\n      ansible.builtin.fetch:\n        src: \"{{ ssh_root }}/logs/api.log\"\n        dest: \"{{ fetch_dest }}\"\n        flat: true\n    - name: Fetch worker.log with flat false over SSH\n      ansible.builtin.fetch:\n        src: \"{{ ssh_root }}/logs/nested/worker.log\"\n        dest: \"{{ fetch_dir }}\"\n        flat: false\n    - name: Write remote verification summary\n      copy:\n        content: \"matched={{ found_err.matched }}|b64={{ slurped_api.content }}\\n\"\n        dest: \"{{ ssh_root }}/summary.txt\"\n        mode: '0644'\n    - name: Assert SSH find slurp tempfile results\n      assert:\n        that:\n          - found_err.matched == 2\n          - (slurped_api.content | b64decode) == \"LEVEL=ERROR service=api\\n\"\n          - \"'ssh_tf_' in remote_tf.path\"\n",
+  "expected_recap": {
+    "sshnode": {
+      "ok": 12,
+      "changed": 7,
+      "failed": 0
+    }
+  },
+  "expected_mock_ssh_files": [
+    "/srv/app/logs/api.log",
+    "/srv/app/logs/nested/worker.log",
+    "/srv/app/summary.txt"
+  ],
+  "expected_files": {
+    "fetched/app.conf": {
+      "exists": true,
+      "content": "LEVEL=ERROR service=api\n"
+    }
+  },
+  "verify_idempotent": true
+}

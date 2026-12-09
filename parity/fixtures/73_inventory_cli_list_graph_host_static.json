@@ -1,0 +1,50 @@
+{
+  "inventory": "[all:vars]\nregion=eu-west-1\nshared=global\n\n[db]\ndb01 pg_port=5432 role=primary\n\n[web]\nweb[01:02] http_port=8080\n\n[web:vars]\ntier=frontend\n\n[prod:children]\ndb\nweb\n\n[prod:vars]\nenv=production\n",
+  "inventory_format": "ini",
+  "expected_hosts": [
+    "db01",
+    "web01",
+    "web02"
+  ],
+  "expected_groups": {
+    "all": [
+      "db01",
+      "web01",
+      "web02"
+    ],
+    "db": [
+      "db01"
+    ],
+    "web": [
+      "web01",
+      "web02"
+    ],
+    "prod": [
+      "db01",
+      "web01",
+      "web02"
+    ]
+  },
+  "expected_vars": {
+    "web01": {
+      "region": "eu-west-1",
+      "env": "production",
+      "tier": "frontend",
+      "http_port": 8080
+    },
+    "db01": {
+      "region": "eu-west-1",
+      "env": "production",
+      "pg_port": 5432,
+      "role": "primary"
+    }
+  },
+  "verify_inventory_json": true,
+  "verify_inventory_graph": true,
+  "verify_inventory_hosts": [
+    "web01",
+    "web02",
+    "db01"
+  ],
+  "verify_missing_host_error": true
+}

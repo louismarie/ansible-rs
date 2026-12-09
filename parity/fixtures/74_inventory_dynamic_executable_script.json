@@ -1,0 +1,74 @@
+{
+  "inventory_script": "#!/usr/bin/env python3\nimport json, sys\nif \"--list\" in sys.argv:\n    print(json.dumps({\n        \"_meta\": {\n            \"hostvars\": {\n                \"api01\": {\"ansible_connection\": \"local\", \"http_port\": 8081, \"service\": \"orders\"},\n                \"api02\": {\"ansible_connection\": \"local\", \"http_port\": 8082, \"service\": \"billing\"},\n                \"db01\": {\"ansible_connection\": \"local\", \"pg_port\": 5432, \"service\": \"postgres\"}\n            }\n        },\n        \"api\": {\"hosts\": [\"api01\", \"api02\"], \"vars\": {\"tier\": \"backend\"}},\n        \"db\": {\"hosts\": [\"db01\"], \"vars\": {\"tier\": \"data\"}},\n        \"prod\": {\"children\": [\"api\", \"db\"], \"vars\": {\"env\": \"prod\", \"region\": \"us-east-1\"}}\n    }))\nelif \"--host\" in sys.argv:\n    print(\"{}\")\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "expected_hosts": [
+    "api01",
+    "api02",
+    "db01"
+  ],
+  "expected_groups": {
+    "api": [
+      "api01",
+      "api02"
+    ],
+    "db": [
+      "db01"
+    ],
+    "prod": [
+      "api01",
+      "api02",
+      "db01"
+    ]
+  },
+  "expected_vars": {
+    "api01": {
+      "env": "prod",
+      "region": "us-east-1",
+      "tier": "backend",
+      "http_port": 8081,
+      "service": "orders"
+    },
+    "db01": {
+      "env": "prod",
+      "region": "us-east-1",
+      "tier": "data",
+      "pg_port": 5432,
+      "service": "postgres"
+    }
+  },
+  "verify_inventory_json": true,
+  "verify_inventory_graph": true,
+  "verify_inventory_hosts": [
+    "api01",
+    "db01"
+  ],
+  "verify_missing_host_error": true,
+  "playbook": "- name: Dynamic inventory playbook execution\n  hosts: api\n  gather_facts: false\n  tasks:\n    - name: Write per-host dynamic service file\n      copy:\n        content: \"{{ inventory_hostname }}:{{ env }}:{{ tier }}:{{ service }}:{{ http_port }}\\n\"\n        dest: \"/out/{{ inventory_hostname }}.txt\"\n        mode: '0644'\n",
+  "expected_recap": {
+    "api01": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    },
+    "api02": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/api01.txt": {
+      "exists": true,
+      "content": "api01:prod:backend:orders:8081\n",
+      "mode": "0644"
+    },
+    "out/api02.txt": {
+      "exists": true,
+      "content": "api02:prod:backend:billing:8082\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

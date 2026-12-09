@@ -398,6 +398,102 @@
       "category": "ssh",
       "description": "Live Docker OpenSSH parity for become/become_user (root & deploy), replace, cron, wait_for, unarchive, and fetch with run-2 idempotency",
       "fixture": "fixtures/66_ssh_become_and_production_modules_live.json"
+    },
+    {
+      "id": "67_module_assemble_fragments_and_delimiter",
+      "category": "modules",
+      "description": "assemble sorted directory fragments with delimiter, regexp, ignore_hidden, remote_src true/false, mode, check/diff, and idempotency",
+      "fixture": "fixtures/67_module_assemble_fragments_and_delimiter.json"
+    },
+    {
+      "id": "68_module_find_recursive_contains_size",
+      "category": "modules",
+      "description": "find recursive search with patterns, excludes, file_type, contains regex, size, hidden, returning files/matched/examined",
+      "fixture": "fixtures/68_module_find_recursive_contains_size.json"
+    },
+    {
+      "id": "69_module_slurp_and_binary_base64",
+      "category": "modules",
+      "description": "slurp UTF-8 text and raw binary files into base64 content with encoding parity and missing-file error handling",
+      "fixture": "fixtures/69_module_slurp_and_binary_base64.json"
+    },
+    {
+      "id": "70_module_tempfile_file_and_dir_modes",
+      "category": "modules",
+      "description": "tempfile state=file and state=directory with prefix, suffix, custom path, and cleanup lifecycle",
+      "fixture": "fixtures/70_module_tempfile_file_and_dir_modes.json"
+    },
+    {
+      "id": "71_module_fetch_flat_and_nested_local",
+      "category": "modules",
+      "description": "fetch with flat=true (exact & trailing-slash), flat=false nested host tree, fail_on_missing=false, and idempotency",
+      "fixture": "fixtures/71_module_fetch_flat_and_nested_local.json"
+    },
+    {
+      "id": "72_meta_end_host_end_play_noop_flush",
+      "category": "playbook",
+      "description": "meta flush_handlers, noop, and conditional end_play control flow verified live against ansible-playbook",
+      "fixture": "fixtures/72_meta_end_host_end_play_noop_flush.json"
+    },
+    {
+      "id": "73_inventory_cli_list_graph_host_static",
+      "category": "inventory",
+      "description": "ansible-inventory CLI --list, --graph, --host <h>, and missing-host error parity against upstream ansible-inventory",
+      "fixture": "fixtures/73_inventory_cli_list_graph_host_static.json"
+    },
+    {
+      "id": "74_inventory_dynamic_executable_script",
+      "category": "inventory",
+      "description": "Executable dynamic inventory script (--list _meta.hostvars + groups/children/vars) verified live with ansible-inventory and ansible-playbook",
+      "fixture": "fixtures/74_inventory_dynamic_executable_script.json"
+    },
+    {
+      "id": "75_vault_multi_id_and_rekey_live_interop",
+      "category": "vault",
+      "description": "Multi-vault --vault-id label@file (v1.2 headers) and vault rekey bidirectional live cross-interop against upstream ansible-vault",
+      "fixture": "fixtures/75_vault_multi_id_and_rekey_live_interop.json"
+    },
+    {
+      "id": "76_vault_inline_group_host_vars_multi_id",
+      "category": "vault",
+      "description": "Inline !vault YAML secrets in group_vars, host_vars, and play vars decrypted with multiple --vault-id keys + strict no_log zero-leak redaction",
+      "fixture": "fixtures/76_vault_inline_group_host_vars_multi_id.json"
+    },
+    {
+      "id": "77_lint_playbook_static_analysis_rules",
+      "category": "lint",
+      "description": "Static playbook linter (ansible-rs lint) detecting syntax errors, duplicate keys, truthy when, risky file permissions, shell-vs-command, hardcoded secrets, returning structured JSON + exit codes",
+      "fixture": "fixtures/77_lint_playbook_static_analysis_rules.json"
+    },
+    {
+      "id": "78_ssh_live_fetch_slurp_find_tempfile",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH parity for fetch (flat=true & flat=false), slurp, find (recursive + contains), and tempfile with run-2 idempotency",
+      "fixture": "fixtures/78_ssh_live_fetch_slurp_find_tempfile.json"
+    },
+    {
+      "id": "79_ssh_live_assemble_remote_and_controller",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH parity for assemble with remote_src=true and remote_src=false, delimiter, regexp, ignore_hidden, mode, and idempotency",
+      "fixture": "fixtures/79_ssh_live_assemble_remote_and_controller.json"
+    },
+    {
+      "id": "80_module_assemble_vault_decrypt_and_backup",
+      "category": "modules",
+      "description": "assemble with v1.2 vault-encrypted fragment auto-decryption (decrypt=true), backup=true, check/diff, and no_log secret redaction",
+      "fixture": "fixtures/80_module_assemble_vault_decrypt_and_backup.json"
+    },
+    {
+      "id": "81_meta_end_host_multi_host_selective",
+      "category": "playbook",
+      "description": "Selective multi-host meta: end_host with conditional skipping of subsequent tasks and play handlers verified live against ansible-playbook",
+      "fixture": "fixtures/81_meta_end_host_multi_host_selective.json"
+    },
+    {
+      "id": "82_cli_playbook_multi_vault_id_end_to_end",
+      "category": "vault",
+      "description": "End-to-end production pipeline combining multi --vault-id, inline !vault, vars_files, assemble, find, slurp, and no_log zero-leak verification",
+      "fixture": "fixtures/82_cli_playbook_multi_vault_id_end_to_end.json"
     }
   ]
 }

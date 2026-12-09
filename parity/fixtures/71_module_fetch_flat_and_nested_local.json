@@ -1,0 +1,26 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/app/config.ini": "[app]\nport=9090\n"
+  },
+  "playbook": "- name: Fetch flat true trailing slash flat false and fail_on_missing\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Fetch flat exact file path\n      ansible.builtin.fetch:\n        src: /etc/app/config.ini\n        dest: /out/flat_exact.ini\n        flat: true\n    - name: Fetch flat into directory with trailing slash\n      ansible.builtin.fetch:\n        src: /etc/app/config.ini\n        dest: /out/flat_dir/\n        flat: true\n    - name: Fetch nested with flat false\n      ansible.builtin.fetch:\n        src: /etc/app/config.ini\n        dest: /out/nested\n        flat: false\n    - name: Fetch missing file with fail_on_missing false\n      ansible.builtin.fetch:\n        src: /etc/app/missing.ini\n        dest: /out/missing.ini\n        flat: true\n        fail_on_missing: false\n      register: miss_fetch\n    - name: Assert missing fetch did not fail or change\n      assert:\n        that:\n          - not miss_fetch.failed\n          - not miss_fetch.changed\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 5,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/flat_exact.ini": {
+      "exists": true,
+      "content": "[app]\nport=9090\n"
+    },
+    "out/flat_dir/config.ini": {
+      "exists": true,
+      "content": "[app]\nport=9090\n"
+    }
+  },
+  "verify_idempotent": true,
+  "skip_live_oracle_fs": true
+}

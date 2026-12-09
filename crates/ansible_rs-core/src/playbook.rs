@@ -1,6 +1,6 @@
 use crate::error::AnsibleError;
-use crate::value::{parse_ini_value, split_tokens, yaml_to_json_with_vault};
-use crate::vault;
+use crate::value::{parse_ini_value, split_tokens, yaml_to_json_with_keyring};
+use crate::vault::{self, VaultKeyring};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -225,7 +225,7 @@ const TASK_KEYWORDS: &[&str] = &[
 
 /// Parse a playbook YAML string into a `Playbook`.
 pub fn parse_playbook(yaml_str: &str) -> Result<Playbook, AnsibleError> {
-    parse_playbook_with_vault(yaml_str, None)
+    parse_playbook_with_keyring(yaml_str, None)
 }
 
 /// Parse a playbook YAML string into a `Playbook`, decrypting full-file or inline `!vault` secrets.
@@ -233,20 +233,30 @@ pub fn parse_playbook_with_vault(
     yaml_str: &str,
     vault_password: Option<&str>,
 ) -> Result<Playbook, AnsibleError> {
+    let kr = VaultKeyring::from_optional_password(vault_password);
+    parse_playbook_with_keyring(yaml_str, if kr.is_empty() { None } else { Some(&kr) })
+}
+
+/// Parse a playbook YAML string into a `Playbook`, decrypting full-file or inline `!vault` secrets
+/// using a multi-ID `VaultKeyring`.
+pub fn parse_playbook_with_keyring(
+    yaml_str: &str,
+    keyring: Option<&VaultKeyring>,
+) -> Result<Playbook, AnsibleError> {
     let decrypted_owned;
     let source = if vault::is_vault_encrypted(yaml_str) {
-        let Some(pw) = vault_password else {
+        let Some(kr) = keyring.filter(|k| !k.is_empty()) else {
             return Err(AnsibleError::Vault(
                 "playbook is vault-encrypted but no vault password was provided".to_string(),
             ));
         };
-        decrypted_owned = vault::decrypt_string(yaml_str, pw)?;
+        decrypted_owned = kr.decrypt_string(yaml_str)?;
         decrypted_owned.as_str()
     } else {
         yaml_str
     };
     let raw: serde_yaml::Value = serde_yaml::from_str(source)?;
-    let json = yaml_to_json_with_vault(raw, vault_password)?;
+    let json = yaml_to_json_with_keyring(raw, keyring)?;
     let Value::Array(items) = json else {
         return Err(AnsibleError::Playbook(
             "playbook root must be a YAML list of plays".to_string(),
@@ -262,7 +272,7 @@ pub fn parse_playbook_with_vault(
 
 /// Parse a playbook YAML file from disk.
 pub fn parse_playbook_file(path: &Path) -> Result<Playbook, AnsibleError> {
-    parse_playbook_file_with_vault(path, None)
+    parse_playbook_file_with_keyring(path, None)
 }
 
 /// Parse a playbook YAML file from disk with optional vault decryption.
@@ -270,9 +280,18 @@ pub fn parse_playbook_file_with_vault(
     path: &Path,
     vault_password: Option<&str>,
 ) -> Result<Playbook, AnsibleError> {
+    let kr = VaultKeyring::from_optional_password(vault_password);
+    parse_playbook_file_with_keyring(path, if kr.is_empty() { None } else { Some(&kr) })
+}
+
+/// Parse a playbook YAML file from disk with a multi-ID `VaultKeyring`.
+pub fn parse_playbook_file_with_keyring(
+    path: &Path,
+    keyring: Option<&VaultKeyring>,
+) -> Result<Playbook, AnsibleError> {
     let content =
         fs::read_to_string(path).map_err(|e| AnsibleError::io(path.display().to_string(), e))?;
-    parse_playbook_with_vault(&content, vault_password)
+    parse_playbook_with_keyring(&content, keyring)
 }
 
 /// Parse a standalone task list YAML (used by roles `tasks/main.yml`, `handlers/main.yml`,
@@ -282,20 +301,34 @@ pub fn parse_tasks_yaml_with_vault(
     context_name: &str,
     vault_password: Option<&str>,
 ) -> Result<Vec<TaskSpec>, AnsibleError> {
+    let kr = VaultKeyring::from_optional_password(vault_password);
+    parse_tasks_yaml_with_keyring(
+        yaml_str,
+        context_name,
+        if kr.is_empty() { None } else { Some(&kr) },
+    )
+}
+
+/// Parse a standalone task list YAML with a multi-ID `VaultKeyring`.
+pub fn parse_tasks_yaml_with_keyring(
+    yaml_str: &str,
+    context_name: &str,
+    keyring: Option<&VaultKeyring>,
+) -> Result<Vec<TaskSpec>, AnsibleError> {
     let decrypted_owned;
     let source = if vault::is_vault_encrypted(yaml_str) {
-        let Some(pw) = vault_password else {
+        let Some(kr) = keyring.filter(|k| !k.is_empty()) else {
             return Err(AnsibleError::Vault(format!(
                 "task file '{context_name}' is vault-encrypted but no vault password was provided"
             )));
         };
-        decrypted_owned = vault::decrypt_string(yaml_str, pw)?;
+        decrypted_owned = kr.decrypt_string(yaml_str)?;
         decrypted_owned.as_str()
     } else {
         yaml_str
     };
     let raw: serde_yaml::Value = serde_yaml::from_str(source)?;
-    let json = yaml_to_json_with_vault(raw, vault_password)?;
+    let json = yaml_to_json_with_keyring(raw, keyring)?;
     parse_task_list(Some(json), context_name, "tasks")
 }
 
@@ -305,20 +338,34 @@ pub fn parse_vars_yaml_with_vault(
     context_name: &str,
     vault_password: Option<&str>,
 ) -> Result<BTreeMap<String, Value>, AnsibleError> {
+    let kr = VaultKeyring::from_optional_password(vault_password);
+    parse_vars_yaml_with_keyring(
+        yaml_str,
+        context_name,
+        if kr.is_empty() { None } else { Some(&kr) },
+    )
+}
+
+/// Parse a YAML mapping of variables with a multi-ID `VaultKeyring`.
+pub fn parse_vars_yaml_with_keyring(
+    yaml_str: &str,
+    context_name: &str,
+    keyring: Option<&VaultKeyring>,
+) -> Result<BTreeMap<String, Value>, AnsibleError> {
     let decrypted_owned;
     let source = if vault::is_vault_encrypted(yaml_str) {
-        let Some(pw) = vault_password else {
+        let Some(kr) = keyring.filter(|k| !k.is_empty()) else {
             return Err(AnsibleError::Vault(format!(
                 "vars file '{context_name}' is vault-encrypted but no vault password was provided"
             )));
         };
-        decrypted_owned = vault::decrypt_string(yaml_str, pw)?;
+        decrypted_owned = kr.decrypt_string(yaml_str)?;
         decrypted_owned.as_str()
     } else {
         yaml_str
     };
     let raw: serde_yaml::Value = serde_yaml::from_str(source)?;
-    let json = yaml_to_json_with_vault(raw, vault_password)?;
+    let json = yaml_to_json_with_keyring(raw, keyring)?;
     match json {
         Value::Null => Ok(BTreeMap::new()),
         Value::Object(m) => Ok(m.into_iter().collect()),
@@ -334,20 +381,34 @@ pub fn parse_role_meta_yaml_with_vault(
     role_name: &str,
     vault_password: Option<&str>,
 ) -> Result<RoleMeta, AnsibleError> {
+    let kr = VaultKeyring::from_optional_password(vault_password);
+    parse_role_meta_yaml_with_keyring(
+        yaml_str,
+        role_name,
+        if kr.is_empty() { None } else { Some(&kr) },
+    )
+}
+
+/// Parse a role's `meta/main.yml` file with a multi-ID `VaultKeyring`.
+pub fn parse_role_meta_yaml_with_keyring(
+    yaml_str: &str,
+    role_name: &str,
+    keyring: Option<&VaultKeyring>,
+) -> Result<RoleMeta, AnsibleError> {
     let decrypted_owned;
     let source = if vault::is_vault_encrypted(yaml_str) {
-        let Some(pw) = vault_password else {
+        let Some(kr) = keyring.filter(|k| !k.is_empty()) else {
             return Err(AnsibleError::Vault(format!(
                 "role '{role_name}' meta/main.yml is vault-encrypted but no vault password was provided"
             )));
         };
-        decrypted_owned = vault::decrypt_string(yaml_str, pw)?;
+        decrypted_owned = kr.decrypt_string(yaml_str)?;
         decrypted_owned.as_str()
     } else {
         yaml_str
     };
     let raw: serde_yaml::Value = serde_yaml::from_str(source)?;
-    let json = yaml_to_json_with_vault(raw, vault_password)?;
+    let json = yaml_to_json_with_keyring(raw, keyring)?;
     let Value::Object(mut map) = json else {
         return Ok(RoleMeta::default());
     };

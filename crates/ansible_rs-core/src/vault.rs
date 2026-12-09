@@ -5,8 +5,12 @@ use ctr::Ctr128BE;
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha2::Sha256;
+use std::fmt;
 use std::fs;
 use std::path::Path;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 type Aes256Ctr = Ctr128BE<Aes256>;
 type HmacSha256 = Hmac<Sha256>;
@@ -21,13 +25,276 @@ const DERIVED_LEN: usize = KEY_LEN + KEY_LEN + IV_LEN; // 80 bytes
 const AES_BLOCK_SIZE: usize = 16;
 const LINE_WRAP: usize = 80;
 
+/// A single labeled Ansible Vault secret (`--vault-id label@file` or default `--vault-password-file`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct VaultSecret {
+    pub id: String,
+    pub password: String,
+}
+
+impl fmt::Debug for VaultSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultSecret")
+            .field("id", &self.id)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Collection of labeled Ansible Vault secrets supporting multi-vault `--vault-id` resolution.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct VaultKeyring {
+    secrets: Vec<VaultSecret>,
+}
+
+impl fmt::Debug for VaultKeyring {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<&str> = self.secrets.iter().map(|s| s.id.as_str()).collect();
+        f.debug_struct("VaultKeyring").field("ids", &ids).finish()
+    }
+}
+
+impl VaultKeyring {
+    pub fn new() -> Self {
+        Self {
+            secrets: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.secrets.len()
+    }
+
+    pub fn from_password(password: impl Into<String>) -> Self {
+        let mut kr = Self::new();
+        kr.add("default", password);
+        kr
+    }
+
+    pub fn from_optional_password(password: Option<&str>) -> Self {
+        match password {
+            Some(pw) if !pw.is_empty() => Self::from_password(pw),
+            _ => Self::new(),
+        }
+    }
+
+    pub fn add(&mut self, id: impl Into<String>, password: impl Into<String>) {
+        self.secrets.push(VaultSecret {
+            id: id.into(),
+            password: password.into(),
+        });
+    }
+
+    pub fn secrets(&self) -> &[VaultSecret] {
+        &self.secrets
+    }
+
+    /// Add a default-labeled secret from a password file (or executable password script).
+    pub fn add_password_file(&mut self, path: &Path) -> Result<(), AnsibleError> {
+        let pw = read_vault_password_file(path)?;
+        self.add("default", pw);
+        Ok(())
+    }
+
+    /// Parse and load an Ansible `--vault-id` spec: `label@path` or `path`.
+    pub fn add_vault_id_spec(&mut self, spec: &str) -> Result<(), AnsibleError> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(AnsibleError::Vault(
+                "vault-id specification cannot be empty".to_string(),
+            ));
+        }
+        let (label, source) = match trimmed.split_once('@') {
+            Some((lbl, src)) => {
+                let l = lbl.trim();
+                let id = if l.is_empty() { "default" } else { l };
+                (id, src.trim())
+            }
+            None => ("default", trimmed),
+        };
+        if source.is_empty() {
+            return Err(AnsibleError::Vault(format!(
+                "vault-id '{spec}' has empty password source"
+            )));
+        }
+        validate_vault_id_label(label)?;
+        let pw = read_vault_password_file(Path::new(source))?;
+        self.add(label, pw);
+        Ok(())
+    }
+
+    /// Find the first secret matching `id`.
+    pub fn secret_for_id(&self, id: &str) -> Option<&VaultSecret> {
+        self.secrets.iter().find(|s| s.id == id)
+    }
+
+    /// Select the secret to use for encryption, honoring optional `--encrypt-vault-id`.
+    pub fn select_encrypt_secret(
+        &self,
+        encrypt_vault_id: Option<&str>,
+    ) -> Result<&VaultSecret, AnsibleError> {
+        if self.secrets.is_empty() {
+            return Err(AnsibleError::Vault(
+                "no vault secrets configured for encryption".to_string(),
+            ));
+        }
+        if let Some(id) = encrypt_vault_id {
+            self.secret_for_id(id).ok_or_else(|| {
+                AnsibleError::Vault(format!(
+                    "encrypt vault ID '{id}' not found in configured vault secrets"
+                ))
+            })
+        } else {
+            self.secrets.first().ok_or_else(|| {
+                AnsibleError::Vault("no vault secrets configured for encryption".to_string())
+            })
+        }
+    }
+
+    /// Decrypt raw bytes trying matching vault ID secret(s) first, then falling back to all others.
+    pub fn decrypt_bytes(&self, vault_text: &str) -> Result<Vec<u8>, AnsibleError> {
+        if self.secrets.is_empty() {
+            return Err(AnsibleError::Vault(
+                "vault payload encountered but no vault password or --vault-id was provided"
+                    .to_string(),
+            ));
+        }
+        let header_id = parse_vault_header_id(vault_text);
+
+        // Try matching label first (matching upstream Ansible VaultLib precedence).
+        if let Some(ref wanted_id) = header_id {
+            for sec in &self.secrets {
+                if &sec.id == wanted_id {
+                    if let Ok(plain) = decrypt_bytes(vault_text, &sec.password) {
+                        return Ok(plain);
+                    }
+                }
+            }
+        }
+
+        // Fall back to trying remaining secrets in configured order.
+        let mut last_err: Option<AnsibleError> = None;
+        for sec in &self.secrets {
+            if header_id.as_deref() == Some(sec.id.as_str()) {
+                continue;
+            }
+            match decrypt_bytes(vault_text, &sec.password) {
+                Ok(plain) => return Ok(plain),
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            AnsibleError::Vault(
+                "decryption failed: no vault secret matched (wrong password or vault ID)"
+                    .to_string(),
+            )
+        }))
+    }
+
+    /// Decrypt a vaulted payload into a UTF-8 string using this keyring.
+    pub fn decrypt_string(&self, vault_text: &str) -> Result<String, AnsibleError> {
+        let bytes = self.decrypt_bytes(vault_text)?;
+        String::from_utf8(bytes)
+            .map_err(|e| AnsibleError::Vault(format!("decrypted vault payload is not UTF-8: {e}")))
+    }
+
+    /// Encrypt raw bytes using this keyring (emits 1.2 header with label when labeled != "default"
+    /// or when `encrypt_vault_id` is explicitly provided; 1.1 otherwise).
+    pub fn encrypt_bytes(
+        &self,
+        plaintext: &[u8],
+        encrypt_vault_id: Option<&str>,
+    ) -> Result<String, AnsibleError> {
+        let sec = self.select_encrypt_secret(encrypt_vault_id)?;
+        let label = if encrypt_vault_id.is_some() || sec.id != "default" {
+            Some(sec.id.as_str())
+        } else {
+            None
+        };
+        encrypt_bytes_with_label(plaintext, &sec.password, label)
+    }
+
+    /// Re-encrypt a vaulted payload from `self` (old secrets) to `new_keyring` (new secret).
+    pub fn rekey_bytes(
+        &self,
+        vault_text: &str,
+        new_keyring: &VaultKeyring,
+        new_encrypt_vault_id: Option<&str>,
+    ) -> Result<String, AnsibleError> {
+        let plaintext = self.decrypt_bytes(vault_text)?;
+        new_keyring.encrypt_bytes(&plaintext, new_encrypt_vault_id)
+    }
+}
+
+fn validate_vault_id_label(label: &str) -> Result<(), AnsibleError> {
+    if label.is_empty() || label.contains(';') || label.contains('\n') || label.contains('\r') {
+        return Err(AnsibleError::Vault(format!(
+            "invalid vault ID label '{label}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Extract the `<label>` from a `$ANSIBLE_VAULT;1.2;AES256;<label>` header if present.
+pub fn parse_vault_header_id(vault_text: &str) -> Option<String> {
+    let header = vault_text.trim().lines().next()?.trim();
+    let fields: Vec<&str> = header.split(';').collect();
+    if fields.len() == 4
+        && fields.first() == Some(&"$ANSIBLE_VAULT")
+        && fields.get(1) == Some(&"1.2")
+    {
+        let id = fields.get(3)?.trim();
+        if !id.is_empty() {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
 /// Returns true if the input starts with an `$ANSIBLE_VAULT;` header.
 pub fn is_vault_encrypted(data: &str) -> bool {
     data.trim_start().starts_with(VAULT_HEADER_PREFIX)
 }
 
-/// Read a vault password from a file, stripping trailing `\r` and `\n` (matching Ansible's `FileVaultSecret`).
+/// Read a vault password from a file (or executable script with `#!` shebang),
+/// stripping trailing `\r` and `\n` (matching Ansible's `FileVaultSecret` / `ScriptVaultSecret`).
 pub fn read_vault_password_file(path: &Path) -> Result<String, AnsibleError> {
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                if let Ok(bytes) = fs::read(path) {
+                    if bytes.starts_with(b"#!") {
+                        let out = std::process::Command::new(path).output().map_err(|e| {
+                            AnsibleError::Vault(format!(
+                                "failed to run vault password script '{}': {e}",
+                                path.display()
+                            ))
+                        })?;
+                        if !out.status.success() {
+                            return Err(AnsibleError::Vault(format!(
+                                "vault password script '{}' exited with status {:?}",
+                                path.display(),
+                                out.status.code()
+                            )));
+                        }
+                        let text = String::from_utf8(out.stdout).map_err(|e| {
+                            AnsibleError::Vault(format!(
+                                "vault password script '{}' produced non-UTF-8 output: {e}",
+                                path.display()
+                            ))
+                        })?;
+                        return Ok(text.trim_end_matches(['\r', '\n']).to_string());
+                    }
+                }
+            }
+        }
+    }
     let raw =
         fs::read_to_string(path).map_err(|e| AnsibleError::io(path.display().to_string(), e))?;
     Ok(raw.trim_end_matches(['\r', '\n']).to_string())
@@ -35,10 +302,20 @@ pub fn read_vault_password_file(path: &Path) -> Result<String, AnsibleError> {
 
 /// Encrypt raw bytes into the exact upstream `$ANSIBLE_VAULT;1.1;AES256` format.
 pub fn encrypt_bytes(plaintext: &[u8], password: &str) -> Result<String, AnsibleError> {
+    encrypt_bytes_with_label(plaintext, password, None)
+}
+
+/// Encrypt raw bytes into `$ANSIBLE_VAULT;1.1;AES256` (if `label` is `None`) or
+/// `$ANSIBLE_VAULT;1.2;AES256;<label>` (if `label` is `Some`).
+pub fn encrypt_bytes_with_label(
+    plaintext: &[u8],
+    password: &str,
+    label: Option<&str>,
+) -> Result<String, AnsibleError> {
     let mut salt = [0u8; SALT_LEN];
     getrandom::getrandom(&mut salt)
         .map_err(|e| AnsibleError::Vault(format!("failed to generate cryptographic salt: {e}")))?;
-    encrypt_bytes_with_salt(plaintext, password, &salt)
+    encrypt_bytes_with_salt_and_label(plaintext, password, &salt, label)
 }
 
 /// Encrypt raw bytes using a caller-supplied 32-byte salt (useful for deterministic tests).
@@ -47,11 +324,28 @@ pub fn encrypt_bytes_with_salt(
     password: &str,
     salt: &[u8; SALT_LEN],
 ) -> Result<String, AnsibleError> {
+    encrypt_bytes_with_salt_and_label(plaintext, password, salt, None)
+}
+
+/// Encrypt raw bytes using a caller-supplied 32-byte salt and optional 1.2 vault label.
+pub fn encrypt_bytes_with_salt_and_label(
+    plaintext: &[u8],
+    password: &str,
+    salt: &[u8; SALT_LEN],
+    label: Option<&str>,
+) -> Result<String, AnsibleError> {
     if password.is_empty() {
         return Err(AnsibleError::Vault(
             "vault password cannot be empty".to_string(),
         ));
     }
+    let header = match label {
+        Some(lbl) => {
+            validate_vault_id_label(lbl)?;
+            format!("$ANSIBLE_VAULT;1.2;AES256;{lbl}")
+        }
+        None => VAULT_HEADER_V1_1.to_string(),
+    };
 
     let (aes_key, hmac_key, iv) = derive_keys(password.as_bytes(), salt);
 
@@ -82,9 +376,9 @@ pub fn encrypt_bytes_with_salt(
     // Outer body: hex-encoded inner payload wrapped at 80 chars/line.
     let outer_hex = hex::encode(inner.as_bytes());
     let mut out = String::with_capacity(
-        VAULT_HEADER_V1_1.len() + 1 + outer_hex.len() + (outer_hex.len() / LINE_WRAP) + 2,
+        header.len() + 1 + outer_hex.len() + (outer_hex.len() / LINE_WRAP) + 2,
     );
-    out.push_str(VAULT_HEADER_V1_1);
+    out.push_str(&header);
     out.push('\n');
     for chunk in outer_hex.as_bytes().chunks(LINE_WRAP) {
         if let Ok(line) = std::str::from_utf8(chunk) {

@@ -3,13 +3,14 @@ use crate::facts;
 use crate::inventory::Inventory;
 use crate::modules::{execute_module, ModuleContext, ModuleOutput};
 use crate::playbook::{
-    compute_serial_batches, parse_playbook_with_vault, parse_role_meta_yaml_with_vault,
-    parse_tasks_yaml_with_vault, parse_vars_yaml_with_vault, Play, Playbook, RoleRef, TaskAction,
-    TaskSpec,
+    compute_serial_batches, parse_playbook_with_keyring, parse_role_meta_yaml_with_keyring,
+    parse_tasks_yaml_with_keyring, parse_vars_yaml_with_keyring, Play, Playbook, RoleRef,
+    TaskAction, TaskSpec,
 };
 use crate::ssh::{MockSshTransport, SshConfig, SshTransport, Transport};
 use crate::template::{LookupContext, LookupGuard, TemplateEngine};
 use crate::value::{to_ansible_bool, value_to_string};
+use crate::vault::VaultKeyring;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +46,8 @@ pub struct RunOptions {
     pub connection: String,
     /// Optional vault password used to decrypt `!vault` or encrypted role/include/vars files.
     pub vault_password: Option<String>,
+    /// Multi-ID vault keyring (`--vault-id label@file`), merged with `vault_password` if both set.
+    pub vault_keyring: VaultKeyring,
     /// Global `--become` override.
     pub r#become: bool,
     /// Global `--become-user` override.
@@ -53,6 +56,19 @@ pub struct RunOptions {
     pub inline_files: BTreeMap<String, String>,
     /// Optional mock SSH transport used when `connection == "ssh"` in offline/unit tests.
     pub mock_ssh: Option<Arc<MockSshTransport>>,
+}
+
+impl RunOptions {
+    /// Build the effective `VaultKeyring` combining `vault_keyring` and legacy `vault_password`.
+    pub fn effective_vault_keyring(&self) -> VaultKeyring {
+        let mut kr = self.vault_keyring.clone();
+        if let Some(pw) = &self.vault_password {
+            if !pw.is_empty() {
+                kr.add("default", pw.clone());
+            }
+        }
+        kr
+    }
 }
 
 impl Default for RunOptions {
@@ -71,6 +87,7 @@ impl Default for RunOptions {
             forks: 5,
             connection: "local".to_string(),
             vault_password: None,
+            vault_keyring: VaultKeyring::new(),
             r#become: false,
             become_user: None,
             inline_files: BTreeMap::new(),
@@ -271,7 +288,11 @@ fn expand_imported_playbooks(
                     "imported playbook '{import_path}' not found"
                 )));
             };
-            let child_pb = parse_playbook_with_vault(&yaml_str, options.vault_password.as_deref())?;
+            let kr = options.effective_vault_keyring();
+            let child_pb = parse_playbook_with_keyring(
+                &yaml_str,
+                if kr.is_empty() { None } else { Some(&kr) },
+            )?;
             let child_expanded =
                 expand_imported_playbooks(&child_pb.plays, options, engine, depth + 1)?;
             for mut child in child_expanded {
@@ -336,10 +357,11 @@ pub fn run_playbook(
                 let vf = engine.render_str(raw_vf, &vf_render_vars)?;
                 tried.push(vf.clone());
                 if let Some(yaml_str) = load_optional_file(&vf, None, options)? {
-                    let parsed = parse_vars_yaml_with_vault(
+                    let kr = options.effective_vault_keyring();
+                    let parsed = parse_vars_yaml_with_keyring(
                         &yaml_str,
                         &vf,
-                        options.vault_password.as_deref(),
+                        if kr.is_empty() { None } else { Some(&kr) },
                     )?;
                     for (k, v) in parsed {
                         vf_render_vars.insert(k.clone(), v.clone());
@@ -746,11 +768,12 @@ impl PlayState<'_> {
         }
 
         let role_name = &role_ref.name;
-        let vault_pw = self.options.vault_password.as_deref();
+        let kr = self.options.effective_vault_keyring();
+        let kr_opt = if kr.is_empty() { None } else { Some(&kr) };
 
         // Load roles/<role>/meta/main.{yml,yaml} (dependencies + allow_duplicates).
         let role_meta = if let Some(meta_yaml) = load_role_yaml(role_name, "meta", self.options)? {
-            parse_role_meta_yaml_with_vault(&meta_yaml, role_name, vault_pw)?
+            parse_role_meta_yaml_with_keyring(&meta_yaml, role_name, kr_opt)?
         } else {
             Default::default()
         };
@@ -792,10 +815,10 @@ impl PlayState<'_> {
 
         // Load roles/<role>/defaults/main.{yml,yaml} (lowest precedence).
         if let Some(defaults_yaml) = load_role_yaml(role_name, "defaults", self.options)? {
-            let parsed = parse_vars_yaml_with_vault(
+            let parsed = parse_vars_yaml_with_keyring(
                 &defaults_yaml,
                 &format!("roles/{role_name}/defaults/main.yml"),
-                vault_pw,
+                kr_opt,
             )?;
             for (k, v) in parsed {
                 self.role_defaults.insert(k, v);
@@ -804,10 +827,10 @@ impl PlayState<'_> {
 
         // Load roles/<role>/vars/main.{yml,yaml} (high precedence, overrides inventory & play vars).
         if let Some(vars_yaml) = load_role_yaml(role_name, "vars", self.options)? {
-            let parsed = parse_vars_yaml_with_vault(
+            let parsed = parse_vars_yaml_with_keyring(
                 &vars_yaml,
                 &format!("roles/{role_name}/vars/main.yml"),
-                vault_pw,
+                kr_opt,
             )?;
             for (k, v) in parsed {
                 self.role_vars.insert(k, v);
@@ -816,10 +839,10 @@ impl PlayState<'_> {
 
         // Load roles/<role>/handlers/main.{yml,yaml} and register into play handlers.
         if let Some(handlers_yaml) = load_role_yaml(role_name, "handlers", self.options)? {
-            let parsed = parse_tasks_yaml_with_vault(
+            let parsed = parse_tasks_yaml_with_keyring(
                 &handlers_yaml,
                 &format!("roles/{role_name}/handlers/main.yml"),
-                vault_pw,
+                kr_opt,
             )?;
             for h in parsed {
                 self.play_handlers.push(PlayHandler {
@@ -833,10 +856,10 @@ impl PlayState<'_> {
         // Load roles/<role>/tasks/main.{yml,yaml}.
         let role_tasks = if let Some(tasks_yaml) = load_role_yaml(role_name, "tasks", self.options)?
         {
-            parse_tasks_yaml_with_vault(
+            parse_tasks_yaml_with_keyring(
                 &tasks_yaml,
                 &format!("roles/{role_name}/tasks/main.yml"),
-                vault_pw,
+                kr_opt,
             )?
         } else {
             Vec::new()
@@ -897,10 +920,34 @@ impl PlayState<'_> {
         if let TaskAction::Module { name, args } = &task.action {
             match name.as_str() {
                 "meta" => {
-                    let meta_action = args.as_str().unwrap_or("").trim();
-                    match meta_action {
+                    let meta_action = extract_meta_action(args);
+                    match meta_action.as_str() {
                         "flush_handlers" => self.flush_handlers()?,
-                        "end_play" => *self.play_ended = true,
+                        "end_play" => {
+                            let should_end = if effective_when.is_empty() {
+                                true
+                            } else {
+                                let hosts_snapshot: Vec<String> =
+                                    self.active_hosts.iter().cloned().collect();
+                                let mut any_true = false;
+                                for h in hosts_snapshot {
+                                    let vars = self.resolve_host_vars(
+                                        &h,
+                                        &merged_vars,
+                                        inherited_overrides,
+                                    );
+                                    let _lg = self.enter_lookup_guard(&vars);
+                                    if self.engine.eval_when(&effective_when, &vars)? {
+                                        any_true = true;
+                                        break;
+                                    }
+                                }
+                                any_true
+                            };
+                            if should_end {
+                                *self.play_ended = true;
+                            }
+                        }
                         "end_host" => {
                             let hosts_snapshot: Vec<String> =
                                 self.active_hosts.iter().cloned().collect();
@@ -912,11 +959,17 @@ impl PlayState<'_> {
                                     || self.engine.eval_when(&effective_when, &vars)?
                                 {
                                     self.active_hosts.remove(&h);
+                                    self.notified.remove(&h);
                                 }
                             }
                         }
                         "noop" | "" => {}
-                        _ => {}
+                        other => {
+                            return Err(AnsibleError::module(
+                                "meta",
+                                format!("unsupported meta action '{other}'"),
+                            ));
+                        }
                     }
                     return Ok(());
                 }
@@ -1570,10 +1623,11 @@ impl PlayState<'_> {
                 "include_vars file '{file_spec}' not found"
             )));
         };
-        let parsed = parse_vars_yaml_with_vault(
+        let kr = self.options.effective_vault_keyring();
+        let parsed = parse_vars_yaml_with_keyring(
             &yaml_str,
             &file_spec,
-            self.options.vault_password.as_deref(),
+            if kr.is_empty() { None } else { Some(&kr) },
         )?;
         let entry = self.host_facts.entry(host.to_string()).or_default();
         for (k, v) in &parsed {
@@ -1616,7 +1670,12 @@ impl PlayState<'_> {
                 .ok_or_else(|| {
                     AnsibleError::Playbook(format!("included task file '{file_spec}' not found"))
                 })?;
-        parse_tasks_yaml_with_vault(&content, file_spec, self.options.vault_password.as_deref())
+        let kr = self.options.effective_vault_keyring();
+        parse_tasks_yaml_with_keyring(
+            &content,
+            file_spec,
+            if kr.is_empty() { None } else { Some(&kr) },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1790,13 +1849,37 @@ impl PlayState<'_> {
             TaskAction::Module { name, args } => {
                 match name.as_str() {
                     "meta" => {
-                        match args.as_str().unwrap_or("").trim() {
+                        let meta_action = extract_meta_action(args);
+                        match meta_action.as_str() {
                             "flush_handlers" => self.flush_handlers()?,
-                            "end_play" => *self.play_ended = true,
-                            "end_host" => {
-                                self.active_hosts.remove(host);
+                            "end_play" => {
+                                let vars =
+                                    self.resolve_host_vars(host, &merged_vars, inherited_overrides);
+                                let _lg = self.enter_lookup_guard(&vars);
+                                if effective_when.is_empty()
+                                    || self.engine.eval_when(&effective_when, &vars)?
+                                {
+                                    *self.play_ended = true;
+                                }
                             }
-                            _ => {}
+                            "end_host" => {
+                                let vars =
+                                    self.resolve_host_vars(host, &merged_vars, inherited_overrides);
+                                let _lg = self.enter_lookup_guard(&vars);
+                                if effective_when.is_empty()
+                                    || self.engine.eval_when(&effective_when, &vars)?
+                                {
+                                    self.active_hosts.remove(host);
+                                    self.notified.remove(host);
+                                }
+                            }
+                            "noop" | "" => {}
+                            other => {
+                                return Err(AnsibleError::module(
+                                    "meta",
+                                    format!("unsupported meta action '{other}'"),
+                                ));
+                            }
                         }
                         return Ok(false);
                     }
@@ -2579,6 +2662,7 @@ impl PlayState<'_> {
             self.engine.render_value(raw_args, vars)?
         };
 
+        let effective_kr = self.options.effective_vault_keyring();
         let ctx = ModuleContext {
             check_mode,
             diff_mode: self.options.diff_mode,
@@ -2593,6 +2677,11 @@ impl PlayState<'_> {
             inline_files: &self.options.inline_files,
             template_engine: self.engine,
             host_vars: vars,
+            vault_keyring: if effective_kr.is_empty() {
+                None
+            } else {
+                Some(&effective_kr)
+            },
         };
 
         let mut out = execute_module(module_name, &rendered_args, &ctx)?;
@@ -3094,4 +3183,18 @@ pub fn should_run_tags(
     }
 
     task_tags.iter().any(|t| inc.contains(t))
+}
+
+fn extract_meta_action(args: &Value) -> String {
+    match args {
+        Value::String(s) => s.trim().to_string(),
+        Value::Object(map) => map
+            .get("_raw_params")
+            .or_else(|| map.get("free_form"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        _ => String::new(),
+    }
 }

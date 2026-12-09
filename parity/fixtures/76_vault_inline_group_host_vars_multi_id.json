@@ -1,0 +1,40 @@
+{
+  "inventory": "[app]\nlocalhost\n",
+  "inventory_format": "ini",
+  "preseed_dirs": [
+    "out"
+  ],
+  "vault_ids": {
+    "dev": "dev-pass-multi-1",
+    "prod": "prod-pass-multi-2"
+  },
+  "inventory_extra_files": {
+    "group_vars/app.yml": "app_group_secret: !vault |\n  $ANSIBLE_VAULT;1.2;AES256;dev\n  39653538393963336139656662633365643433356635356130373466346663666436636662343663\n  3866353761346431613561353865623733333432353337320a663664353663383562656636663135\n  61333230363630396133623437653961376164633266643532626238323539323437323565303335\n  3866326439336163380a316539393039313038616330366432313931376363353334666165316338\n  64363464376265313130313161393663306334663062373636353031383934633264\napp_env: multi-vault\n",
+    "host_vars/localhost.yml": "host_api_secret: !vault |\n  $ANSIBLE_VAULT;1.2;AES256;prod\n  61313238366536663839333761363663656639336637666437616437313934313939393237343763\n  3163313339306531613761613239666135626331323763330a353739646631633234343235373138\n  66396366393565653538343461613936663435366537663638363935616639323030393238336366\n  6365656461643031650a313631623937623233323034316161623361326232623163363339396633\n  34303165356230313263623165643537653432336364616264373035366663636135\n"
+  },
+  "playbook": "- name: Multi-vault inline secrets across group_vars host_vars and play vars\n  hosts: app\n  gather_facts: false\n  vars:\n    play_token: !vault |\n      $ANSIBLE_VAULT;1.2;AES256;prod\n      38396235333531396633336164366265663561636561616631333137653163623236343765623562\n      3133396263346663656534613163626164653036343434330a373163656665613163386665633031\n      31646436376638653834623234306430366236653734386465653438633430396262363362633734\n      3231623366346237340a646463623136376266393230616361666434646138356435643764393661\n      38383766663662653531396361646234616630306536393639306365616664356435\n  tasks:\n    - name: Render secret env file under no_log\n      copy:\n        content: \"ENV={{ app_env }}\\nGV={{ app_group_secret }}\\nHV={{ host_api_secret }}\\nPL={{ play_token }}\\n\"\n        dest: /out/multi_vault.env\n        mode: '0600'\n      no_log: true\n    - name: Debug secret under no_log\n      debug:\n        msg: \"{{ app_group_secret }}:{{ host_api_secret }}:{{ play_token }}\"\n      no_log: true\n",
+  "forbidden_in_report_and_stdout": [
+    "GV_DEV_SECRET_8811",
+    "HV_PROD_SECRET_9922",
+    "PLAY_OPS_SECRET_7733",
+    "dev-pass-multi-1",
+    "prod-pass-multi-2"
+  ],
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/multi_vault.env": {
+      "exists": true,
+      "content": "ENV=multi-vault\nGV=GV_DEV_SECRET_8811\nHV=HV_PROD_SECRET_9922\nPL=PLAY_OPS_SECRET_7733\n",
+      "mode": "0600"
+    }
+  },
+  "verify_inventory_json": true,
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

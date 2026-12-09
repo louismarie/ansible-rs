@@ -2493,4 +2493,387 @@ proptest! {
             prop_assert!(!b.is_empty());
         }
     }
+
+    #[test]
+    fn fuzz_lint_playbook_never_panics(input in ".{0,256}") {
+        let rep = ansible_rs_core::lint_playbook_str(&input, "fuzz.yml");
+        prop_assert_eq!(rep.file, "fuzz.yml");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+    #[test]
+    fn prop_vault_v12_label_and_rekey_roundtrip(
+        data in proptest::collection::vec(any::<u8>(), 0..128),
+        label1 in "[a-z][a-z0-9_-]{0,12}",
+        label2 in "[a-z][a-z0-9_-]{0,12}",
+        pw1 in "[a-zA-Z0-9]{4,16}",
+        pw2 in "[a-zA-Z0-9]{4,16}",
+    ) {
+        let mut kr1 = ansible_rs_core::VaultKeyring::new();
+        kr1.add(&label1, &pw1);
+        let enc1 = kr1.encrypt_bytes(&data, Some(&label1)).expect("enc1");
+        let id1 = ansible_rs_core::parse_vault_header_id(&enc1);
+        prop_assert_eq!(id1.as_deref(), Some(label1.as_str()));
+
+        let mut kr2 = ansible_rs_core::VaultKeyring::new();
+        kr2.add(&label2, &pw2);
+        let enc2 = kr1.rekey_bytes(&enc1, &kr2, Some(&label2)).expect("rekey");
+        let id2 = ansible_rs_core::parse_vault_header_id(&enc2);
+        prop_assert_eq!(id2.as_deref(), Some(label2.as_str()));
+        let dec = kr2.decrypt_bytes(&enc2).expect("dec2");
+        prop_assert_eq!(dec, data);
+    }
+}
+
+// =========================================================================
+// Pass 5 Unit Tests: assemble, SSH modules, meta, multi-vault, dynamic inv, lint
+// =========================================================================
+
+#[test]
+fn module_assemble_fragments_delimiter_regexp_hidden_vault_and_idempotency() {
+    let tmp = TempDir::new().expect("tmp");
+    let frag_dir = tmp.path().join("etc/conf.d");
+    fs::create_dir_all(&frag_dir).expect("mkdir");
+    fs::write(frag_dir.join("01-base.conf"), "alpha=1").expect("w1"); // no trailing newline
+    fs::write(frag_dir.join("02-net.conf"), "beta=2\n").expect("w2");
+    fs::write(frag_dir.join("03-ignore.txt"), "ignored\n").expect("w3");
+    fs::write(frag_dir.join(".00-hidden.conf"), "hidden=0\n").expect("w4");
+    fs::create_dir_all(frag_dir.join("nested.conf")).expect("subdir");
+
+    let mut kr = ansible_rs_core::VaultKeyring::new();
+    kr.add("ops", "ops-vault-pass");
+    let enc_frag = kr
+        .encrypt_bytes(b"secret_line=ok\n", Some("ops"))
+        .expect("encrypt frag");
+    fs::write(frag_dir.join("04-vault.conf"), &enc_frag).expect("w5");
+
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Assemble test
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Assemble conf fragments with delimiter
+      ansible.builtin.assemble:
+        src: /etc/conf.d
+        dest: /etc/app.conf
+        regexp: '\.conf$'
+        delimiter: '---'
+        ignore_hidden: true
+        decrypt: true
+        mode: '0640'
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        diff_mode: true,
+        vault_keyring: kr,
+        ..Default::default()
+    };
+
+    let rep1 = run_playbook(&inv, &pb, &opts).expect("run1");
+    assert!(rep1.succeeded());
+    assert_eq!(rep1.recap["localhost"].changed, 1);
+    let out = fs::read_to_string(tmp.path().join("etc/app.conf")).expect("read");
+    assert_eq!(out, "alpha=1\n---\nbeta=2\n---\nsecret_line=ok\n");
+
+    // Second run must be 100% idempotent (changed == 0)
+    let rep2 = run_playbook(&inv, &pb, &opts).expect("run2");
+    assert!(rep2.succeeded());
+    assert_eq!(rep2.recap["localhost"].changed, 0);
+}
+
+#[test]
+fn module_assemble_find_slurp_tempfile_fetch_over_mock_ssh() {
+    use ansible_rs_core::MockSshTransport;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().expect("tmp");
+    let mock = Arc::new(MockSshTransport::new());
+    let inv = parse_ini_inventory_full("[targets]\nnode1 ansible_host=127.0.0.1\n").expect("inv");
+
+    let mut inline_files = BTreeMap::new();
+    inline_files.insert("local_frags/01.cfg".to_string(), "one\n".to_string());
+    inline_files.insert("local_frags/02.cfg".to_string(), "two\n".to_string());
+
+    let pb = parse_playbook(
+        r####"
+- name: SSH modules test
+  hosts: targets
+  gather_facts: false
+  tasks:
+    - name: Create remote fragment dir
+      file:
+        path: /srv/frags
+        state: directory
+        mode: '0755'
+    - name: Copy frag 1
+      copy:
+        content: "r1=1\n"
+        dest: /srv/frags/10.conf
+        mode: '0644'
+    - name: Copy frag 2
+      copy:
+        content: "r2=2\n"
+        dest: /srv/frags/20.conf
+        mode: '0644'
+    - name: Assemble remote fragments
+      ansible.builtin.assemble:
+        src: /srv/frags
+        dest: /srv/remote.conf
+        remote_src: true
+        delimiter: "###"
+        mode: '0644'
+    - name: Assemble controller fragments
+      ansible.builtin.assemble:
+        src: local_frags
+        dest: /srv/local_assembled.conf
+        remote_src: false
+        mode: '0644'
+    - name: Find remote conf files
+      ansible.builtin.find:
+        paths: /srv
+        patterns: '*.conf'
+        recurse: true
+        contains: 'r1='
+      register: found
+    - name: Slurp assembled file
+      ansible.builtin.slurp:
+        src: /srv/remote.conf
+      register: slurped
+    - name: Create remote tempfile
+      ansible.builtin.tempfile:
+        state: file
+        prefix: ars_
+        suffix: .tmp
+        path: /srv
+      register: tf
+    - name: Fetch remote file flat
+      ansible.builtin.fetch:
+        src: /srv/remote.conf
+        dest: /fetched/remote.conf
+        flat: true
+    - name: Assert remote results
+      assert:
+        that:
+          - found.matched == 2
+          - (slurped.content | b64decode) == "r1=1\n###\nr2=2\n"
+          - "'ars_' in tf.path"
+"####,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        connection: "ssh".to_string(),
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        inline_files,
+        mock_ssh: Some(Arc::clone(&mock)),
+        ..Default::default()
+    };
+
+    let rep = run_playbook(&inv, &pb, &opts).expect("run");
+    assert!(rep.succeeded(), "failed: {rep:?}");
+    let fetched = fs::read_to_string(tmp.path().join("fetched/remote.conf")).expect("fetched");
+    assert_eq!(fetched, "r1=1\n###\nr2=2\n");
+    let mock_files = mock.file_contents();
+    assert_eq!(
+        mock_files.get(&std::path::PathBuf::from("/srv/local_assembled.conf")),
+        Some(&b"one\ntwo\n".to_vec())
+    );
+}
+
+#[test]
+fn meta_end_host_end_play_noop_and_flush_handlers() {
+    let inv = parse_ini_inventory_full("[all]\nh1 stop=true\nh2 stop=false\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Meta test
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Step 1
+      set_fact:
+        step1: true
+      changed_when: true
+      notify: run_h
+    - name: Noop
+      meta: noop
+    - name: End h1 early
+      meta: end_host
+      when: stop | bool
+    - name: Step 2 only for h2
+      set_fact:
+        step2: true
+    - name: Flush handlers for remaining hosts
+      meta: flush_handlers
+    - name: End play conditionally
+      meta: end_play
+      when: true
+    - name: Never runs
+      set_fact:
+        step3: true
+  handlers:
+    - name: run_h
+      set_fact:
+        handler_ran: true
+"#,
+    )
+    .expect("pb");
+
+    let rep = run_playbook(&inv, &pb, &RunOptions::default()).expect("run");
+    assert!(rep.succeeded());
+    assert_eq!(rep.host_facts["h1"].get("step1"), Some(&json!(true)));
+    assert!(!rep.host_facts["h1"].contains_key("step2"));
+    assert!(!rep.host_facts["h1"].contains_key("handler_ran"));
+    assert_eq!(rep.host_facts["h2"].get("step1"), Some(&json!(true)));
+    assert_eq!(rep.host_facts["h2"].get("step2"), Some(&json!(true)));
+    assert_eq!(rep.host_facts["h2"].get("handler_ran"), Some(&json!(true)));
+    assert!(!rep.host_facts["h2"].contains_key("step3"));
+}
+
+#[test]
+fn vault_keyring_multi_id_rekey_and_redacted_debug() {
+    let mut kr = ansible_rs_core::VaultKeyring::new();
+    kr.add("dev", "dev-pass-111");
+    kr.add("prod", "prod-pass-222");
+
+    // Debug formatting must never leak passwords!
+    let dbg_str = format!("{kr:?}");
+    assert!(!dbg_str.contains("dev-pass-111"));
+    assert!(!dbg_str.contains("prod-pass-222"));
+    assert!(dbg_str.contains("dev") && dbg_str.contains("prod"));
+
+    let enc_dev = kr
+        .encrypt_bytes(b"dev-secret", Some("dev"))
+        .expect("enc dev");
+    let enc_prod = kr
+        .encrypt_bytes(b"prod-secret", Some("prod"))
+        .expect("enc prod");
+    assert!(enc_dev.starts_with("$ANSIBLE_VAULT;1.2;AES256;dev\n"));
+    assert!(enc_prod.starts_with("$ANSIBLE_VAULT;1.2;AES256;prod\n"));
+
+    assert_eq!(kr.decrypt_string(&enc_dev).expect("dec dev"), "dev-secret");
+    assert_eq!(
+        kr.decrypt_string(&enc_prod).expect("dec prod"),
+        "prod-secret"
+    );
+
+    // Rekey from dev -> prod
+    let mut kr_new = ansible_rs_core::VaultKeyring::new();
+    kr_new.add("prod", "prod-pass-222");
+    let rekeyed = kr
+        .rekey_bytes(&enc_dev, &kr_new, Some("prod"))
+        .expect("rekey");
+    assert!(rekeyed.starts_with("$ANSIBLE_VAULT;1.2;AES256;prod\n"));
+    assert_eq!(
+        kr_new.decrypt_string(&rekeyed).expect("dec rekeyed"),
+        "dev-secret"
+    );
+}
+
+#[test]
+fn dynamic_inventory_json_and_graph_and_checked_host() {
+    let raw = r#"{
+        "_meta": {
+            "hostvars": {
+                "web1": {"http_port": 8080},
+                "db1": {"pg_port": 5432}
+            }
+        },
+        "web": {"hosts": ["web1"], "vars": {"tier": "frontend"}},
+        "db": {"hosts": ["db1"]},
+        "prod": {"children": ["web", "db"], "vars": {"env": "prod"}}
+    }"#;
+    let inv = ansible_rs_core::parse_dynamic_inventory_json(raw, None).expect("parse dyn");
+    let web1 = inv.inventory_vars_for_host_checked("web1").expect("web1");
+    assert_eq!(web1["http_port"], json!(8080));
+    assert_eq!(web1["tier"], json!("frontend"));
+    assert_eq!(web1["env"], json!("prod"));
+    assert!(inv.inventory_vars_for_host_checked("missing_host").is_err());
+
+    let graph = inv.to_ansible_inventory_graph("all", false);
+    assert!(graph.starts_with("@all:\n  |--@ungrouped:\n  |--@prod:\n"));
+    assert!(graph.contains("|--web1"));
+    assert!(graph.contains("|--db1"));
+}
+
+#[test]
+fn lint_playbook_detects_all_rules_and_accepts_clean_playbook() {
+    let dirty = r#"---
+- name: Dirty playbook
+  hosts: all
+  vars:
+    db_password: "plaintext-secret-123"
+    safe_ref: "{{ vaulted_pw }}"
+    vaulted_secret: !vault |
+      $ANSIBLE_VAULT;1.1;AES256
+      3030
+  tasks:
+    - name: Unquoted truthy when and shell without pipes
+      shell: uptime
+      when: yes
+    - name: Duplicate key and missing file mode
+      copy:
+        content: "hello\n"
+        dest: /tmp/hello.txt
+      tags: [a]
+      tags: [b]
+    - debug:
+        msg: "unnamed task"
+"#;
+    let report = ansible_rs_core::lint_playbook_str(dirty, "dirty.yml");
+    assert!(!report.passed);
+    let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
+    assert!(rules.contains(&"hardcoded-secret"), "rules: {rules:?}");
+    assert!(rules.contains(&"when-truthy"), "rules: {rules:?}");
+    assert!(
+        rules.contains(&"command-instead-of-shell"),
+        "rules: {rules:?}"
+    );
+    assert!(rules.contains(&"duplicate-key"), "rules: {rules:?}");
+    assert!(
+        rules.contains(&"risky-file-permissions"),
+        "rules: {rules:?}"
+    );
+    assert!(rules.contains(&"unnamed-task"), "rules: {rules:?}");
+    // Vaulted secret and templated ref must NOT be flagged!
+    let secret_msgs: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "hardcoded-secret")
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(secret_msgs.len(), 1, "secret_msgs: {secret_msgs:?}");
+
+    let clean = r#"---
+- name: Clean playbook
+  hosts: all
+  gather_facts: false
+  vars:
+    api_token: "{{ vault_api_token }}"
+  tasks:
+    - name: Copy file with explicit mode
+      ansible.builtin.copy:
+        content: "ok\n"
+        dest: /tmp/ok.txt
+        mode: '0644'
+      when: deploy_enabled | default(true) | bool
+    - name: Run pipeline with shell
+      ansible.builtin.shell: "echo ok | wc -l"
+"#;
+    let clean_report = ansible_rs_core::lint_playbook_str(clean, "clean.yml");
+    assert!(
+        clean_report.passed,
+        "expected clean playbook to pass, findings: {:?}",
+        clean_report.findings
+    );
+    assert_eq!(clean_report.error_count, 0);
+    assert_eq!(clean_report.warning_count, 0);
 }

@@ -1,0 +1,61 @@
+{
+  "inventory": "[fleet]\nh1 drain=true\nh2 drain=false\nh3 drain=false\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Selective multi-host meta end_host and handlers\n  hosts: fleet\n  gather_facts: false\n  tasks:\n    - name: Phase 1 for all hosts\n      copy:\n        content: \"p1-{{ inventory_hostname }}\\n\"\n        dest: \"/out/p1_{{ inventory_hostname }}.txt\"\n        mode: '0644'\n      notify: post_deploy_handler\n    - name: Meta noop\n      ansible.builtin.meta: noop\n    - name: End drained hosts early before phase 2 and handlers\n      ansible.builtin.meta: end_host\n      when: drain | bool\n    - name: Phase 2 only for active hosts\n      copy:\n        content: \"p2-{{ inventory_hostname }}\\n\"\n        dest: \"/out/p2_{{ inventory_hostname }}.txt\"\n        mode: '0644'\n  handlers:\n    - name: post_deploy_handler\n      copy:\n        content: \"handled-{{ inventory_hostname }}\\n\"\n        dest: \"/out/h_{{ inventory_hostname }}.txt\"\n        mode: '0644'\n",
+  "expected_recap": {
+    "h1": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0,
+      "skipped": 0
+    },
+    "h2": {
+      "ok": 3,
+      "changed": 3,
+      "failed": 0,
+      "skipped": 0
+    },
+    "h3": {
+      "ok": 3,
+      "changed": 3,
+      "failed": 0,
+      "skipped": 0
+    }
+  },
+  "expected_files": {
+    "out/p1_h1.txt": {
+      "exists": true,
+      "content": "p1-h1\n",
+      "mode": "0644"
+    },
+    "out/p2_h1.txt": {
+      "exists": false
+    },
+    "out/h_h1.txt": {
+      "exists": false
+    },
+    "out/p2_h2.txt": {
+      "exists": true,
+      "content": "p2-h2\n",
+      "mode": "0644"
+    },
+    "out/h_h2.txt": {
+      "exists": true,
+      "content": "handled-h2\n",
+      "mode": "0644"
+    },
+    "out/p2_h3.txt": {
+      "exists": true,
+      "content": "p2-h3\n",
+      "mode": "0644"
+    },
+    "out/h_h3.txt": {
+      "exists": true,
+      "content": "handled-h3\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

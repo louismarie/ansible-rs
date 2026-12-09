@@ -1,9 +1,10 @@
 use crate::error::AnsibleError;
 use crate::facts;
 use crate::playbook::parse_free_form_kv;
-use crate::ssh::{shell_escape, Transport};
+use crate::ssh::{shell_escape, RemoteDirEntry, Transport};
 use crate::template::TemplateEngine;
 use crate::value::{split_tokens, to_ansible_bool, value_to_string};
+use crate::vault::{self, VaultKeyring};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use regex::{Regex, RegexBuilder};
@@ -40,6 +41,7 @@ pub struct ModuleContext<'a> {
     pub inline_files: &'a BTreeMap<String, String>,
     pub template_engine: &'a TemplateEngine,
     pub host_vars: &'a BTreeMap<String, Value>,
+    pub vault_keyring: Option<&'a VaultKeyring>,
 }
 
 /// Output returned by a single module execution.
@@ -203,6 +205,10 @@ pub fn execute_module(
         "cron" => {
             let args = normalize_args_map(raw_args);
             mod_cron(&args, ctx)
+        }
+        "assemble" => {
+            let args = normalize_args_map(raw_args);
+            mod_assemble(&args, ctx)
         }
         other => Ok(ModuleOutput::failed(format!(
             "unsupported module '{other}'"
@@ -2211,9 +2217,72 @@ fn mod_tempfile(
     ctx: &ModuleContext<'_>,
 ) -> Result<ModuleOutput, AnsibleError> {
     let state = get_str_arg(args, &["state"]).unwrap_or_else(|| "file".to_string());
+    if state != "file" && state != "directory" {
+        return Ok(ModuleOutput::failed(format!(
+            "invalid state '{state}' for tempfile (expected 'file' or 'directory')"
+        )));
+    }
     let prefix = get_str_arg(args, &["prefix"]).unwrap_or_else(|| "ansible.".to_string());
     let suffix = get_str_arg(args, &["suffix"]).unwrap_or_default();
     let base_dir_arg = get_str_arg(args, &["path"]);
+
+    let seq = TEMPFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let name = format!("{prefix}{seq:04x}{nanos:06x}{suffix}");
+
+    if let Some(transport) = ctx.transport {
+        let remote_parent = base_dir_arg
+            .as_deref()
+            .unwrap_or("/tmp")
+            .trim_end_matches('/');
+        let remote_parent_clean = if remote_parent.is_empty() {
+            "/"
+        } else {
+            remote_parent
+        };
+        let reported_path = if remote_parent_clean == "/" {
+            format!("/{name}")
+        } else {
+            format!("{remote_parent_clean}/{name}")
+        };
+
+        let mut out = ModuleOutput::ok();
+        out.changed = true;
+        out.data
+            .insert("path".to_string(), Value::String(reported_path.clone()));
+        out.data
+            .insert("state".to_string(), Value::String(state.clone()));
+
+        if !ctx.check_mode {
+            let parent_path = Path::new(remote_parent_clean);
+            let target_path = Path::new(&reported_path);
+            match state.as_str() {
+                "file" => {
+                    transport.mkdir_all(parent_path, None, ctx.use_become, ctx.become_user)?;
+                    transport.write_file(
+                        target_path,
+                        b"",
+                        Some(0o600),
+                        ctx.use_become,
+                        ctx.become_user,
+                    )?;
+                }
+                "directory" => {
+                    transport.mkdir_all(
+                        target_path,
+                        Some(0o700),
+                        ctx.use_become,
+                        ctx.become_user,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        return Ok(out);
+    }
 
     let parent_dir = match &base_dir_arg {
         Some(p) => resolve_target_path(p, ctx.target_root, ctx.base_dir)?,
@@ -2223,12 +2292,6 @@ fn mod_tempfile(
         },
     };
 
-    let seq = TEMPFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let name = format!("{prefix}{seq:04x}{nanos:06x}{suffix}");
     let created_path = parent_dir.join(&name);
 
     // Compute the reported path (relative to target_root if sandboxed, matching Ansible target paths).
@@ -2257,16 +2320,14 @@ fn mod_tempfile(
             "file" => {
                 fs::write(&created_path, b"")
                     .map_err(|e| AnsibleError::io(created_path.display().to_string(), e))?;
+                let _ = apply_mode(&created_path, 0o600, false);
             }
             "directory" => {
                 fs::create_dir_all(&created_path)
                     .map_err(|e| AnsibleError::io(created_path.display().to_string(), e))?;
+                let _ = apply_mode(&created_path, 0o700, false);
             }
-            other => {
-                return Ok(ModuleOutput::failed(format!(
-                    "invalid state '{other}' for tempfile (expected 'file' or 'directory')"
-                )));
-            }
+            _ => {}
         }
     }
 
@@ -2732,6 +2793,27 @@ fn mod_fetch(
     let flat = get_bool_arg(args, "flat", false);
     let fail_on_missing = get_bool_arg(args, "fail_on_missing", true);
 
+    let src_is_dir = if let Some(transport) = ctx.transport {
+        transport
+            .stat_path(Path::new(&raw_src), false, ctx.use_become, ctx.become_user)?
+            .isdir
+    } else {
+        resolve_target_path(&raw_src, ctx.target_root, ctx.base_dir)?.is_dir()
+    };
+    if src_is_dir {
+        if fail_on_missing {
+            return Ok(ModuleOutput::failed(format!(
+                "remote file '{raw_src}' is a directory, fetch cannot work on directories"
+            )));
+        }
+        let mut out = ModuleOutput::ok();
+        out.msg = Some(format!(
+            "remote file '{raw_src}' is a directory, fetch cannot work on directories"
+        ));
+        out.data.insert("file".to_string(), Value::String(raw_src));
+        return Ok(out);
+    }
+
     let src_bytes_opt = read_target_bytes(&raw_src, ctx)?;
     let Some(src_bytes) = src_bytes_opt else {
         if fail_on_missing {
@@ -2807,7 +2889,17 @@ fn mod_slurp(
     };
 
     let bytes_opt = if let Some(transport) = ctx.transport {
-        transport.read_file(Path::new(&raw_src), ctx.use_become, ctx.become_user)?
+        let st =
+            transport.stat_path(Path::new(&raw_src), false, ctx.use_become, ctx.become_user)?;
+        if !st.exists {
+            None
+        } else if st.isdir {
+            return Ok(ModuleOutput::failed(format!(
+                "source '{raw_src}' is a directory, cannot slurp"
+            )));
+        } else {
+            transport.read_file(Path::new(&raw_src), ctx.use_become, ctx.become_user)?
+        }
     } else {
         let target = resolve_target_path(&raw_src, ctx.target_root, ctx.base_dir)?;
         if !target.exists() {
@@ -2908,12 +3000,32 @@ fn mod_find(
     let mut matched_entries: Vec<(String, Value)> = Vec::new();
     let mut examined: usize = 0;
 
-    for raw_p in &paths {
-        let dir = resolve_target_path(raw_p, ctx.target_root, ctx.base_dir)?;
-        if !dir.is_dir() {
-            continue;
+    if let Some(transport) = ctx.transport {
+        for raw_p in &paths {
+            let remote_dir = Path::new(raw_p);
+            let st = transport.stat_path(remote_dir, false, ctx.use_become, ctx.become_user)?;
+            if !st.exists || !st.isdir {
+                continue;
+            }
+            walk_find_remote_dir(
+                transport,
+                remote_dir,
+                1,
+                &cfg,
+                ctx.use_become,
+                ctx.become_user,
+                &mut examined,
+                &mut matched_entries,
+            )?;
         }
-        walk_find_dir(&dir, 1, &cfg, &mut examined, &mut matched_entries)?;
+    } else {
+        for raw_p in &paths {
+            let dir = resolve_target_path(raw_p, ctx.target_root, ctx.base_dir)?;
+            if !dir.is_dir() {
+                continue;
+            }
+            walk_find_dir(&dir, 1, &cfg, &mut examined, &mut matched_entries)?;
+        }
     }
 
     matched_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -3064,6 +3176,103 @@ fn walk_find_dir(
         }
     }
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_find_remote_dir(
+    transport: &dyn Transport,
+    dir: &Path,
+    depth: usize,
+    cfg: &FindWalkConfig<'_>,
+    use_become: bool,
+    become_user: Option<&str>,
+    examined: &mut usize,
+    matched: &mut Vec<(String, Value)>,
+) -> Result<(), AnsibleError> {
+    let entries: Vec<RemoteDirEntry> = transport.list_dir(dir, use_become, become_user)?;
+    for entry in entries {
+        if !cfg.hidden && entry.name.starts_with('.') {
+            continue;
+        }
+        *examined += 1;
+
+        let type_matches = match cfg.file_type {
+            "file" => entry.isreg,
+            "directory" => entry.isdir,
+            "link" => entry.islnk,
+            "any" => true,
+            _ => entry.isreg,
+        };
+
+        let name_included =
+            cfg.pattern_res.is_empty() || cfg.pattern_res.iter().any(|r| r.is_match(&entry.name));
+        let name_excluded = cfg.exclude_res.iter().any(|r| r.is_match(&entry.name));
+
+        if type_matches && name_included && !name_excluded {
+            let size_ok = match cfg.size_filter {
+                Some((is_max, limit)) => {
+                    if !entry.isreg {
+                        false
+                    } else if is_max {
+                        entry.size <= limit
+                    } else {
+                        entry.size >= limit
+                    }
+                }
+                None => true,
+            };
+
+            let age_ok = match cfg.age_filter {
+                Some((is_max, secs)) => {
+                    let file_age = (cfg.now_secs - entry.mtime).max(0.0);
+                    if is_max {
+                        file_age <= secs
+                    } else {
+                        file_age >= secs
+                    }
+                }
+                None => true,
+            };
+
+            let contains_ok = match cfg.contains_re {
+                Some(re) if entry.isreg => transport
+                    .read_file(Path::new(&entry.path), use_become, become_user)?
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .map(|txt| re.is_match(&txt))
+                    .unwrap_or(false),
+                Some(_) => false,
+                None => true,
+            };
+
+            if size_ok && age_ok && contains_ok {
+                let mut obj = Map::new();
+                obj.insert("path".to_string(), Value::String(entry.path.clone()));
+                obj.insert("isdir".to_string(), Value::Bool(entry.isdir));
+                obj.insert("isreg".to_string(), Value::Bool(entry.isreg));
+                obj.insert("islnk".to_string(), Value::Bool(entry.islnk));
+                obj.insert("size".to_string(), Value::Number(entry.size.into()));
+                if let Some(num) = serde_json::Number::from_f64(entry.mtime) {
+                    obj.insert("mtime".to_string(), Value::Number(num));
+                }
+                obj.insert("mode".to_string(), Value::String(entry.mode.clone()));
+                matched.push((entry.path.clone(), Value::Object(obj)));
+            }
+        }
+
+        if entry.isdir && cfg.recurse && cfg.max_depth.is_none_or(|md| depth < md) {
+            walk_find_remote_dir(
+                transport,
+                Path::new(&entry.path),
+                depth + 1,
+                cfg,
+                use_become,
+                become_user,
+                examined,
+                matched,
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -4518,6 +4727,284 @@ fn mod_cron(
                 write_user_crontab(user_arg.as_deref(), &after_text, ctx)?;
             }
         }
+    }
+
+    Ok(out)
+}
+
+// ---------- Module: assemble ----------
+
+fn unescape_assemble_delimiter(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn collect_controller_assemble_fragments(
+    raw_src: &str,
+    ctx: &ModuleContext<'_>,
+) -> Result<Vec<(String, Vec<u8>)>, AnsibleError> {
+    // 1. Check inline_files first (supports unit tests and embedded fixture files).
+    let trimmed = raw_src.trim_end_matches('/');
+    let mut prefixes: Vec<String> = Vec::new();
+    if let Some(role) = ctx.role_name {
+        let rel = trimmed.trim_start_matches('/');
+        prefixes.push(format!("roles/{role}/files/{rel}/"));
+    }
+    prefixes.push(format!("files/{}/", trimmed.trim_start_matches('/')));
+    prefixes.push(format!("{trimmed}/"));
+    prefixes.push(format!("{}/", trimmed.trim_start_matches('/')));
+
+    let mut inline_found: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for pref in &prefixes {
+        for (k, v) in ctx.inline_files {
+            if let Some(rest) = k.strip_prefix(pref.as_str()) {
+                if !rest.is_empty() && !rest.contains('/') {
+                    inline_found.insert(rest.to_string(), v.as_bytes().to_vec());
+                }
+            }
+        }
+        if !inline_found.is_empty() {
+            return Ok(inline_found.into_iter().collect());
+        }
+    }
+
+    // 2. Resolve controller directory on disk.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let src_path = Path::new(raw_src);
+    if src_path.is_absolute() {
+        candidates.push(src_path.to_path_buf());
+    }
+    if let Some(base) = ctx.base_dir {
+        if let Some(role) = ctx.role_name {
+            candidates.push(base.join("roles").join(role).join("files").join(raw_src));
+        }
+        candidates.push(base.join("files").join(raw_src));
+        candidates.push(base.join(raw_src));
+    }
+    if let Ok(sandboxed) = resolve_target_path(raw_src, ctx.target_root, ctx.base_dir) {
+        candidates.push(sandboxed);
+    }
+
+    let Some(dir) = candidates.into_iter().find(|p| p.is_dir()) else {
+        return Err(AnsibleError::module(
+            "assemble",
+            format!("source directory '{raw_src}' does not exist or is not a directory"),
+        ));
+    };
+
+    read_local_assemble_fragments(&dir)
+}
+
+fn read_local_assemble_fragments(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, AnsibleError> {
+    let entries = fs::read_dir(dir).map_err(|e| AnsibleError::io(dir.display().to_string(), e))?;
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let ent = entry.map_err(|e| AnsibleError::io(dir.display().to_string(), e))?;
+        let p = ent.path();
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        files.push((fname.to_string(), p));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::with_capacity(files.len());
+    for (name, path) in files {
+        let bytes = fs::read(&path).map_err(|e| AnsibleError::io(path.display().to_string(), e))?;
+        out.push((name, bytes));
+    }
+    Ok(out)
+}
+
+fn mod_assemble(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let Some(raw_src) = get_str_arg(args, &["src"]) else {
+        return Ok(ModuleOutput::failed("assemble module requires 'src'"));
+    };
+    let Some(raw_dest) = get_str_arg(args, &["dest"]) else {
+        return Ok(ModuleOutput::failed("assemble module requires 'dest'"));
+    };
+
+    // Upstream `ansible.builtin.assemble` defaults: remote_src=true, ignore_hidden=false, decrypt=true.
+    let remote_src = get_bool_arg(args, "remote_src", true);
+    let ignore_hidden = get_bool_arg(args, "ignore_hidden", false);
+    let decrypt = get_bool_arg(args, "decrypt", true);
+    let backup = get_bool_arg(args, "backup", false);
+    let delimiter = get_str_arg(args, &["delimiter"]).map(|d| unescape_assemble_delimiter(&d));
+    let regexp = match get_str_arg(args, &["regexp"]) {
+        Some(pat) => Some(Regex::new(&pat)?),
+        None => None,
+    };
+    let desired_mode = match args.get("mode") {
+        Some(v) if !v.is_null() => Some(parse_mode(v)?),
+        _ => None,
+    };
+
+    // Collect candidate (filename, raw_bytes) fragments from remote or controller.
+    let raw_fragments: Vec<(String, Vec<u8>)> = if !remote_src {
+        match collect_controller_assemble_fragments(&raw_src, ctx) {
+            Ok(v) => v,
+            Err(AnsibleError::Module { message, .. }) => return Ok(ModuleOutput::failed(message)),
+            Err(e) => return Err(e),
+        }
+    } else if let Some(transport) = ctx.transport {
+        let src_path = Path::new(&raw_src);
+        let st = transport.stat_path(src_path, false, ctx.use_become, ctx.become_user)?;
+        if !st.exists || !st.isdir {
+            return Ok(ModuleOutput::failed(format!(
+                "source directory '{raw_src}' does not exist or is not a directory"
+            )));
+        }
+        let dir_entries = transport.list_dir(src_path, ctx.use_become, ctx.become_user)?;
+        let mut collected = Vec::new();
+        for ent in dir_entries {
+            if !ent.isreg {
+                continue;
+            }
+            if ignore_hidden && ent.name.starts_with('.') {
+                continue;
+            }
+            if let Some(re) = &regexp {
+                if !re.is_match(&ent.name) {
+                    continue;
+                }
+            }
+            let bytes = transport
+                .read_file(Path::new(&ent.path), ctx.use_become, ctx.become_user)?
+                .unwrap_or_default();
+            collected.push((ent.name, bytes));
+        }
+        collected
+    } else {
+        let dir = resolve_target_path(&raw_src, ctx.target_root, ctx.base_dir)?;
+        if !dir.is_dir() {
+            return Ok(ModuleOutput::failed(format!(
+                "source directory '{raw_src}' does not exist or is not a directory"
+            )));
+        }
+        read_local_assemble_fragments(&dir)?
+    };
+
+    // Filter and sort deterministically by filename.
+    let mut filtered: Vec<(String, Vec<u8>)> = raw_fragments
+        .into_iter()
+        .filter(|(name, _)| {
+            if ignore_hidden && name.starts_with('.') {
+                return false;
+            }
+            if let Some(re) = &regexp {
+                if !re.is_match(name) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    filtered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Assemble bytes matching upstream `ansible.builtin.assemble` newline & delimiter rules.
+    let mut assembled: Vec<u8> = Vec::new();
+    let mut prev_ended_with_nl = true;
+    let mut first = true;
+    for (_name, mut frag) in filtered {
+        if decrypt {
+            if let Ok(text) = std::str::from_utf8(&frag) {
+                if vault::is_vault_encrypted(text) {
+                    if let Some(kr) = ctx.vault_keyring.filter(|k| !k.is_empty()) {
+                        frag = kr.decrypt_bytes(text)?;
+                    } else {
+                        return Ok(ModuleOutput::failed(
+                            "assemble encountered a vault-encrypted fragment but no vault secret was provided",
+                        ));
+                    }
+                }
+            }
+        }
+        if !first {
+            if !prev_ended_with_nl {
+                assembled.push(b'\n');
+            }
+            if let Some(ref delim) = delimiter {
+                assembled.extend_from_slice(delim.as_bytes());
+                if !delim.ends_with('\n') {
+                    assembled.push(b'\n');
+                }
+            }
+        }
+        assembled.extend_from_slice(&frag);
+        prev_ended_with_nl = frag.ends_with(b"\n");
+        first = false;
+    }
+
+    let existing = read_target_bytes(&raw_dest, ctx)?;
+    let content_changed = existing.as_deref() != Some(assembled.as_slice());
+
+    let mut out = ModuleOutput::ok();
+    out.data
+        .insert("src".to_string(), Value::String(raw_src.clone()));
+    out.data
+        .insert("dest".to_string(), Value::String(raw_dest.clone()));
+    out.data.insert(
+        "checksum".to_string(),
+        Value::String(sha256_hex(&assembled)),
+    );
+    out.data
+        .insert("state".to_string(), Value::String("file".to_string()));
+
+    if content_changed {
+        out.changed = true;
+        if ctx.diff_mode {
+            let before = existing.as_deref().unwrap_or(&[]);
+            out.diff = compute_optional_bytes_diff(&raw_dest, before, &assembled);
+        }
+        if !ctx.check_mode {
+            if backup {
+                if let Some(prev_bytes) = &existing {
+                    let backup_path = format_backup_path(&raw_dest);
+                    write_target_bytes(&backup_path, prev_bytes, None, ctx)?;
+                    out.data
+                        .insert("backup_file".to_string(), Value::String(backup_path));
+                }
+            }
+            write_target_bytes(&raw_dest, &assembled, desired_mode, ctx)?;
+        }
+    }
+
+    if let Some(m) = desired_mode {
+        if !content_changed {
+            let mode_changed = ensure_target_mode(&raw_dest, m, ctx)?;
+            if mode_changed {
+                out.changed = true;
+            }
+        }
+        out.data
+            .insert("mode".to_string(), Value::String(format!("{m:04o}")));
     }
 
     Ok(out)

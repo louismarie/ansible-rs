@@ -1,0 +1,28 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "preseed_files": {
+    "etc/greeting.txt": "hello slurp world!\n"
+  },
+  "preseed_binary_files_b64": {
+    "etc/raw.bin": "AAEC//6JUE5H"
+  },
+  "playbook": "- name: Slurp text and binary files\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Slurp text file\n      ansible.builtin.slurp:\n        src: /etc/greeting.txt\n      register: text_slurp\n    - name: Slurp binary file\n      ansible.builtin.slurp:\n        src: /etc/raw.bin\n      register: bin_slurp\n    - name: Slurp missing file fails cleanly\n      ansible.builtin.slurp:\n        src: /etc/does_not_exist.bin\n      register: miss_slurp\n      ignore_errors: true\n    - name: Persist decoded text and base64 metadata\n      copy:\n        content: \"enc={{ text_slurp.encoding }}\\ntext={{ text_slurp.content | b64decode }}bin={{ bin_slurp.content }}\\nmiss_failed={{ miss_slurp.failed }}\\n\"\n        dest: /out/slurp_report.txt\n        mode: '0644'\n    - name: Assert slurp outputs\n      assert:\n        that:\n          - text_slurp.encoding == 'base64'\n          - (text_slurp.content | b64decode) == \"hello slurp world!\\n\"\n          - bin_slurp.content == \"AAEC//6JUE5H\"\n          - miss_slurp.failed\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 5,
+      "changed": 1,
+      "failed": 0,
+      "ignored": 1
+    }
+  },
+  "expected_files": {
+    "out/slurp_report.txt": {
+      "exists": true,
+      "content": "enc=base64\ntext=hello slurp world!\nbin=AAEC//6JUE5H\nmiss_failed=True\n",
+      "mode": "0644"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "tmp/work",
+    "out"
+  ],
+  "playbook": "- name: Tempfile file and directory lifecycle\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Create temp directory with prefix and suffix\n      ansible.builtin.tempfile:\n        state: directory\n        prefix: ars_dir_\n        suffix: .stage\n        path: /tmp/work\n      register: tdir\n    - name: Create temp file inside temp directory\n      ansible.builtin.tempfile:\n        state: file\n        prefix: ars_file_\n        suffix: .cfg\n        path: \"{{ tdir.path }}\"\n      register: tfile\n    - name: Write content into temp file\n      copy:\n        content: \"ephemeral-data\\n\"\n        dest: \"{{ tfile.path }}\"\n        mode: '0600'\n    - name: Slurp temp file to verify content\n      ansible.builtin.slurp:\n        src: \"{{ tfile.path }}\"\n      register: tf_data\n    - name: Stat temp dir\n      stat:\n        path: \"{{ tdir.path }}\"\n      register: tdir_stat\n    - name: Assert tempfile invariants\n      assert:\n        that:\n          - tdir_stat.stat.isdir\n          - \"'ars_dir_' in tdir.path\"\n          - \"'.stage' in tdir.path\"\n          - \"'ars_file_' in tfile.path\"\n          - \"'.cfg' in tfile.path\"\n          - (tf_data.content | b64decode) == \"ephemeral-data\\n\"\n    - name: Clean up temp directory\n      file:\n        path: \"{{ tdir.path }}\"\n        state: absent\n    - name: Record success marker\n      copy:\n        content: \"tempfile-verified\\n\"\n        dest: /out/tempfile_ok.txt\n        mode: '0644'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 8,
+      "changed": 5,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/tempfile_ok.txt": {
+      "exists": true,
+      "content": "tempfile-verified\n",
+      "mode": "0644"
+    }
+  }
+}

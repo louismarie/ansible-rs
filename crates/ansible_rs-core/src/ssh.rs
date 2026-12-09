@@ -32,6 +32,19 @@ pub struct RemoteStat {
     pub checksum: Option<String>,
 }
 
+/// A single directory entry returned by `Transport::list_dir`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RemoteDirEntry {
+    pub path: String,
+    pub name: String,
+    pub isdir: bool,
+    pub isreg: bool,
+    pub islnk: bool,
+    pub size: u64,
+    pub mtime: f64,
+    pub mode: String,
+}
+
 /// Abstract host transport supporting command execution, atomic file transfer, and POSIX file ops.
 pub trait Transport: Send + Sync {
     fn exec_command(
@@ -323,6 +336,85 @@ else mkdir -p -- {escaped} && chmod {:04o} -- {escaped}; fi",
             )));
         }
         Ok(())
+    }
+
+    /// List immediate children of `remote_dir` with stat metadata (sorted by name).
+    fn list_dir(
+        &self,
+        remote_dir: &Path,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<Vec<RemoteDirEntry>, AnsibleError> {
+        let dir_str = remote_dir.display().to_string();
+        validate_no_nul(&dir_str, "list_dir")?;
+        let escaped = shell_escape(&dir_str);
+        let py_list = "\
+import os, sys, stat, json
+d = sys.argv[1]
+if not os.path.isdir(d):
+    sys.stderr.write('not a directory: ' + d + '\\n')
+    sys.exit(2)
+out = []
+for name in sorted(os.listdir(d)):
+    full = os.path.join(d, name)
+    try:
+        st = os.lstat(full)
+    except OSError:
+        continue
+    out.append({
+        'path': full,
+        'name': name,
+        'isdir': stat.S_ISDIR(st.st_mode),
+        'isreg': stat.S_ISREG(st.st_mode),
+        'islnk': stat.S_ISLNK(st.st_mode),
+        'size': st.st_size,
+        'mtime': float(st.st_mtime),
+        'mode': f'{stat.S_IMODE(st.st_mode):04o}',
+    })
+print(json.dumps(out))
+";
+        let escaped_py = shell_escape(py_list);
+        let script = format!(
+            "D={escaped}; \
+if command -v python3 >/dev/null 2>&1; then \
+  python3 -c {escaped_py} \"$D\"; \
+else \
+  [ -d \"$D\" ] || {{ echo \"not a directory: $D\" >&2; exit 2; }}; \
+  printf '['; first=1; \
+  for f in \"$D\"/* \"$D\"/.*; do \
+    [ -e \"$f\" ] || [ -L \"$f\" ] || continue; \
+    b=$(basename -- \"$f\"); \
+    [ \"$b\" = \".\" ] || [ \"$b\" = \"..\" ] && continue; \
+    isdir=false; isreg=false; islnk=false; sz=0; \
+    if [ -L \"$f\" ]; then islnk=true; \
+    elif [ -d \"$f\" ]; then isdir=true; \
+    elif [ -f \"$f\" ]; then isreg=true; sz=$(wc -c < \"$f\" | tr -d ' '); fi; \
+    [ \"$first\" = \"1\" ] && first=0 || printf ','; \
+    esc_p=$(printf '%s' \"$f\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g'); \
+    esc_b=$(printf '%s' \"$b\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g'); \
+    printf '{{\"path\":\"%s\",\"name\":\"%s\",\"isdir\":%s,\"isreg\":%s,\"islnk\":%s,\"size\":%s,\"mtime\":0.0,\"mode\":\"0644\"}}' \"$esc_p\" \"$esc_b\" \"$isdir\" \"$isreg\" \"$islnk\" \"$sz\"; \
+  done; \
+  printf ']\\n'; \
+fi"
+        );
+        let res = self.exec_command(&script, None, use_become, become_user)?;
+        if res.rc != 0 {
+            return Err(AnsibleError::Ssh(format!(
+                "remote list_dir on '{}' failed (rc={}): {}",
+                remote_dir.display(),
+                res.rc,
+                res.stderr.trim()
+            )));
+        }
+        let mut entries: Vec<RemoteDirEntry> =
+            serde_json::from_str(res.stdout.trim()).map_err(|e| {
+                AnsibleError::Ssh(format!(
+                    "failed to parse remote list_dir JSON for '{}': {e}",
+                    remote_dir.display()
+                ))
+            })?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
     }
 }
 
@@ -1311,5 +1403,92 @@ impl Transport for MockSshTransport {
             }
         }
         Ok(())
+    }
+
+    fn list_dir(
+        &self,
+        remote_dir: &Path,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<Vec<RemoteDirEntry>, AnsibleError> {
+        let cmd = format!(
+            "list_dir -- {}",
+            shell_escape(&remote_dir.display().to_string())
+        );
+        self.record(SshTransport::wrap_remote_command(
+            &cmd,
+            None,
+            use_become,
+            become_user,
+        ));
+        let mut by_name: BTreeMap<String, RemoteDirEntry> = BTreeMap::new();
+        let modes_map = self.modes.lock().map(|g| g.clone()).unwrap_or_default();
+
+        if let Ok(dirs) = self.dirs.lock() {
+            for d in dirs.iter() {
+                if d.parent() == Some(remote_dir) {
+                    if let Some(name) = d.file_name().and_then(|s| s.to_str()) {
+                        let m = modes_map.get(d).copied().unwrap_or(0o755);
+                        by_name.insert(
+                            name.to_string(),
+                            RemoteDirEntry {
+                                path: d.display().to_string(),
+                                name: name.to_string(),
+                                isdir: true,
+                                isreg: false,
+                                islnk: false,
+                                size: 0,
+                                mtime: 0.0,
+                                mode: format!("{m:04o}"),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if let Ok(files) = self.files.lock() {
+            for (f, data) in files.iter() {
+                if f.parent() == Some(remote_dir) {
+                    if let Some(name) = f.file_name().and_then(|s| s.to_str()) {
+                        let m = modes_map.get(f).copied().unwrap_or(0o644);
+                        by_name.insert(
+                            name.to_string(),
+                            RemoteDirEntry {
+                                path: f.display().to_string(),
+                                name: name.to_string(),
+                                isdir: false,
+                                isreg: true,
+                                islnk: false,
+                                size: data.len() as u64,
+                                mtime: 0.0,
+                                mode: format!("{m:04o}"),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if let Ok(symlinks) = self.symlinks.lock() {
+            for l in symlinks.keys() {
+                if l.parent() == Some(remote_dir) {
+                    if let Some(name) = l.file_name().and_then(|s| s.to_str()) {
+                        by_name.insert(
+                            name.to_string(),
+                            RemoteDirEntry {
+                                path: l.display().to_string(),
+                                name: name.to_string(),
+                                isdir: false,
+                                isreg: false,
+                                islnk: true,
+                                size: 0,
+                                mtime: 0.0,
+                                mode: "0777".to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(by_name.into_values().collect())
     }
 }

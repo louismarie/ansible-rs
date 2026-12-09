@@ -1,0 +1,41 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/frags/01_header.conf": "# header",
+    "etc/frags/02_main.conf": "listen=8080\n",
+    "etc/frags/03_extra.conf": "workers=4\n",
+    "etc/frags/04_notes.txt": "ignored-by-regexp\n",
+    "etc/frags/.00_hidden.conf": "hidden=true\n"
+  },
+  "inline_files": {
+    "ctrl_frags/10_a.ini": "a=1\n",
+    "ctrl_frags/20_b.ini": "b=2\n"
+  },
+  "playbook": "- name: Assemble module full parity\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Assemble remote fragments with delimiter regexp and ignore_hidden\n      ansible.builtin.assemble:\n        src: /etc/frags\n        dest: /etc/assembled_delim.conf\n        remote_src: true\n        regexp: '\\.conf$'\n        delimiter: '---'\n        ignore_hidden: true\n        mode: '0644'\n    - name: Assemble remote fragments including hidden without delimiter\n      ansible.builtin.assemble:\n        src: /etc/frags\n        dest: /etc/assembled_all.conf\n        remote_src: true\n        regexp: '\\.conf$'\n        ignore_hidden: false\n        mode: '0640'\n    - name: Assemble controller fragments with remote_src false\n      ansible.builtin.assemble:\n        src: ctrl_frags\n        dest: /etc/assembled_ctrl.ini\n        remote_src: false\n        delimiter: '# sep'\n        mode: '0644'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/assembled_delim.conf": {
+      "exists": true,
+      "content": "# header\n---\nlisten=8080\n---\nworkers=4\n",
+      "mode": "0644"
+    },
+    "etc/assembled_all.conf": {
+      "exists": true,
+      "content": "hidden=true\n# header\nlisten=8080\nworkers=4\n",
+      "mode": "0640"
+    },
+    "etc/assembled_ctrl.ini": {
+      "exists": true,
+      "content": "a=1\n# sep\nb=2\n",
+      "mode": "0644"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

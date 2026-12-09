@@ -1,0 +1,32 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "vault_ids": {
+    "ops": "ops-assemble-pass"
+  },
+  "preseed_files": {
+    "etc/sec_frags/01_public.conf": "public_key=hello\n",
+    "etc/sec_frags/02_vaulted.conf": "$ANSIBLE_VAULT;1.2;AES256;ops\n36316133346162353937643731363137653431363364393335626464383636636561333135353430\n3131303237336637353663333034623566653932616362640a396364373764336135626632656430\n37313361663330366237626339653332383030336439343538653732306364316462653764346535\n6464386531356630370a613837386364323561343130336637376364666566316538353736333839\n32653430376534656434386337643032313730623831613563303337323536656663383534346535\n6233306433333833656465623261366261343862343131343665\n",
+    "etc/final.conf": "stale_old_content=1\n"
+  },
+  "playbook": "- name: Assemble with vaulted fragment decryption and backup\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Assemble decrypted fragments with backup\n      ansible.builtin.assemble:\n        src: /etc/sec_frags\n        dest: /etc/final.conf\n        remote_src: true\n        decrypt: true\n        backup: true\n        mode: '0600'\n      register: asm_res\n      no_log: true\n    - name: Assert backup was created\n      assert:\n        that:\n          - asm_res.changed\n",
+  "forbidden_in_report_and_stdout": [
+    "DECRYPTED_OK_4040",
+    "ops-assemble-pass"
+  ],
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/final.conf": {
+      "exists": true,
+      "content": "public_key=hello\nsecret_fragment_key=DECRYPTED_OK_4040\n",
+      "mode": "0600"
+    }
+  },
+  "verify_check_diff": true,
+  "skip_live_oracle_fs": true
+}

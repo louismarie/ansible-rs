@@ -1,0 +1,35 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Meta flush_handlers noop and conditional end_play\n  hosts: localhost\n  gather_facts: false\n  vars:\n    stop_early: true\n  tasks:\n    - name: Create phase 1 file and notify handler\n      copy:\n        content: \"phase1\\n\"\n        dest: /out/phase1.txt\n        mode: '0644'\n      notify: write_handler_marker\n    - name: Run meta noop\n      ansible.builtin.meta: noop\n    - name: Flush handlers immediately before end_play\n      ansible.builtin.meta: flush_handlers\n    - name: Conditional end_play that does NOT trigger\n      ansible.builtin.meta: end_play\n      when: false\n    - name: Record phase 2 after flush\n      copy:\n        content: \"phase2\\n\"\n        dest: /out/phase2.txt\n        mode: '0644'\n    - name: Conditional end_play that triggers\n      ansible.builtin.meta: end_play\n      when: stop_early | bool\n    - name: Must never execute after end_play\n      copy:\n        content: \"should-not-exist\\n\"\n        dest: /out/after_end_play.txt\n        mode: '0644'\n  handlers:\n    - name: write_handler_marker\n      copy:\n        content: \"flushed\\n\"\n        dest: /out/handler_flushed.txt\n        mode: '0644'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/phase1.txt": {
+      "exists": true,
+      "content": "phase1\n",
+      "mode": "0644"
+    },
+    "out/handler_flushed.txt": {
+      "exists": true,
+      "content": "flushed\n",
+      "mode": "0644"
+    },
+    "out/phase2.txt": {
+      "exists": true,
+      "content": "phase2\n",
+      "mode": "0644"
+    },
+    "out/after_end_play.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": true
+}

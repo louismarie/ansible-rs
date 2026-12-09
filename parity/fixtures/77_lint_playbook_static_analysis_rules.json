@@ -1,0 +1,45 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "lint_checks": [
+    {
+      "yaml": "---\n- name: Clean production playbook\n  hosts: all\n  gather_facts: false\n  vars:\n    db_password: \"{{ vaulted_db_password }}\"\n    api_token: !vault |\n      $ANSIBLE_VAULT;1.2;AES256;prod\n      303030\n  tasks:\n    - name: Deploy config with explicit mode\n      ansible.builtin.copy:\n        content: \"ok=1\n\"\n        dest: /etc/app.conf\n        mode: '0644'\n      when: deploy_ready | default(true) | bool\n    - name: Run piped shell command legitimately\n      ansible.builtin.shell: \"ps aux | grep nginx\"\n",
+      "expect_passed": true,
+      "expected_rules": [],
+      "forbidden_rules": [
+        "syntax-error",
+        "duplicate-key",
+        "when-truthy",
+        "risky-file-permissions",
+        "command-instead-of-shell",
+        "hardcoded-secret",
+        "unnamed-task"
+      ],
+      "expected_exit_code": 0
+    },
+    {
+      "yaml": "---\n- name: Playbook with all lint violations\n  hosts: all\n  vars:\n    service_password: \"plain-text-password\"\n  tasks:\n    - name: Unquoted truthy when and plain shell\n      shell: /usr/bin/uptime\n      when: yes\n    - name: Jinja delimiters in when and missing file mode\n      copy:\n        content: \"hi\n\"\n        dest: /tmp/hi.txt\n      when: \"{{ some_flag }}\"\n      tags: [one]\n      tags: [two]\n    - debug:\n        msg: unnamed\n",
+      "expect_passed": false,
+      "expected_rules": [
+        "hardcoded-secret",
+        "when-truthy",
+        "command-instead-of-shell",
+        "risky-file-permissions",
+        "duplicate-key",
+        "unnamed-task"
+      ],
+      "forbidden_rules": [
+        "syntax-error"
+      ],
+      "expected_exit_code": 2
+    },
+    {
+      "yaml": "not: [valid: yaml\n",
+      "expect_passed": false,
+      "expected_rules": [
+        "syntax-error"
+      ],
+      "forbidden_rules": [],
+      "expected_exit_code": 2
+    }
+  ]
+}

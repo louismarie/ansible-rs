@@ -1,0 +1,26 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "vault_rekey_checks": [
+    {
+      "payload": "db_password: s3cr3t-dev-token-2026\n",
+      "from_id": "dev",
+      "from_password": "dev-vault-pass-01",
+      "to_id": "prod",
+      "to_password": "prod-vault-pass-99"
+    },
+    {
+      "payload": "multiline:\n  key: unicode-caf\u00e9-\u65e5\u672c\u8a9e\n",
+      "from_id": "team_a",
+      "from_password": "alpha-key-42",
+      "to_id": "team_b",
+      "to_password": "beta-key-84"
+    },
+    {
+      "payload": "",
+      "from_id": "empty_old",
+      "from_password": "old-empty-pw",
+      "to_id": "empty_new",
+      "to_password": "new-empty-pw"
+    }
+  ]
+}

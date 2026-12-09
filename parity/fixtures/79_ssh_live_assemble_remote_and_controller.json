@@ -1,0 +1,27 @@
+{
+  "live_ssh_container": true,
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_port=2222 ansible_user=deploy\n",
+  "inline_files": {
+    "ctrl_parts/01_top.conf": "ctrl_one=1\n",
+    "ctrl_parts/02_bot.conf": "ctrl_two=2\n"
+  },
+  "playbook": "- name: Live SSH assemble remote_src true and false with idempotency\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Create remote fragments directory\n      file:\n        path: \"{{ ssh_root }}/frags\"\n        state: directory\n        mode: '0755'\n    - name: Write remote fragment 01\n      copy:\n        content: \"part1=alpha\"\n        dest: \"{{ ssh_root }}/frags/01.conf\"\n        mode: '0644'\n    - name: Write remote fragment 02\n      copy:\n        content: \"part2=beta\\n\"\n        dest: \"{{ ssh_root }}/frags/02.conf\"\n        mode: '0644'\n    - name: Write remote non-matching fragment\n      copy:\n        content: \"skip=yes\\n\"\n        dest: \"{{ ssh_root }}/frags/03.txt\"\n        mode: '0644'\n    - name: Write remote hidden fragment\n      copy:\n        content: \"hidden=yes\\n\"\n        dest: \"{{ ssh_root }}/frags/.00.conf\"\n        mode: '0644'\n    - name: Assemble remote fragments over SSH\n      ansible.builtin.assemble:\n        src: \"{{ ssh_root }}/frags\"\n        dest: \"{{ ssh_root }}/remote_assembled.conf\"\n        remote_src: true\n        regexp: '\\.conf$'\n        delimiter: '===DELIM==='\n        ignore_hidden: true\n        mode: '0640'\n    - name: Assemble controller fragments to remote host over SSH\n      ansible.builtin.assemble:\n        src: ctrl_parts\n        dest: \"{{ ssh_root }}/ctrl_assembled.conf\"\n        remote_src: false\n        delimiter: '# next'\n        mode: '0644'\n    - name: Fetch remote assembled file to verify\n      ansible.builtin.fetch:\n        src: \"{{ ssh_root }}/remote_assembled.conf\"\n        dest: \"{{ fetch_dest }}\"\n        flat: true\n",
+  "expected_recap": {
+    "sshnode": {
+      "ok": 8,
+      "changed": 8,
+      "failed": 0
+    }
+  },
+  "expected_mock_ssh_files": [
+    "/srv/app/remote_assembled.conf",
+    "/srv/app/ctrl_assembled.conf"
+  ],
+  "expected_files": {
+    "fetched/app.conf": {
+      "exists": true,
+      "content": "part1=alpha\n===DELIM===\npart2=beta\n"
+    }
+  },
+  "verify_idempotent": true
+}

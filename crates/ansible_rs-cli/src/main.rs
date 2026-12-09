@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 use ansible_rs_core::{
-    decrypt_bytes, encrypt_bytes, is_vault_encrypted, parse_extra_var,
-    parse_inventory_file_with_vault, parse_playbook_file_with_vault, read_vault_password_file,
-    run_playbook, PlaybookReport, RunOptions, TaskRecord, TaskStatus,
+    is_vault_encrypted, lint_playbook_file, parse_extra_var, parse_inventory_file_with_keyring,
+    parse_playbook_file_with_keyring, run_playbook, LintReport, LintSeverity, PlaybookReport,
+    RunOptions, TaskRecord, TaskStatus, VaultKeyring,
 };
 use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
@@ -34,8 +34,10 @@ enum Command {
     Playbook(PlaybookArgs),
     /// Inspect and query an Ansible inventory (`ansible-inventory` compatible)
     Inventory(InventoryArgs),
-    /// Encrypt, decrypt, or view Ansible Vault AES256 files (`ansible-vault` compatible)
+    /// Encrypt, decrypt, view, or rekey Ansible Vault AES256 files (`ansible-vault` compatible)
     Vault(VaultArgs),
+    /// Static playbook analyzer detecting syntax errors, duplicate keys, risky modes, shell-vs-command, truthy `when`, and hardcoded secrets
+    Lint(LintArgs),
 }
 
 #[derive(Debug, Args)]
@@ -95,6 +97,10 @@ struct PlaybookArgs {
     #[arg(long = "vault-password-file")]
     vault_password_file: Option<PathBuf>,
 
+    /// Labeled vault identity (`label@password_file`, repeatable, matching upstream `--vault-id`)
+    #[arg(long = "vault-id")]
+    vault_ids: Vec<String>,
+
     /// Optional sandbox root directory for local target filesystem writes
     #[arg(long = "sandbox")]
     sandbox: Option<PathBuf>,
@@ -106,7 +112,7 @@ struct PlaybookArgs {
 
 #[derive(Debug, Args)]
 struct InventoryArgs {
-    /// Inventory file path (INI or YAML)
+    /// Inventory file path (INI, YAML, JSON, or executable dynamic inventory script)
     #[arg(short = 'i', long = "inventory")]
     inventory: PathBuf,
 
@@ -122,9 +128,31 @@ struct InventoryArgs {
     #[arg(long = "graph")]
     graph: bool,
 
+    /// Include group/host variables in `--graph` output
+    #[arg(long = "vars")]
+    vars: bool,
+
     /// Vault password file for decrypting encrypted inventory or `!vault` variables
     #[arg(long = "vault-password-file")]
     vault_password_file: Option<PathBuf>,
+
+    /// Labeled vault identity (`label@password_file`, repeatable)
+    #[arg(long = "vault-id")]
+    vault_ids: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct LintArgs {
+    /// Playbook YAML file path to lint
+    playbook: PathBuf,
+
+    /// Output format (`json` or `text`; defaults to structured `json`)
+    #[arg(long = "format", default_value = "json")]
+    format: String,
+
+    /// Only fail with non-zero exit code on `error`-severity findings (allow warnings)
+    #[arg(long = "errors-only")]
+    errors_only: bool,
 }
 
 #[derive(Debug, Args)]
@@ -135,11 +163,17 @@ struct VaultArgs {
 
 #[derive(Debug, Subcommand)]
 enum VaultAction {
-    /// Encrypt a file in-place (or to `--output`) in `$ANSIBLE_VAULT;1.1;AES256` format
+    /// Encrypt a file in-place (or to `--output`) in `$ANSIBLE_VAULT;1.1|1.2;AES256` format
     Encrypt {
         /// Path to vault password file
         #[arg(long = "vault-password-file")]
-        vault_password_file: PathBuf,
+        vault_password_file: Option<PathBuf>,
+        /// Labeled vault identity (`label@password_file`, repeatable)
+        #[arg(long = "vault-id")]
+        vault_ids: Vec<String>,
+        /// Vault ID label to encrypt with (emits `$ANSIBLE_VAULT;1.2;AES256;<label>`)
+        #[arg(long = "encrypt-vault-id")]
+        encrypt_vault_id: Option<String>,
         /// Optional output file path (defaults to in-place)
         #[arg(long = "output")]
         output: Option<PathBuf>,
@@ -150,7 +184,10 @@ enum VaultAction {
     Decrypt {
         /// Path to vault password file
         #[arg(long = "vault-password-file")]
-        vault_password_file: PathBuf,
+        vault_password_file: Option<PathBuf>,
+        /// Labeled vault identity (`label@password_file`, repeatable)
+        #[arg(long = "vault-id")]
+        vault_ids: Vec<String>,
         /// Optional output file path (defaults to in-place)
         #[arg(long = "output")]
         output: Option<PathBuf>,
@@ -161,8 +198,34 @@ enum VaultAction {
     View {
         /// Path to vault password file
         #[arg(long = "vault-password-file")]
-        vault_password_file: PathBuf,
+        vault_password_file: Option<PathBuf>,
+        /// Labeled vault identity (`label@password_file`, repeatable)
+        #[arg(long = "vault-id")]
+        vault_ids: Vec<String>,
         /// Target file to view
+        file: PathBuf,
+    },
+    /// Re-encrypt a vaulted file with a new password or vault ID (`ansible-vault rekey` compatible)
+    Rekey {
+        /// Current vault password file
+        #[arg(long = "vault-password-file")]
+        vault_password_file: Option<PathBuf>,
+        /// Current vault identity (`label@password_file`, repeatable)
+        #[arg(long = "vault-id")]
+        vault_ids: Vec<String>,
+        /// New vault password file
+        #[arg(long = "new-vault-password-file")]
+        new_vault_password_file: Option<PathBuf>,
+        /// New vault identity (`label@password_file`)
+        #[arg(long = "new-vault-id")]
+        new_vault_id: Option<String>,
+        /// Explicit vault ID label for re-encrypted output
+        #[arg(long = "encrypt-vault-id")]
+        encrypt_vault_id: Option<String>,
+        /// Optional output file path (defaults to in-place)
+        #[arg(long = "output")]
+        output: Option<PathBuf>,
+        /// Target vaulted file to rekey
         file: PathBuf,
     },
 }
@@ -206,14 +269,41 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some(Command::Lint(args)) => match handle_lint(args) {
+            Ok(passed) => {
+                if passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(2)
+                }
+            }
+            Err(err) => {
+                eprintln!("ERROR! {err}");
+                ExitCode::from(1)
+            }
+        },
         None => {
             println!(
-                "ansible-rs v{} — use `ansible-rs playbook ...`, `ansible-rs inventory ...`, or `ansible-rs vault ...` (see `--help`).",
+                "ansible-rs v{} — use `ansible-rs playbook ...`, `ansible-rs inventory ...`, `ansible-rs vault ...`, or `ansible-rs lint ...` (see `--help`).",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
         }
     }
+}
+
+fn build_keyring(
+    vault_password_file: Option<&PathBuf>,
+    vault_ids: &[String],
+) -> Result<VaultKeyring, Box<dyn std::error::Error>> {
+    let mut keyring = VaultKeyring::new();
+    for spec in vault_ids {
+        keyring.add_vault_id_spec(spec)?;
+    }
+    if let Some(p) = vault_password_file {
+        keyring.add_password_file(p)?;
+    }
+    Ok(keyring)
 }
 
 fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error>> {
@@ -225,13 +315,15 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
         .into());
     }
 
-    let vault_password = match &args.vault_password_file {
-        Some(p) => Some(read_vault_password_file(p)?),
-        None => None,
+    let keyring = build_keyring(args.vault_password_file.as_ref(), &args.vault_ids)?;
+    let kr_opt = if keyring.is_empty() {
+        None
+    } else {
+        Some(&keyring)
     };
 
-    let inventory = parse_inventory_file_with_vault(&args.inventory, vault_password.as_deref())?;
-    let playbook = parse_playbook_file_with_vault(&args.playbook, vault_password.as_deref())?;
+    let inventory = parse_inventory_file_with_keyring(&args.inventory, kr_opt)?;
+    let playbook = parse_playbook_file_with_keyring(&args.playbook, kr_opt)?;
 
     let mut extra_vars: BTreeMap<String, Value> = BTreeMap::new();
     for spec in &args.extra_vars {
@@ -255,7 +347,8 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
         allow_commands: true,
         forks: args.forks.max(1),
         connection: args.connection,
-        vault_password,
+        vault_password: None,
+        vault_keyring: keyring,
         r#become: args.r#become,
         become_user: args.become_user,
         inline_files: BTreeMap::new(),
@@ -278,20 +371,22 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
 }
 
 fn handle_inventory(args: InventoryArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let vault_password = match &args.vault_password_file {
-        Some(p) => Some(read_vault_password_file(p)?),
-        None => None,
+    let keyring = build_keyring(args.vault_password_file.as_ref(), &args.vault_ids)?;
+    let kr_opt = if keyring.is_empty() {
+        None
+    } else {
+        Some(&keyring)
     };
-    let inventory = parse_inventory_file_with_vault(&args.inventory, vault_password.as_deref())?;
+    let inventory = parse_inventory_file_with_keyring(&args.inventory, kr_opt)?;
 
     if let Some(host) = args.host {
-        let vars = inventory.inventory_vars_for_host(&host);
+        let vars = inventory.inventory_vars_for_host_checked(&host)?;
         println!("{}", serde_json::to_string_pretty(&vars)?);
         return Ok(());
     }
 
     if args.graph {
-        print_inventory_graph(&inventory, "all", "", true);
+        print!("{}", inventory.to_ansible_inventory_graph("all", args.vars));
         return Ok(());
     }
 
@@ -305,17 +400,19 @@ fn handle_vault(args: VaultArgs) -> Result<(), Box<dyn std::error::Error>> {
     match args.action {
         VaultAction::Encrypt {
             vault_password_file,
+            vault_ids,
+            encrypt_vault_id,
             output,
             file,
         } => {
-            let pw = read_vault_password_file(&vault_password_file)?;
+            let keyring = build_keyring(vault_password_file.as_ref(), &vault_ids)?;
             let raw = fs::read(&file)?;
             if let Ok(text) = std::str::from_utf8(&raw) {
                 if is_vault_encrypted(text) {
                     return Err(format!("'{}' is already vault-encrypted", file.display()).into());
                 }
             }
-            let encrypted = encrypt_bytes(&raw, &pw)?;
+            let encrypted = keyring.encrypt_bytes(&raw, encrypt_vault_id.as_deref())?;
             let dest = output.unwrap_or(file);
             fs::write(&dest, encrypted.as_bytes())?;
             println!("Encryption successful");
@@ -323,12 +420,13 @@ fn handle_vault(args: VaultArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         VaultAction::Decrypt {
             vault_password_file,
+            vault_ids,
             output,
             file,
         } => {
-            let pw = read_vault_password_file(&vault_password_file)?;
+            let keyring = build_keyring(vault_password_file.as_ref(), &vault_ids)?;
             let vault_text = fs::read_to_string(&file)?;
-            let plaintext = decrypt_bytes(&vault_text, &pw)?;
+            let plaintext = keyring.decrypt_bytes(&vault_text)?;
             let dest = output.unwrap_or(file);
             fs::write(&dest, plaintext)?;
             println!("Decryption successful");
@@ -336,44 +434,82 @@ fn handle_vault(args: VaultArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         VaultAction::View {
             vault_password_file,
+            vault_ids,
             file,
         } => {
-            let pw = read_vault_password_file(&vault_password_file)?;
+            let keyring = build_keyring(vault_password_file.as_ref(), &vault_ids)?;
             let vault_text = fs::read_to_string(&file)?;
-            let plaintext = decrypt_bytes(&vault_text, &pw)?;
+            let plaintext = keyring.decrypt_bytes(&vault_text)?;
             let mut stdout = std::io::stdout().lock();
             stdout.write_all(&plaintext)?;
             stdout.flush()?;
             Ok(())
         }
+        VaultAction::Rekey {
+            vault_password_file,
+            vault_ids,
+            new_vault_password_file,
+            new_vault_id,
+            encrypt_vault_id,
+            output,
+            file,
+        } => {
+            let old_keyring = build_keyring(vault_password_file.as_ref(), &vault_ids)?;
+            let mut new_keyring = VaultKeyring::new();
+            if let Some(ref spec) = new_vault_id {
+                new_keyring.add_vault_id_spec(spec)?;
+            }
+            if let Some(ref p) = new_vault_password_file {
+                new_keyring.add_password_file(p)?;
+            }
+            if new_keyring.is_empty() {
+                return Err("rekey requires --new-vault-password-file or --new-vault-id".into());
+            }
+            let vault_text = fs::read_to_string(&file)?;
+            let rekeyed =
+                old_keyring.rekey_bytes(&vault_text, &new_keyring, encrypt_vault_id.as_deref())?;
+            let dest = output.unwrap_or(file);
+            fs::write(&dest, rekeyed.as_bytes())?;
+            println!("Rekey successful");
+            Ok(())
+        }
     }
 }
 
-fn print_inventory_graph(
-    inv: &ansible_rs_core::Inventory,
-    group: &str,
-    prefix: &str,
-    is_root: bool,
-) {
-    if is_root {
-        println!("@{group}:");
+fn handle_lint(args: LintArgs) -> Result<bool, Box<dyn std::error::Error>> {
+    let report = lint_playbook_file(&args.playbook)?;
+    if args.format.eq_ignore_ascii_case("text") {
+        print_lint_text(&report);
     } else {
-        println!("{prefix}|--@{group}:");
+        println!("{}", serde_json::to_string_pretty(&report)?);
     }
-    let child_prefix = if is_root {
-        "  ".to_string()
+    let ok = if args.errors_only {
+        report.error_count == 0
     } else {
-        format!("{prefix}|  ")
+        report.passed
     };
-    if let Some(children) = inv.group_children.get(group) {
-        for child in children {
-            print_inventory_graph(inv, child, &child_prefix, false);
-        }
+    Ok(ok)
+}
+
+fn print_lint_text(report: &LintReport) {
+    for f in &report.findings {
+        let sev = match f.severity {
+            LintSeverity::Error => "error",
+            LintSeverity::Warning => "warning",
+        };
+        let loc = match f.line {
+            Some(l) => format!("{}:{l}", report.file),
+            None => report.file.clone(),
+        };
+        println!("{loc}: [{sev}] {}: {}", f.rule, f.message);
     }
-    if let Some(hosts) = inv.group_hosts.get(group) {
-        for host in hosts {
-            println!("{child_prefix}|--{host}");
-        }
+    if report.passed {
+        println!("{}: OK (0 errors, 0 warnings)", report.file);
+    } else {
+        println!(
+            "{}: FAILED ({} errors, {} warnings)",
+            report.file, report.error_count, report.warning_count
+        );
     }
 }
 

@@ -1,12 +1,18 @@
 use crate::error::AnsibleError;
-use crate::value::{parse_ini_value, split_tokens, strip_inline_comment, yaml_to_json_with_vault};
-use crate::vault;
+use crate::value::{
+    parse_ini_value, split_tokens, strip_inline_comment, value_to_string, yaml_to_json_with_keyring,
+};
+use crate::vault::{self, VaultKeyring};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 const MAX_RANGE_EXPANSION: usize = 10_000;
 
@@ -421,6 +427,90 @@ impl Inventory {
         }
 
         Value::Object(root)
+    }
+
+    /// Return resolved inventory vars for `host`, returning an error if `host` is not in the inventory
+    /// (matching `ansible-inventory --host <name>`).
+    pub fn inventory_vars_for_host_checked(
+        &self,
+        host: &str,
+    ) -> Result<BTreeMap<String, Value>, AnsibleError> {
+        if !self.hosts.contains(host) {
+            return Err(AnsibleError::Inventory(format!(
+                "Could not match supplied host pattern, ignoring: {host}"
+            )));
+        }
+        Ok(self.inventory_vars_for_host(host))
+    }
+
+    /// Render an `ansible-inventory --graph` compatible ASCII tree starting at `root_group` (usually `"all"`).
+    pub fn to_ansible_inventory_graph(&self, root_group: &str, show_vars: bool) -> String {
+        let mut out = String::new();
+        self.format_graph_node(root_group, "", true, show_vars, &mut out);
+        out
+    }
+
+    fn format_graph_node(
+        &self,
+        group: &str,
+        prefix: &str,
+        is_root: bool,
+        show_vars: bool,
+        out: &mut String,
+    ) {
+        if is_root {
+            out.push_str(&format!("@{group}:\n"));
+        } else {
+            out.push_str(&format!("{prefix}|--@{group}:\n"));
+        }
+        let child_prefix = if is_root {
+            "  ".to_string()
+        } else {
+            format!("{prefix}|  ")
+        };
+
+        if let Some(children) = self.group_children.get(group) {
+            // Upstream `ansible-inventory --graph` places `ungrouped` first under `all`.
+            let mut ordered: Vec<&String> = Vec::with_capacity(children.len());
+            if group == "all" {
+                if let Some(ug) = children.get("ungrouped") {
+                    ordered.push(ug);
+                }
+            }
+            for c in children {
+                if group == "all" && c == "ungrouped" {
+                    continue;
+                }
+                ordered.push(c);
+            }
+            for child in ordered {
+                self.format_graph_node(child, &child_prefix, false, show_vars, out);
+            }
+        }
+        if let Some(hosts) = self.group_hosts.get(group) {
+            for host in hosts {
+                out.push_str(&format!("{child_prefix}|--{host}\n"));
+                if show_vars {
+                    let hvars = self.inventory_vars_for_host(host);
+                    for (k, v) in hvars {
+                        out.push_str(&format!(
+                            "{child_prefix}|  |--{{{k} = {}}}\n",
+                            value_to_string(&v)
+                        ));
+                    }
+                }
+            }
+        }
+        if show_vars {
+            if let Some(gvars) = self.group_vars.get(group) {
+                for (k, v) in gvars {
+                    out.push_str(&format!(
+                        "{child_prefix}|--{{{k} = {}}}\n",
+                        value_to_string(v)
+                    ));
+                }
+            }
+        }
     }
 
     /// Match hosts against an Ansible host pattern expression.
@@ -925,7 +1015,7 @@ pub fn parse_ini_inventory(ini: &str) -> Result<ResolvedInventory, AnsibleError>
 
 /// Parse an Ansible YAML inventory string into a full `Inventory`.
 pub fn parse_yaml_inventory(yaml_str: &str) -> Result<Inventory, AnsibleError> {
-    parse_yaml_inventory_with_vault(yaml_str, None)
+    parse_yaml_inventory_with_keyring(yaml_str, None)
 }
 
 /// Parse an Ansible YAML inventory string into a full `Inventory`, optionally decrypting
@@ -934,14 +1024,23 @@ pub fn parse_yaml_inventory_with_vault(
     yaml_str: &str,
     vault_password: Option<&str>,
 ) -> Result<Inventory, AnsibleError> {
+    let kr = VaultKeyring::from_optional_password(vault_password);
+    parse_yaml_inventory_with_keyring(yaml_str, if kr.is_empty() { None } else { Some(&kr) })
+}
+
+/// Parse an Ansible YAML inventory string into a full `Inventory` with a multi-ID `VaultKeyring`.
+pub fn parse_yaml_inventory_with_keyring(
+    yaml_str: &str,
+    keyring: Option<&VaultKeyring>,
+) -> Result<Inventory, AnsibleError> {
     let decrypted_owned;
     let source = if vault::is_vault_encrypted(yaml_str) {
-        let Some(pw) = vault_password else {
+        let Some(kr) = keyring.filter(|k| !k.is_empty()) else {
             return Err(AnsibleError::Vault(
                 "inventory file is vault-encrypted but no vault password was provided".to_string(),
             ));
         };
-        decrypted_owned = vault::decrypt_string(yaml_str, pw)?;
+        decrypted_owned = kr.decrypt_string(yaml_str)?;
         decrypted_owned.as_str()
     } else {
         yaml_str
@@ -964,7 +1063,7 @@ pub fn parse_yaml_inventory_with_vault(
             serde_yaml::Value::String(s) => s,
             other => serde_yaml::to_string(&other)?.trim().to_string(),
         };
-        parse_yaml_group(&mut inv, &group_name, v, vault_password)?;
+        parse_yaml_group(&mut inv, &group_name, v, keyring)?;
     }
 
     inv.reconcile()?;
@@ -975,7 +1074,7 @@ fn parse_yaml_group(
     inv: &mut Inventory,
     group_name: &str,
     node: serde_yaml::Value,
-    vault_password: Option<&str>,
+    keyring: Option<&VaultKeyring>,
 ) -> Result<(), AnsibleError> {
     inv.group_hosts.entry(group_name.to_string()).or_default();
     inv.group_children
@@ -1013,7 +1112,7 @@ fn parse_yaml_group(
                         other => serde_yaml::to_string(&other)?.trim().to_string(),
                     };
                     let expanded = expand_host_range(&host_spec)?;
-                    let hvars = parse_yaml_vars_map(hv, vault_password)?;
+                    let hvars = parse_yaml_vars_map(hv, keyring)?;
                     for host in expanded {
                         inv.hosts.insert(host.clone());
                         inv.group_hosts
@@ -1028,7 +1127,7 @@ fn parse_yaml_group(
                 }
             }
             "vars" => {
-                let gvars = parse_yaml_vars_map(v, vault_password)?;
+                let gvars = parse_yaml_vars_map(v, keyring)?;
                 let entry = inv.group_vars.entry(group_name.to_string()).or_default();
                 for (vk, vv) in gvars {
                     entry.insert(vk, vv);
@@ -1052,7 +1151,7 @@ fn parse_yaml_group(
                         .entry(group_name.to_string())
                         .or_default()
                         .insert(child_name.clone());
-                    parse_yaml_group(inv, &child_name, cv, vault_password)?;
+                    parse_yaml_group(inv, &child_name, cv, keyring)?;
                 }
             }
             other => {
@@ -1068,12 +1167,12 @@ fn parse_yaml_group(
 
 fn parse_yaml_vars_map(
     v: serde_yaml::Value,
-    vault_password: Option<&str>,
+    keyring: Option<&VaultKeyring>,
 ) -> Result<BTreeMap<String, Value>, AnsibleError> {
     if v.is_null() {
         return Ok(BTreeMap::new());
     }
-    let json = yaml_to_json_with_vault(v, vault_password)?;
+    let json = yaml_to_json_with_keyring(v, keyring)?;
     let Value::Object(map) = json else {
         return Err(AnsibleError::Inventory(
             "vars section must be a mapping".to_string(),
@@ -1082,9 +1181,214 @@ fn parse_yaml_vars_map(
     Ok(map.into_iter().collect())
 }
 
+/// Parse an Ansible dynamic inventory JSON payload (as emitted by executable `--list` scripts).
+///
+/// Supports:
+/// - `_meta.hostvars`: per-host variable maps
+/// - Group entries as JSON arrays of hostnames (`["h1", "h2"]`)
+/// - Group entries as JSON objects (`{"hosts": [...], "vars": {...}, "children": [...]}`)
+/// - Optional fallback to `<script_path> --host <hostname>` when `_meta` is omitted.
+pub fn parse_dynamic_inventory_json(
+    json_str: &str,
+    script_path: Option<&Path>,
+) -> Result<Inventory, AnsibleError> {
+    let raw: Value = serde_json::from_str(json_str)
+        .map_err(|e| AnsibleError::Inventory(format!("invalid dynamic inventory JSON: {e}")))?;
+    let Value::Object(root) = raw else {
+        return Err(AnsibleError::Inventory(
+            "dynamic inventory JSON root must be an object".to_string(),
+        ));
+    };
+
+    let mut inv = Inventory::default();
+    let has_meta = root.contains_key("_meta");
+
+    for (key, val) in &root {
+        if key == "_meta" {
+            if let Some(Value::Object(hostvars)) = val.get("hostvars") {
+                for (host, hv) in hostvars {
+                    inv.hosts.insert(host.clone());
+                    if let Value::Object(hmap) = hv {
+                        let entry = inv.host_vars.entry(host.clone()).or_default();
+                        for (vk, vv) in hmap {
+                            entry.insert(vk.clone(), vv.clone());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        inv.group_hosts.entry(key.clone()).or_default();
+        inv.group_children.entry(key.clone()).or_default();
+
+        match val {
+            Value::Array(hosts_arr) => {
+                for hval in hosts_arr {
+                    if let Some(h) = hval.as_str() {
+                        inv.hosts.insert(h.to_string());
+                        inv.group_hosts
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(h.to_string());
+                    }
+                }
+            }
+            Value::Object(gmap) => {
+                if let Some(Value::Array(hosts_arr)) = gmap.get("hosts") {
+                    for hval in hosts_arr {
+                        if let Some(h) = hval.as_str() {
+                            inv.hosts.insert(h.to_string());
+                            inv.group_hosts
+                                .entry(key.clone())
+                                .or_default()
+                                .insert(h.to_string());
+                        }
+                    }
+                }
+                if let Some(Value::Object(vars_obj)) = gmap.get("vars") {
+                    let entry = inv.group_vars.entry(key.clone()).or_default();
+                    for (vk, vv) in vars_obj {
+                        entry.insert(vk.clone(), vv.clone());
+                    }
+                }
+                if let Some(Value::Array(children_arr)) = gmap.get("children") {
+                    for cval in children_arr {
+                        if let Some(c) = cval.as_str() {
+                            inv.group_children
+                                .entry(key.clone())
+                                .or_default()
+                                .insert(c.to_string());
+                            inv.group_hosts.entry(c.to_string()).or_default();
+                            inv.group_children.entry(c.to_string()).or_default();
+                        }
+                    }
+                }
+            }
+            Value::Null => {}
+            _ => {
+                return Err(AnsibleError::Inventory(format!(
+                    "dynamic inventory group '{key}' must be an array or object"
+                )));
+            }
+        }
+    }
+
+    // Legacy script fallback: when `_meta` is missing, invoke `<script> --host <h>` per host.
+    if !has_meta {
+        if let Some(script) = script_path {
+            let all_hosts: Vec<String> = inv.hosts.iter().cloned().collect();
+            for host in all_hosts {
+                let out = Command::new(script)
+                    .args(["--host", &host])
+                    .output()
+                    .map_err(|e| {
+                        AnsibleError::Inventory(format!(
+                            "failed to execute dynamic inventory script '{}' --host '{}': {e}",
+                            script.display(),
+                            host
+                        ))
+                    })?;
+                if !out.status.success() {
+                    return Err(AnsibleError::Inventory(format!(
+                        "dynamic inventory script '{}' --host '{}' failed (rc={:?}): {}",
+                        script.display(),
+                        host,
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+                let txt = String::from_utf8(out.stdout).map_err(|e| {
+                    AnsibleError::Inventory(format!(
+                        "dynamic inventory script '{}' produced non-UTF-8 output: {e}",
+                        script.display()
+                    ))
+                })?;
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
+                        AnsibleError::Inventory(format!(
+                            "invalid JSON from dynamic inventory --host '{host}': {e}"
+                        ))
+                    })?;
+                    if let Value::Object(map) = parsed {
+                        let entry = inv.host_vars.entry(host).or_default();
+                        for (vk, vv) in map {
+                            entry.insert(vk, vv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    inv.reconcile()?;
+    Ok(inv)
+}
+
+fn is_executable_inventory_script(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
+            return false;
+        }
+        // Static data files shouldn't be accidentally executed if someone ran `chmod +x` on them
+        // unless they explicitly start with a `#!` shebang or ELF header.
+        if let Ok(bytes) = fs::read(path) {
+            if bytes.starts_with(b"#!") || bytes.starts_with(b"\x7fELF") {
+                return true;
+            }
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        !matches!(
+            ext.as_deref(),
+            Some("ini" | "yml" | "yaml" | "json" | "txt")
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn execute_dynamic_inventory_script(path: &Path) -> Result<Inventory, AnsibleError> {
+    let exec_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let out = Command::new(&exec_path)
+        .arg("--list")
+        .output()
+        .map_err(|e| {
+            AnsibleError::Inventory(format!(
+                "failed to execute dynamic inventory script '{}': {e}",
+                path.display()
+            ))
+        })?;
+    if !out.status.success() {
+        return Err(AnsibleError::Inventory(format!(
+            "dynamic inventory script '{}' --list failed (rc={:?}): {}",
+            path.display(),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let stdout = String::from_utf8(out.stdout).map_err(|e| {
+        AnsibleError::Inventory(format!(
+            "dynamic inventory script '{}' produced non-UTF-8 output: {e}",
+            path.display()
+        ))
+    })?;
+    parse_dynamic_inventory_json(&stdout, Some(&exec_path))
+}
+
 /// Auto-detect INI vs YAML inventory format and parse into a full `Inventory`.
 pub fn parse_inventory(input: &str) -> Result<Inventory, AnsibleError> {
-    parse_inventory_with_vault(input, None)
+    parse_inventory_with_keyring(input, None)
 }
 
 /// Auto-detect INI vs YAML inventory format and parse with optional vault decryption.
@@ -1092,20 +1396,37 @@ pub fn parse_inventory_with_vault(
     input: &str,
     vault_password: Option<&str>,
 ) -> Result<Inventory, AnsibleError> {
+    let kr = VaultKeyring::from_optional_password(vault_password);
+    parse_inventory_with_keyring(input, if kr.is_empty() { None } else { Some(&kr) })
+}
+
+/// Auto-detect INI vs YAML vs dynamic-JSON inventory format and parse with a multi-ID `VaultKeyring`.
+pub fn parse_inventory_with_keyring(
+    input: &str,
+    keyring: Option<&VaultKeyring>,
+) -> Result<Inventory, AnsibleError> {
     let decrypted_owned;
     let source = if vault::is_vault_encrypted(input) {
-        let Some(pw) = vault_password else {
+        let Some(kr) = keyring.filter(|k| !k.is_empty()) else {
             return Err(AnsibleError::Vault(
                 "inventory is vault-encrypted but no vault password was provided".to_string(),
             ));
         };
-        decrypted_owned = vault::decrypt_string(input, pw)?;
+        decrypted_owned = kr.decrypt_string(input)?;
         decrypted_owned.as_str()
     } else {
         input
     };
+    let trimmed = source.trim_start();
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(ref obj)) = serde_json::from_str::<Value>(trimmed) {
+            if obj.contains_key("_meta") {
+                return parse_dynamic_inventory_json(trimmed, None);
+            }
+        }
+    }
     if looks_like_yaml_inventory(source) {
-        parse_yaml_inventory_with_vault(source, vault_password)
+        parse_yaml_inventory_with_keyring(source, keyring)
     } else {
         parse_ini_inventory_full(source)
     }
@@ -1132,10 +1453,10 @@ fn looks_like_yaml_inventory(input: &str) -> bool {
     false
 }
 
-/// Load an inventory file from disk (auto-detecting YAML vs INI by extension/content),
+/// Load an inventory file from disk (auto-detecting dynamic script, YAML, JSON, or INI),
 /// and merge adjacent `group_vars/` and `host_vars/` files if present.
 pub fn parse_inventory_file(path: &Path) -> Result<Inventory, AnsibleError> {
-    parse_inventory_file_with_vault(path, None)
+    parse_inventory_file_with_keyring(path, None)
 }
 
 /// Load an inventory file from disk with optional vault password for encrypted files & `!vault` values.
@@ -1143,29 +1464,45 @@ pub fn parse_inventory_file_with_vault(
     path: &Path,
     vault_password: Option<&str>,
 ) -> Result<Inventory, AnsibleError> {
-    let content =
-        fs::read_to_string(path).map_err(|e| AnsibleError::io(path.display().to_string(), e))?;
+    let kr = VaultKeyring::from_optional_password(vault_password);
+    parse_inventory_file_with_keyring(path, if kr.is_empty() { None } else { Some(&kr) })
+}
 
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    let mut inv = match ext.as_deref() {
-        Some("yml" | "yaml" | "json") => parse_yaml_inventory_with_vault(&content, vault_password)?,
-        _ => parse_inventory_with_vault(&content, vault_password)?,
+/// Load an inventory file from disk (or execute a dynamic inventory script) with a multi-ID `VaultKeyring`.
+pub fn parse_inventory_file_with_keyring(
+    path: &Path,
+    keyring: Option<&VaultKeyring>,
+) -> Result<Inventory, AnsibleError> {
+    let mut inv = if is_executable_inventory_script(path) {
+        execute_dynamic_inventory_script(path)?
+    } else {
+        let content = fs::read_to_string(path)
+            .map_err(|e| AnsibleError::io(path.display().to_string(), e))?;
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("yml" | "yaml") => parse_yaml_inventory_with_keyring(&content, keyring)?,
+            Some("json") => {
+                if let Ok(Value::Object(ref obj)) = serde_json::from_str::<Value>(content.trim()) {
+                    if obj.contains_key("_meta") {
+                        parse_dynamic_inventory_json(&content, None)?
+                    } else {
+                        parse_yaml_inventory_with_keyring(&content, keyring)?
+                    }
+                } else {
+                    parse_yaml_inventory_with_keyring(&content, keyring)?
+                }
+            }
+            _ => parse_inventory_with_keyring(&content, keyring)?,
+        }
     };
 
     if let Some(parent) = path.parent() {
-        load_vars_dir(
-            &parent.join("group_vars"),
-            &mut inv.group_vars,
-            vault_password,
-        )?;
-        load_vars_dir(
-            &parent.join("host_vars"),
-            &mut inv.host_vars,
-            vault_password,
-        )?;
+        load_vars_dir(&parent.join("group_vars"), &mut inv.group_vars, keyring)?;
+        load_vars_dir(&parent.join("host_vars"), &mut inv.host_vars, keyring)?;
         inv.reconcile()?;
     }
 
@@ -1175,7 +1512,7 @@ pub fn parse_inventory_file_with_vault(
 fn load_vars_dir(
     dir: &Path,
     target: &mut BTreeMap<String, BTreeMap<String, Value>>,
-    vault_password: Option<&str>,
+    keyring: Option<&VaultKeyring>,
 ) -> Result<(), AnsibleError> {
     if !dir.is_dir() {
         return Ok(());
@@ -1188,33 +1525,66 @@ fn load_vars_dir(
 
     for entry in entries {
         let p = entry.path();
+        if p.is_dir() {
+            // Support Ansible directory-style `group_vars/<group>/*.yml` & `host_vars/<host>/*.yml`.
+            let Some(entity_name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if entity_name.starts_with('.') {
+                continue;
+            }
+            let mut sub_entries: Vec<_> = fs::read_dir(&p)
+                .map_err(|e| AnsibleError::io(p.display().to_string(), e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
+            sub_entries.sort_by_key(|e| e.file_name());
+            for sub in sub_entries {
+                let sp = sub.path();
+                if sp.is_file() {
+                    load_single_vars_file(&sp, entity_name, target, keyring)?;
+                }
+            }
+            continue;
+        }
         if !p.is_file() {
             continue;
         }
         let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let raw =
-            fs::read_to_string(&p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
-        let decrypted_owned;
-        let yaml_src = if vault::is_vault_encrypted(&raw) {
-            let Some(pw) = vault_password else {
-                return Err(AnsibleError::Vault(format!(
-                    "vars file '{}' is vault-encrypted but no vault password was provided",
-                    p.display()
-                )));
-            };
-            decrypted_owned = vault::decrypt_string(&raw, pw)?;
-            decrypted_owned.as_str()
-        } else {
-            raw.as_str()
-        };
-        let yv: serde_yaml::Value = serde_yaml::from_str(yaml_src)?;
-        let vars = parse_yaml_vars_map(yv, vault_password)?;
-        let dst = target.entry(stem.to_string()).or_default();
-        for (k, v) in vars {
-            dst.insert(k, v);
+        if stem.starts_with('.') {
+            continue;
         }
+        load_single_vars_file(&p, stem, target, keyring)?;
+    }
+    Ok(())
+}
+
+fn load_single_vars_file(
+    p: &Path,
+    entity_name: &str,
+    target: &mut BTreeMap<String, BTreeMap<String, Value>>,
+    keyring: Option<&VaultKeyring>,
+) -> Result<(), AnsibleError> {
+    let raw = fs::read_to_string(p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
+    let decrypted_owned;
+    let yaml_src = if vault::is_vault_encrypted(&raw) {
+        let Some(kr) = keyring.filter(|k| !k.is_empty()) else {
+            return Err(AnsibleError::Vault(format!(
+                "vars file '{}' is vault-encrypted but no vault password was provided",
+                p.display()
+            )));
+        };
+        decrypted_owned = kr.decrypt_string(&raw)?;
+        decrypted_owned.as_str()
+    } else {
+        raw.as_str()
+    };
+    let yv: serde_yaml::Value = serde_yaml::from_str(yaml_src)?;
+    let vars = parse_yaml_vars_map(yv, keyring)?;
+    let dst = target.entry(entity_name.to_string()).or_default();
+    for (k, v) in vars {
+        dst.insert(k, v);
     }
     Ok(())
 }

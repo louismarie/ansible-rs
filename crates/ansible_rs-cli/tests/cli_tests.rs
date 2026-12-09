@@ -360,3 +360,276 @@ fn cli_start_at_task_and_ansible_stdout_callback_json() {
     assert!(rep["host_facts"]["web1"].get("ran_3").is_none());
     assert_eq!(rep["host_facts"]["web1"]["ran_4"], true);
 }
+
+#[test]
+fn cli_inventory_graph_host_and_dynamic_executable_script() {
+    let tmp = TempDir::new().expect("tmp");
+    let script = tmp.path().join("dyn_inv.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+if "--list" in sys.argv:
+    print(json.dumps({
+        "_meta": {
+            "hostvars": {
+                "api01": {"port": 9000, "role": "api"},
+                "db01": {"port": 5432, "role": "db"}
+            }
+        },
+        "api": {"hosts": ["api01"], "vars": {"tier": "app"}},
+        "db": {"hosts": ["db01"]},
+        "prod": {"children": ["api", "db"], "vars": {"env": "prod"}}
+    }))
+"#,
+    )
+    .expect("write dyn script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    // --list
+    let list_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["inventory", "-i"])
+        .arg(&script)
+        .arg("--list")
+        .output()
+        .expect("list");
+    assert!(
+        list_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("json");
+    assert_eq!(list_json["_meta"]["hostvars"]["api01"]["env"], "prod");
+    assert_eq!(list_json["_meta"]["hostvars"]["api01"]["tier"], "app");
+    assert_eq!(list_json["_meta"]["hostvars"]["api01"]["port"], 9000);
+
+    // --graph
+    let graph_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["inventory", "-i"])
+        .arg(&script)
+        .arg("--graph")
+        .output()
+        .expect("graph");
+    assert!(graph_out.status.success());
+    let graph_str = String::from_utf8_lossy(&graph_out.stdout);
+    assert!(graph_str.starts_with("@all:\n  |--@ungrouped:\n  |--@prod:\n"));
+    assert!(graph_str.contains("|--api01"));
+    assert!(graph_str.contains("|--db01"));
+
+    // --host api01
+    let host_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["inventory", "-i"])
+        .arg(&script)
+        .args(["--host", "api01"])
+        .output()
+        .expect("host");
+    assert!(host_out.status.success());
+    let host_json: Value = serde_json::from_slice(&host_out.stdout).expect("host json");
+    assert_eq!(host_json["role"], "api");
+    assert_eq!(host_json["env"], "prod");
+
+    // --host missing must fail with non-zero exit code (matching upstream ansible-inventory)
+    let miss_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["inventory", "-i"])
+        .arg(&script)
+        .args(["--host", "does_not_exist"])
+        .output()
+        .expect("missing host");
+    assert!(!miss_out.status.success());
+}
+
+#[test]
+fn cli_vault_multi_id_rekey_and_inline_group_host_vars_playbook() {
+    let tmp = TempDir::new().expect("tmp");
+    let pw_dev = tmp.path().join("dev.pass");
+    let pw_prod = tmp.path().join("prod.pass");
+    let pw_rot = tmp.path().join("rot.pass");
+    fs::write(&pw_dev, "dev-secret-pw\n").expect("pw1");
+    fs::write(&pw_prod, "prod-secret-pw\n").expect("pw2");
+    fs::write(&pw_rot, "rotated-secret-pw\n").expect("pw3");
+
+    // 1. Encrypt with --vault-id dev@pw_dev -> 1.2 header
+    let sec_file = tmp.path().join("secret.txt");
+    fs::write(&sec_file, "TOKEN_ALPHA_777\n").expect("sec");
+    let enc = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["vault", "encrypt", "--vault-id"])
+        .arg(format!("dev@{}", pw_dev.display()))
+        .arg("--encrypt-vault-id")
+        .arg("dev")
+        .arg(&sec_file)
+        .output()
+        .expect("enc");
+    assert!(
+        enc.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enc.stderr)
+    );
+    let enc_txt = fs::read_to_string(&sec_file).expect("read");
+    assert!(enc_txt.starts_with("$ANSIBLE_VAULT;1.2;AES256;dev\n"));
+
+    // 2. Rekey from dev -> prod using `vault rekey`
+    let rekey = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["vault", "rekey", "--vault-id"])
+        .arg(format!("dev@{}", pw_dev.display()))
+        .arg("--new-vault-id")
+        .arg(format!("rot@{}", pw_rot.display()))
+        .arg(&sec_file)
+        .output()
+        .expect("rekey");
+    assert!(
+        rekey.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rekey.stderr)
+    );
+    let rekeyed_txt = fs::read_to_string(&sec_file).expect("read rekeyed");
+    assert!(rekeyed_txt.starts_with("$ANSIBLE_VAULT;1.2;AES256;rot\n"));
+
+    let view = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["vault", "view", "--vault-id"])
+        .arg(format!("rot@{}", pw_rot.display()))
+        .arg(&sec_file)
+        .output()
+        .expect("view");
+    assert!(view.status.success());
+    assert_eq!(String::from_utf8_lossy(&view.stdout), "TOKEN_ALPHA_777\n");
+
+    // 3. Playbook with inline `!vault |` across group_vars & host_vars using TWO `--vault-id`s!
+    let mut kr = ansible_rs_core::VaultKeyring::new();
+    kr.add("dev", "dev-secret-pw");
+    kr.add("prod", "prod-secret-pw");
+    let enc_group = kr
+        .encrypt_bytes(b"GROUP_SECRET_9001", Some("dev"))
+        .expect("enc g");
+    let enc_host = kr
+        .encrypt_bytes(b"HOST_SECRET_9002", Some("prod"))
+        .expect("enc h");
+    let indent = |s: &str| {
+        s.lines()
+            .map(|l| format!("  {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    fs::create_dir_all(tmp.path().join("group_vars")).expect("gv");
+    fs::create_dir_all(tmp.path().join("host_vars")).expect("hv");
+    fs::write(tmp.path().join("hosts.ini"), "[app]\nlocalhost\n").expect("inv");
+    fs::write(
+        tmp.path().join("group_vars/app.yml"),
+        format!("group_tok: !vault |\n{}\n", indent(&enc_group)),
+    )
+    .expect("gv file");
+    fs::write(
+        tmp.path().join("host_vars/localhost.yml"),
+        format!("host_tok: !vault |\n{}\n", indent(&enc_host)),
+    )
+    .expect("hv file");
+    let pb = tmp.path().join("site.yml");
+    fs::write(
+        &pb,
+        r#"---
+- name: Multi vault id test
+  hosts: app
+  gather_facts: false
+  tasks:
+    - name: Write combined secret
+      copy:
+        content: "{{ group_tok }}:{{ host_tok }}\n"
+        dest: /out/secrets.txt
+        mode: '0600'
+      no_log: true
+"#,
+    )
+    .expect("pb");
+
+    let sandbox = TempDir::new().expect("sandbox");
+    let run = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["playbook", "-i"])
+        .arg(tmp.path().join("hosts.ini"))
+        .arg(&pb)
+        .args(["--vault-id", &format!("dev@{}", pw_dev.display())])
+        .args(["--vault-id", &format!("prod@{}", pw_prod.display())])
+        .args(["--diff", "--json", "--sandbox"])
+        .arg(sandbox.path())
+        .output()
+        .expect("run");
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out_str = String::from_utf8_lossy(&run.stdout);
+    assert!(!out_str.contains("GROUP_SECRET_9001"));
+    assert!(!out_str.contains("HOST_SECRET_9002"));
+    assert_eq!(
+        fs::read_to_string(sandbox.path().join("out/secrets.txt")).expect("read"),
+        "GROUP_SECRET_9001:HOST_SECRET_9002\n"
+    );
+}
+
+#[test]
+fn cli_lint_returns_structured_json_and_deterministic_exit_codes() {
+    let tmp = TempDir::new().expect("tmp");
+    let bad_pb = tmp.path().join("bad.yml");
+    fs::write(
+        &bad_pb,
+        r#"---
+- name: Bad play
+  hosts: all
+  vars:
+    api_key: "hardcoded-live-key"
+  tasks:
+    - name: Bad shell and truthy when
+      shell: ls /tmp
+      when: true
+    - name: Missing mode
+      copy:
+        content: "x"
+        dest: /tmp/x
+"#,
+    )
+    .expect("write bad");
+
+    let bad_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["lint"])
+        .arg(&bad_pb)
+        .output()
+        .expect("lint bad");
+    assert_eq!(bad_out.status.code(), Some(2));
+    let json: Value = serde_json::from_slice(&bad_out.stdout).expect("valid lint json");
+    assert_eq!(json["passed"], false);
+    assert!(json["error_count"].as_u64().unwrap_or(0) >= 1);
+    assert!(json["warning_count"].as_u64().unwrap_or(0) >= 3);
+
+    let good_pb = tmp.path().join("good.yml");
+    fs::write(
+        &good_pb,
+        r#"---
+- name: Clean play
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Safe copy with mode
+      ansible.builtin.copy:
+        content: "ok\n"
+        dest: /tmp/ok
+        mode: '0644'
+      when: run_deploy | default(true) | bool
+"#,
+    )
+    .expect("write good");
+
+    let good_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["lint"])
+        .arg(&good_pb)
+        .output()
+        .expect("lint good");
+    assert_eq!(good_out.status.code(), Some(0));
+    let good_json: Value = serde_json::from_slice(&good_out.stdout).expect("valid json");
+    assert_eq!(good_json["passed"], true);
+    assert_eq!(good_json["error_count"], 0);
+    assert_eq!(good_json["warning_count"], 0);
+}
