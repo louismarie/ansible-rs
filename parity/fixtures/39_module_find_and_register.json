@@ -1,0 +1,23 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["opt/search/sub", "out"],
+  "preseed_files": {
+    "opt/search/app.log": "small log\n",
+    "opt/search/ignore.log": "excluded log\n",
+    "opt/search/notes.txt": "not a log file\n",
+    "opt/search/.hidden.log": "hidden log\n",
+    "opt/search/sub/deep.log": "this is a much larger nested log payload exceeding twenty bytes!\n"
+  },
+  "playbook": "- name: Test find module with glob patterns, excludes, recurse, and size filters\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Find all non-hidden .log files recursively excluding ignore*\n      find:\n        paths: /opt/search\n        patterns: \"*.log\"\n        excludes: \"ignore*\"\n        recurse: true\n      register: log_files\n    - name: Find files larger than 20 bytes recursively\n      find:\n        paths: /opt/search\n        recurse: true\n        size: \"20b\"\n      register: big_files\n    - name: Find subdirectories\n      find:\n        paths: /opt/search\n        file_type: directory\n      register: sub_dirs\n    - name: Assert find counts and metadata\n      assert:\n        that:\n          - log_files.matched == 2\n          - big_files.matched == 1\n          - big_files.files[0].path | basename == 'deep.log'\n          - sub_dirs.matched == 1\n          - sub_dirs.files[0].path | basename == 'sub'\n    - name: Persist sorted basenames summary\n      copy:\n        content: \"logs={{ log_files.matched }} big={{ big_files.files[0].path | basename }} dirs={{ sub_dirs.matched }}\\n\"\n        dest: /out/find_summary.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "out/find_summary.txt": {
+      "exists": true,
+      "content": "logs=2 big=deep.log dirs=1\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

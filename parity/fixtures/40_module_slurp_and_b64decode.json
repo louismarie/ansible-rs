@@ -1,0 +1,19 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["etc/app", "out"],
+  "preseed_files": {
+    "etc/app/token.txt": "secret-payload-v3\nline-two\n"
+  },
+  "playbook": "- name: Test slurp module base64 read and b64decode filter\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Slurp remote token file\n      slurp:\n        src: /etc/app/token.txt\n      register: slurped\n    - name: Decode and verify slurped payload\n      assert:\n        that:\n          - slurped.encoding == 'base64'\n          - (slurped.content | b64decode) == 'secret-payload-v3\\nline-two\\n'\n    - name: Write decoded content to output file\n      copy:\n        content: \"{{ slurped.content | b64decode }}\"\n        dest: /out/decoded.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "out/decoded.txt": {
+      "exists": true,
+      "content": "secret-payload-v3\nline-two\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

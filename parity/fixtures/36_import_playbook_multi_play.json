@@ -1,0 +1,36 @@
+{
+  "inventory": "[web]\nweb01\n[db]\ndb01\n",
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "plays/db_setup.yml": "- name: Configure database tier\n  hosts: db\n  gather_facts: false\n  tasks:\n    - name: Write db config\n      copy:\n        content: \"db_host={{ inventory_hostname }} stage={{ stage_label }}\\n\"\n        dest: /out/db.conf\n        mode: \"0644\"\n",
+    "plays/web_setup.yml": "- name: Configure web tier\n  hosts: web\n  gather_facts: false\n  tasks:\n    - name: Write web config\n      copy:\n        content: \"web_host={{ inventory_hostname }} release={{ release_tag }}\\n\"\n        dest: /out/web.conf\n        mode: \"0644\"\n"
+  },
+  "playbook": "- name: Import DB playbook\n  import_playbook: plays/db_setup.yml\n  vars:\n    stage_label: primary_db\n- name: Import Web playbook\n  import_playbook: plays/web_setup.yml\n  vars:\n    release_tag: v3.0.0\n- name: Final verification play\n  hosts: all\n  gather_facts: false\n  tasks:\n    - name: Write host completion marker\n      copy:\n        content: \"done={{ inventory_hostname }}\\n\"\n        dest: \"/out/done_{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "db01": { "ok": 2, "changed": 2, "failed": 0 },
+    "web01": { "ok": 2, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "out/db.conf": {
+      "exists": true,
+      "content": "db_host=db01 stage=primary_db\n",
+      "mode": "0644"
+    },
+    "out/web.conf": {
+      "exists": true,
+      "content": "web_host=web01 release=v3.0.0\n",
+      "mode": "0644"
+    },
+    "out/done_db01.txt": {
+      "exists": true,
+      "content": "done=db01\n",
+      "mode": "0644"
+    },
+    "out/done_web01.txt": {
+      "exists": true,
+      "content": "done=web01\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

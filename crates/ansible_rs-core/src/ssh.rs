@@ -1,10 +1,12 @@
 use crate::error::AnsibleError;
+use crate::modules::sha256_hex;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -16,7 +18,20 @@ pub struct CommandResult {
     pub stderr: String,
 }
 
-/// Abstract host transport supporting command execution and atomic file transfer.
+/// Metadata returned by `Transport::stat_path`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RemoteStat {
+    pub exists: bool,
+    pub isdir: bool,
+    pub isreg: bool,
+    pub islnk: bool,
+    pub size: u64,
+    pub mode: Option<String>,
+    pub link_target: Option<String>,
+    pub checksum: Option<String>,
+}
+
+/// Abstract host transport supporting command execution, atomic file transfer, and POSIX file ops.
 pub trait Transport: Send + Sync {
     fn exec_command(
         &self,
@@ -25,6 +40,19 @@ pub trait Transport: Send + Sync {
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<CommandResult, AnsibleError>;
+
+    /// Execute a command directly from an argv vector without shell pipe/redirection expansion.
+    fn exec_argv(
+        &self,
+        argv: &[String],
+        chdir: Option<&Path>,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<CommandResult, AnsibleError> {
+        let escaped: Vec<String> = argv.iter().map(|a| shell_escape(a)).collect();
+        let cmd = format!("exec {}", escaped.join(" "));
+        self.exec_command(&cmd, chdir, use_become, become_user)
+    }
 
     fn write_file(
         &self,
@@ -41,6 +69,255 @@ pub trait Transport: Send + Sync {
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<Option<Vec<u8>>, AnsibleError>;
+
+    /// Stat a path on the target host (existence, type, size, octal mode, symlink target, optional sha256).
+    fn stat_path(
+        &self,
+        remote_path: &Path,
+        get_checksum: bool,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<RemoteStat, AnsibleError> {
+        let escaped = shell_escape(&remote_path.display().to_string());
+        let want_sum = if get_checksum { "1" } else { "0" };
+        // Prefer Python3 when available (100% portable across BusyBox/GNU/BSD); fall back to POSIX sh.
+        let py_stat = "\
+import os, sys, stat, hashlib
+p = sys.argv[1]
+cs = sys.argv[2] == '1'
+try:
+    st = os.lstat(p)
+except OSError:
+    print('exists=0')
+    sys.exit(0)
+isdir = stat.S_ISDIR(st.st_mode)
+isreg = stat.S_ISREG(st.st_mode)
+islnk = stat.S_ISLNK(st.st_mode)
+print('exists=1')
+print(f'isdir={int(isdir)}')
+print(f'isreg={int(isreg)}')
+print(f'islnk={int(islnk)}')
+print(f'size={st.st_size}')
+print(f'mode={stat.S_IMODE(st.st_mode):04o}')
+if islnk:
+    print(f'link_target={os.readlink(p)}')
+if isreg and cs:
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        for b in iter(lambda: f.read(65536), b''):
+            h.update(b)
+    print(f'checksum={h.hexdigest()}')
+";
+        let escaped_py = shell_escape(py_stat);
+        let script = format!(
+            "P={escaped}; CS={want_sum}; \
+if command -v python3 >/dev/null 2>&1; then \
+  python3 -c {escaped_py} \"$P\" \"$CS\"; \
+else \
+  if [ ! -e \"$P\" ] && [ ! -L \"$P\" ]; then echo exists=0; exit 0; fi; \
+  echo exists=1; \
+  if [ -L \"$P\" ]; then echo islnk=1; echo isdir=0; echo isreg=0; echo \"link_target=$(readlink \"$P\")\"; \
+  elif [ -d \"$P\" ]; then echo islnk=0; echo isdir=1; echo isreg=0; \
+  elif [ -f \"$P\" ]; then echo islnk=0; echo isdir=0; echo isreg=1; \
+    echo \"size=$(wc -c < \"$P\" | tr -d ' ')\"; \
+    if [ \"$CS\" = \"1\" ]; then echo \"checksum=$(sha256sum \"$P\" | awk '{{print $1}}')\"; fi; \
+  else echo islnk=0; echo isdir=0; echo isreg=0; fi; \
+  M=$(stat -c '%a' \"$P\" 2>/dev/null || echo 644); \
+  printf 'mode=%04d\\n' \"$M\"; \
+fi"
+        );
+        let res = self.exec_command(&script, None, use_become, become_user)?;
+        if res.rc != 0 {
+            return Err(AnsibleError::Ssh(format!(
+                "remote stat on '{}' failed (rc={}): {}",
+                remote_path.display(),
+                res.rc,
+                res.stderr.trim()
+            )));
+        }
+        Ok(parse_remote_stat_output(&res.stdout))
+    }
+
+    fn path_exists(
+        &self,
+        remote_path: &Path,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<bool, AnsibleError> {
+        let escaped = shell_escape(&remote_path.display().to_string());
+        let cmd = format!("if [ -e {escaped} ] || [ -L {escaped} ]; then exit 0; else exit 1; fi");
+        let res = self.exec_command(&cmd, None, use_become, become_user)?;
+        Ok(res.rc == 0)
+    }
+
+    fn set_mode(
+        &self,
+        remote_path: &Path,
+        mode: u32,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<(), AnsibleError> {
+        let escaped = shell_escape(&remote_path.display().to_string());
+        let cmd = format!("chmod {:04o} {escaped}", mode & 0o7777);
+        let res = self.exec_command(&cmd, None, use_become, become_user)?;
+        if res.rc != 0 {
+            return Err(AnsibleError::Ssh(format!(
+                "remote chmod on '{}' failed (rc={}): {}",
+                remote_path.display(),
+                res.rc,
+                res.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    fn mkdir_all(
+        &self,
+        remote_path: &Path,
+        mode: Option<u32>,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<(), AnsibleError> {
+        let escaped = shell_escape(&remote_path.display().to_string());
+        let cmd = match mode {
+            Some(m) => {
+                // Apply `mode` to every newly created intermediate directory (matching Ansible `file`).
+                let py_mkdir = "\
+import os, sys
+p = sys.argv[1]
+m = int(sys.argv[2], 8)
+to_mk = []
+cur = p
+while cur and cur != '/' and not os.path.exists(cur):
+    to_mk.append(cur)
+    nxt = os.path.dirname(cur)
+    if nxt == cur:
+        break
+    cur = nxt
+os.makedirs(p, exist_ok=True)
+for d in reversed(to_mk):
+    os.chmod(d, m)
+";
+                let escaped_py = shell_escape(py_mkdir);
+                format!(
+                    "if command -v python3 >/dev/null 2>&1; then \
+python3 -c {escaped_py} {escaped} {:04o}; \
+else mkdir -p {escaped} && chmod {:04o} {escaped}; fi",
+                    m & 0o7777,
+                    m & 0o7777
+                )
+            }
+            None => format!("mkdir -p {escaped}"),
+        };
+        let res = self.exec_command(&cmd, None, use_become, become_user)?;
+        if res.rc != 0 {
+            return Err(AnsibleError::Ssh(format!(
+                "remote mkdir '{}' failed (rc={}): {}",
+                remote_path.display(),
+                res.rc,
+                res.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    fn remove_path(
+        &self,
+        remote_path: &Path,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<(), AnsibleError> {
+        let escaped = shell_escape(&remote_path.display().to_string());
+        let cmd = format!("rm -rf {escaped}");
+        let res = self.exec_command(&cmd, None, use_become, become_user)?;
+        if res.rc != 0 {
+            return Err(AnsibleError::Ssh(format!(
+                "remote rm '{}' failed (rc={}): {}",
+                remote_path.display(),
+                res.rc,
+                res.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    fn symlink(
+        &self,
+        src: &Path,
+        dst: &Path,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<(), AnsibleError> {
+        let escaped_src = shell_escape(&src.display().to_string());
+        let escaped_dst = shell_escape(&dst.display().to_string());
+        let parent_cmd = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| format!("mkdir -p {} && ", shell_escape(&p.display().to_string())))
+            .unwrap_or_default();
+        let cmd = format!("{parent_cmd}ln -sfn {escaped_src} {escaped_dst}");
+        let res = self.exec_command(&cmd, None, use_become, become_user)?;
+        if res.rc != 0 {
+            return Err(AnsibleError::Ssh(format!(
+                "remote symlink '{}' -> '{}' failed (rc={}): {}",
+                dst.display(),
+                src.display(),
+                res.rc,
+                res.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    fn touch(
+        &self,
+        remote_path: &Path,
+        mode: Option<u32>,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<(), AnsibleError> {
+        let escaped = shell_escape(&remote_path.display().to_string());
+        let parent_cmd = remote_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| format!("mkdir -p {} && ", shell_escape(&p.display().to_string())))
+            .unwrap_or_default();
+        let chmod_cmd = mode
+            .map(|m| format!(" && chmod {:04o} {escaped}", m & 0o7777))
+            .unwrap_or_default();
+        let cmd = format!("{parent_cmd}touch {escaped}{chmod_cmd}");
+        let res = self.exec_command(&cmd, None, use_become, become_user)?;
+        if res.rc != 0 {
+            return Err(AnsibleError::Ssh(format!(
+                "remote touch '{}' failed (rc={}): {}",
+                remote_path.display(),
+                res.rc,
+                res.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn parse_remote_stat_output(stdout: &str) -> RemoteStat {
+    let mut st = RemoteStat::default();
+    for line in stdout.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "exists" => st.exists = v.trim() == "1",
+            "isdir" => st.isdir = v.trim() == "1",
+            "isreg" => st.isreg = v.trim() == "1",
+            "islnk" => st.islnk = v.trim() == "1",
+            "size" => st.size = v.trim().parse().unwrap_or(0),
+            "mode" => st.mode = Some(v.trim().to_string()),
+            "link_target" => st.link_target = Some(v.to_string()),
+            "checksum" => st.checksum = Some(v.trim().to_string()),
+            _ => {}
+        }
+    }
+    st
 }
 
 /// Local execution transport (uses local filesystem and `sh -c`).
@@ -137,7 +414,8 @@ pub struct SshConfig {
 
 impl SshConfig {
     /// Build an `SshConfig` from Ansible host variables (`ansible_host`, `ansible_port`,
-    /// `ansible_user`, `ansible_ssh_private_key_file`, `ansible_ssh_common_args`).
+    /// `ansible_user`, `ansible_ssh_private_key_file`, `ansible_ssh_common_args`,
+    /// `ansible_ssh_extra_args`).
     pub fn from_host_vars(
         inventory_hostname: &str,
         vars: &BTreeMap<String, Value>,
@@ -145,11 +423,13 @@ impl SshConfig {
     ) -> Self {
         let host = vars
             .get("ansible_host")
+            .or_else(|| vars.get("ansible_ssh_host"))
             .and_then(|v| v.as_str())
             .unwrap_or(inventory_hostname)
             .to_string();
         let port = vars
             .get("ansible_port")
+            .or_else(|| vars.get("ansible_ssh_port"))
             .and_then(|v| {
                 v.as_u64()
                     .and_then(|n| u16::try_from(n).ok())
@@ -158,24 +438,27 @@ impl SshConfig {
             .unwrap_or(22);
         let user = vars
             .get("ansible_user")
+            .or_else(|| vars.get("ansible_ssh_user"))
             .and_then(|v| v.as_str())
             .map(String::from);
         let private_key = vars
             .get("ansible_ssh_private_key_file")
+            .or_else(|| vars.get("ansible_private_key_file"))
             .and_then(|v| v.as_str())
             .map(PathBuf::from);
-        let extra_args = vars
-            .get("ansible_ssh_common_args")
-            .and_then(|v| v.as_str())
-            .map(|s| s.split_whitespace().map(String::from).collect())
-            .unwrap_or_default();
+        let mut extra_args: Vec<String> = Vec::new();
+        for key in ["ansible_ssh_common_args", "ansible_ssh_extra_args"] {
+            if let Some(s) = vars.get(key).and_then(|v| v.as_str()) {
+                extra_args.extend(s.split_whitespace().map(String::from));
+            }
+        }
 
         Self {
             host,
             port,
             user,
             private_key,
-            control_path: control_dir.join("ansible-rs-cp-%C"),
+            control_path: control_dir.join("cp-%C"),
             control_persist_secs: 60,
             connect_timeout_secs: 10,
             strict_host_key_checking: "accept-new".to_string(),
@@ -184,8 +467,13 @@ impl SshConfig {
     }
 
     /// Build deterministic OpenSSH CLI arguments for ControlMaster multiplexed execution.
+    /// Places `extra_args` before default `-o` options because OpenSSH uses the first matching value.
     pub fn build_ssh_args(&self, remote_cmd: &str) -> Vec<String> {
-        let mut args = vec![
+        let mut args = Vec::new();
+        for extra in &self.extra_args {
+            args.push(extra.clone());
+        }
+        args.extend([
             "-o".to_string(),
             "BatchMode=yes".to_string(),
             "-o".to_string(),
@@ -200,13 +488,10 @@ impl SshConfig {
             format!("ControlPath={}", self.control_path.display()),
             "-p".to_string(),
             self.port.to_string(),
-        ];
+        ]);
         if let Some(key) = &self.private_key {
             args.push("-i".to_string());
             args.push(key.display().to_string());
-        }
-        for extra in &self.extra_args {
-            args.push(extra.clone());
         }
         let target = match &self.user {
             Some(u) => format!("{u}@{}", self.host),
@@ -219,14 +504,18 @@ impl SshConfig {
 
     /// Build SFTP batch arguments using the same ControlMaster socket.
     pub fn build_sftp_args(&self) -> Vec<String> {
-        let mut args = vec![
+        let mut args = Vec::new();
+        for extra in &self.extra_args {
+            args.push(extra.clone());
+        }
+        args.extend([
             "-o".to_string(),
             "BatchMode=yes".to_string(),
             "-o".to_string(),
             format!("ControlPath={}", self.control_path.display()),
             "-P".to_string(),
             self.port.to_string(),
-        ];
+        ]);
         if let Some(key) = &self.private_key {
             args.push("-i".to_string());
             args.push(key.display().to_string());
@@ -240,7 +529,7 @@ impl SshConfig {
     }
 }
 
-/// Real OpenSSH ControlMaster multiplexed transport with `become`/`sudo` and atomic base64 transfer.
+/// Real OpenSSH ControlMaster multiplexed transport with `become`/`sudo` and atomic stdin-piped base64 transfer.
 #[derive(Debug, Clone)]
 pub struct SshTransport {
     pub config: SshConfig,
@@ -277,7 +566,7 @@ impl SshTransport {
         }
     }
 
-    /// Build an atomic base64 file write command suitable for remote SSH execution.
+    /// Build an atomic inline base64 file write command suitable for remote SSH execution.
     pub fn build_base64_write_command(
         remote_path: &Path,
         content: &[u8],
@@ -299,6 +588,66 @@ impl SshTransport {
         )
     }
 
+    /// Build an atomic stdin-piped base64 write command (handles arbitrarily large payloads without ARG_MAX limits).
+    pub fn build_stdin_write_command(remote_path: &Path, mode: Option<u32>) -> String {
+        let escaped_path = shell_escape(&remote_path.display().to_string());
+        let parent_cmd = remote_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| format!("mkdir -p {} && ", shell_escape(&p.display().to_string())))
+            .unwrap_or_default();
+        let chmod_cmd = mode
+            .map(|m| format!(" && chmod {:04o} {escaped_path}", m & 0o7777))
+            .unwrap_or_default();
+        format!(
+            "{parent_cmd}base64 -d > {escaped_path}.ansible_rs_tmp && mv -f {escaped_path}.ansible_rs_tmp {escaped_path}{chmod_cmd}"
+        )
+    }
+
+    /// Execute a command over SSH while streaming `stdin_bytes` to remote stdin.
+    pub fn exec_command_with_stdin(
+        &self,
+        cmd: &str,
+        stdin_bytes: &[u8],
+        chdir: Option<&Path>,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<CommandResult, AnsibleError> {
+        let wrapped = Self::wrap_remote_command(cmd, chdir, use_become, become_user);
+        let args = self.config.build_ssh_args(&wrapped);
+        let mut child = Command::new(&self.ssh_binary)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                AnsibleError::Ssh(format!(
+                    "failed to spawn '{}' for host '{}': {e}",
+                    self.ssh_binary, self.config.host
+                ))
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_bytes).map_err(|e| {
+                AnsibleError::Ssh(format!(
+                    "failed writing stdin to '{}' for host '{}': {e}",
+                    self.ssh_binary, self.config.host
+                ))
+            })?;
+        }
+        let out = child.wait_with_output().map_err(|e| {
+            AnsibleError::Ssh(format!(
+                "failed waiting for '{}' on host '{}': {e}",
+                self.ssh_binary, self.config.host
+            ))
+        })?;
+        Ok(CommandResult {
+            rc: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+
     /// Close an active ControlMaster socket cleanly (best-effort).
     pub fn close_master(&self) {
         let target = match &self.config.user {
@@ -311,6 +660,8 @@ impl SshTransport {
                 "exit",
                 "-o",
                 &format!("ControlPath={}", self.config.control_path.display()),
+                "-p",
+                &self.config.port.to_string(),
                 &target,
             ])
             .stdout(Stdio::null())
@@ -331,6 +682,7 @@ impl Transport for SshTransport {
         let args = self.config.build_ssh_args(&wrapped);
         let out = Command::new(&self.ssh_binary)
             .args(&args)
+            .stdin(Stdio::null())
             .output()
             .map_err(|e| {
                 AnsibleError::Ssh(format!(
@@ -353,8 +705,10 @@ impl Transport for SshTransport {
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
-        let script = Self::build_base64_write_command(remote_path, content, mode);
-        let res = self.exec_command(&script, None, use_become, become_user)?;
+        let b64 = BASE64_STD.encode(content);
+        let script = Self::build_stdin_write_command(remote_path, mode);
+        let res =
+            self.exec_command_with_stdin(&script, b64.as_bytes(), None, use_become, become_user)?;
         if res.rc != 0 {
             return Err(AnsibleError::Ssh(format!(
                 "remote write to '{}' failed (rc={}): {}",
@@ -409,10 +763,13 @@ pub fn shell_escape(s: &str) -> String {
     out
 }
 
-/// In-memory mock SSH transport for deterministic unit testing without a live SSH daemon.
+/// In-memory mock SSH transport for deterministic unit & offline parity testing without a live SSH daemon.
 #[derive(Debug, Default)]
 pub struct MockSshTransport {
     pub files: std::sync::Mutex<BTreeMap<PathBuf, Vec<u8>>>,
+    pub dirs: std::sync::Mutex<BTreeSet<PathBuf>>,
+    pub symlinks: std::sync::Mutex<BTreeMap<PathBuf, PathBuf>>,
+    pub modes: std::sync::Mutex<BTreeMap<PathBuf, u32>>,
     pub recorded_commands: std::sync::Mutex<Vec<String>>,
 }
 
@@ -427,6 +784,33 @@ impl MockSshTransport {
             .map(|g| g.clone())
             .unwrap_or_default()
     }
+
+    pub fn file_contents(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        self.files.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn file_modes(&self) -> BTreeMap<PathBuf, u32> {
+        self.modes.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn record(&self, cmd: String) {
+        if let Ok(mut log) = self.recorded_commands.lock() {
+            log.push(cmd);
+        }
+    }
+
+    fn record_ancestors(&self, path: &Path) {
+        if let Ok(mut dirs) = self.dirs.lock() {
+            let mut cur = path.parent();
+            while let Some(p) = cur {
+                if p.as_os_str().is_empty() || p == Path::new("/") {
+                    break;
+                }
+                dirs.insert(p.to_path_buf());
+                cur = p.parent();
+            }
+        }
+    }
 }
 
 impl Transport for MockSshTransport {
@@ -438,12 +822,58 @@ impl Transport for MockSshTransport {
         become_user: Option<&str>,
     ) -> Result<CommandResult, AnsibleError> {
         let wrapped = SshTransport::wrap_remote_command(cmd, chdir, use_become, become_user);
-        if let Ok(mut log) = self.recorded_commands.lock() {
-            log.push(wrapped);
-        }
+        self.record(wrapped);
+        // Simulate simple `echo <text> > <path>` and `echo <text>` deterministically for mock SSH tests.
+        let trimmed = cmd.trim();
+        let stdout = if let Some((lhs, rhs)) = trimmed.split_once('>') {
+            let dest = rhs.trim().trim_matches('\'').trim_matches('"');
+            let body = lhs
+                .trim()
+                .strip_prefix("echo ")
+                .map(|s| format!("{}\n", s.trim().trim_matches('\'').trim_matches('"')))
+                .unwrap_or_default();
+            if !dest.is_empty() {
+                let p = PathBuf::from(dest);
+                self.record_ancestors(&p);
+                if let Ok(mut files) = self.files.lock() {
+                    files.insert(p.clone(), body.into_bytes());
+                }
+                if let Ok(mut modes) = self.modes.lock() {
+                    modes.entry(p).or_insert(0o644);
+                }
+            }
+            String::new()
+        } else if let Some(rest) = trimmed.strip_prefix("echo ") {
+            format!("{}\n", rest.trim_matches('\'').trim_matches('"'))
+        } else {
+            format!("mock-ssh: {cmd}\n")
+        };
         Ok(CommandResult {
             rc: 0,
-            stdout: format!("mock-ssh: {cmd}\n"),
+            stdout,
+            stderr: String::new(),
+        })
+    }
+
+    fn exec_argv(
+        &self,
+        argv: &[String],
+        chdir: Option<&Path>,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<CommandResult, AnsibleError> {
+        let escaped: Vec<String> = argv.iter().map(|a| shell_escape(a)).collect();
+        let cmd = format!("exec {}", escaped.join(" "));
+        let wrapped = SshTransport::wrap_remote_command(&cmd, chdir, use_become, become_user);
+        self.record(wrapped);
+        let stdout = if argv.first().map(String::as_str) == Some("echo") {
+            format!("{}\n", argv.get(1..).unwrap_or(&[]).join(" "))
+        } else {
+            format!("mock-ssh-argv: {}\n", argv.join(" "))
+        };
+        Ok(CommandResult {
+            rc: 0,
+            stdout,
             stderr: String::new(),
         })
     }
@@ -458,11 +888,13 @@ impl Transport for MockSshTransport {
     ) -> Result<(), AnsibleError> {
         let cmd = SshTransport::build_base64_write_command(remote_path, content, mode);
         let wrapped = SshTransport::wrap_remote_command(&cmd, None, use_become, become_user);
-        if let Ok(mut log) = self.recorded_commands.lock() {
-            log.push(wrapped);
-        }
+        self.record(wrapped);
+        self.record_ancestors(remote_path);
         if let Ok(mut files) = self.files.lock() {
             files.insert(remote_path.to_path_buf(), content.to_vec());
+        }
+        if let Ok(mut modes) = self.modes.lock() {
+            modes.insert(remote_path.to_path_buf(), mode.unwrap_or(0o644) & 0o7777);
         }
         Ok(())
     }
@@ -479,5 +911,233 @@ impl Transport for MockSshTransport {
             .map(|files| files.get(remote_path).cloned())
             .unwrap_or(None);
         Ok(res)
+    }
+
+    fn stat_path(
+        &self,
+        remote_path: &Path,
+        get_checksum: bool,
+        _use_become: bool,
+        _become_user: Option<&str>,
+    ) -> Result<RemoteStat, AnsibleError> {
+        let mode_val = self
+            .modes
+            .lock()
+            .ok()
+            .and_then(|m| m.get(remote_path).copied());
+        if let Ok(symlinks) = self.symlinks.lock() {
+            if let Some(target) = symlinks.get(remote_path) {
+                return Ok(RemoteStat {
+                    exists: true,
+                    isdir: false,
+                    isreg: false,
+                    islnk: true,
+                    size: target.display().to_string().len() as u64,
+                    mode: Some(format!("{:04o}", mode_val.unwrap_or(0o777))),
+                    link_target: Some(target.display().to_string()),
+                    checksum: None,
+                });
+            }
+        }
+        if let Ok(files) = self.files.lock() {
+            if let Some(bytes) = files.get(remote_path) {
+                return Ok(RemoteStat {
+                    exists: true,
+                    isdir: false,
+                    isreg: true,
+                    islnk: false,
+                    size: bytes.len() as u64,
+                    mode: Some(format!("{:04o}", mode_val.unwrap_or(0o644))),
+                    link_target: None,
+                    checksum: if get_checksum {
+                        Some(sha256_hex(bytes))
+                    } else {
+                        None
+                    },
+                });
+            }
+        }
+        if let Ok(dirs) = self.dirs.lock() {
+            if dirs.contains(remote_path) {
+                return Ok(RemoteStat {
+                    exists: true,
+                    isdir: true,
+                    isreg: false,
+                    islnk: false,
+                    size: 0,
+                    mode: Some(format!("{:04o}", mode_val.unwrap_or(0o755))),
+                    link_target: None,
+                    checksum: None,
+                });
+            }
+        }
+        Ok(RemoteStat::default())
+    }
+
+    fn path_exists(
+        &self,
+        remote_path: &Path,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<bool, AnsibleError> {
+        Ok(self
+            .stat_path(remote_path, false, use_become, become_user)?
+            .exists)
+    }
+
+    fn set_mode(
+        &self,
+        remote_path: &Path,
+        mode: u32,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<(), AnsibleError> {
+        let cmd = format!(
+            "chmod {:04o} {}",
+            mode & 0o7777,
+            shell_escape(&remote_path.display().to_string())
+        );
+        self.record(SshTransport::wrap_remote_command(
+            &cmd,
+            None,
+            use_become,
+            become_user,
+        ));
+        if let Ok(mut modes) = self.modes.lock() {
+            modes.insert(remote_path.to_path_buf(), mode & 0o7777);
+        }
+        Ok(())
+    }
+
+    fn mkdir_all(
+        &self,
+        remote_path: &Path,
+        mode: Option<u32>,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<(), AnsibleError> {
+        let cmd = format!(
+            "mkdir -p {}",
+            shell_escape(&remote_path.display().to_string())
+        );
+        self.record(SshTransport::wrap_remote_command(
+            &cmd,
+            None,
+            use_become,
+            become_user,
+        ));
+        let mut to_create = Vec::new();
+        {
+            let dirs_guard = self.dirs.lock();
+            if let Ok(dirs) = dirs_guard {
+                let mut cur = Some(remote_path);
+                while let Some(p) = cur {
+                    if p.as_os_str().is_empty() || p == Path::new("/") {
+                        break;
+                    }
+                    if !dirs.contains(p) {
+                        to_create.push(p.to_path_buf());
+                    }
+                    cur = p.parent();
+                }
+            }
+        }
+        if let Ok(mut dirs) = self.dirs.lock() {
+            for d in &to_create {
+                dirs.insert(d.clone());
+            }
+        }
+        if let Ok(mut modes) = self.modes.lock() {
+            let m = mode.unwrap_or(0o755) & 0o7777;
+            for d in &to_create {
+                modes.insert(d.clone(), m);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_path(
+        &self,
+        remote_path: &Path,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<(), AnsibleError> {
+        let cmd = format!(
+            "rm -rf {}",
+            shell_escape(&remote_path.display().to_string())
+        );
+        self.record(SshTransport::wrap_remote_command(
+            &cmd,
+            None,
+            use_become,
+            become_user,
+        ));
+        if let Ok(mut files) = self.files.lock() {
+            files.retain(|k, _| k != remote_path && !k.starts_with(remote_path));
+        }
+        if let Ok(mut dirs) = self.dirs.lock() {
+            dirs.retain(|k| k != remote_path && !k.starts_with(remote_path));
+        }
+        if let Ok(mut symlinks) = self.symlinks.lock() {
+            symlinks.retain(|k, _| k != remote_path && !k.starts_with(remote_path));
+        }
+        if let Ok(mut modes) = self.modes.lock() {
+            modes.retain(|k, _| k != remote_path && !k.starts_with(remote_path));
+        }
+        Ok(())
+    }
+
+    fn symlink(
+        &self,
+        src: &Path,
+        dst: &Path,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<(), AnsibleError> {
+        let cmd = format!(
+            "ln -sfn {} {}",
+            shell_escape(&src.display().to_string()),
+            shell_escape(&dst.display().to_string())
+        );
+        self.record(SshTransport::wrap_remote_command(
+            &cmd,
+            None,
+            use_become,
+            become_user,
+        ));
+        self.record_ancestors(dst);
+        if let Ok(mut files) = self.files.lock() {
+            files.remove(dst);
+        }
+        if let Ok(mut symlinks) = self.symlinks.lock() {
+            symlinks.insert(dst.to_path_buf(), src.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn touch(
+        &self,
+        remote_path: &Path,
+        mode: Option<u32>,
+        use_become: bool,
+        become_user: Option<&str>,
+    ) -> Result<(), AnsibleError> {
+        let cmd = format!("touch {}", shell_escape(&remote_path.display().to_string()));
+        self.record(SshTransport::wrap_remote_command(
+            &cmd,
+            None,
+            use_become,
+            become_user,
+        ));
+        self.record_ancestors(remote_path);
+        if let Ok(mut files) = self.files.lock() {
+            files.entry(remote_path.to_path_buf()).or_default();
+        }
+        if let Some(m) = mode {
+            if let Ok(mut modes) = self.modes.lock() {
+                modes.insert(remote_path.to_path_buf(), m & 0o7777);
+            }
+        }
+        Ok(())
     }
 }

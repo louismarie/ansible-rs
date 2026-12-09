@@ -182,6 +182,96 @@
       "category": "scale",
       "description": "500-host x 50-task fleet planning benchmark (25,000 task-host evaluations) with --forks 8 vs Python ansible-playbook",
       "fixture": "fixtures/30_fleet_500_hosts_50_tasks_scale.json"
+    },
+    {
+      "id": "31_lookup_env_file_template",
+      "category": "templates",
+      "description": "Jinja2 lookup() and query() plugins: env (with default), file, template, lines, and first_found",
+      "fixture": "fixtures/31_lookup_env_file_template.json"
+    },
+    {
+      "id": "32_delegate_to_and_run_once",
+      "category": "playbook",
+      "description": "Task delegation (delegate_to: localhost) and run_once: true fact/register propagation across fleet hosts",
+      "fixture": "fixtures/32_delegate_to_and_run_once.json"
+    },
+    {
+      "id": "33_until_retries_polling",
+      "category": "playbook",
+      "description": "Polling retry loop (until/retries/delay) with registered attempts tracking and convergence assertions",
+      "fixture": "fixtures/33_until_retries_polling.json"
+    },
+    {
+      "id": "34_loop_control_and_ansible_loop",
+      "category": "playbook",
+      "description": "loop_control (loop_var, index_var, label, extended: true) with ansible_loop index/first/last/previtem/nextitem",
+      "fixture": "fixtures/34_loop_control_and_ansible_loop.json"
+    },
+    {
+      "id": "35_vars_files_and_encrypted_vault_vars",
+      "category": "vault",
+      "description": "Play-level vars_files with fallback list, inline !vault secret, and full-file AES-256 encrypted vault YAML",
+      "fixture": "fixtures/35_vars_files_and_encrypted_vault_vars.json"
+    },
+    {
+      "id": "36_import_playbook_multi_play",
+      "category": "includes",
+      "description": "Multi-playbook orchestration via import_playbook with passed vars across multiple host groups",
+      "fixture": "fixtures/36_import_playbook_multi_play.json"
+    },
+    {
+      "id": "37_changed_and_failed_when_expressions",
+      "category": "playbook",
+      "description": "Full changed_when and failed_when Jinja2 boolean expressions and ANDed condition lists",
+      "fixture": "fixtures/37_changed_and_failed_when_expressions.json"
+    },
+    {
+      "id": "38_module_shell_vs_command",
+      "category": "modules",
+      "description": "POSIX shell pipes/redirections/creates vs command strict argv-only execution without shell expansion",
+      "fixture": "fixtures/38_module_shell_vs_command.json"
+    },
+    {
+      "id": "39_module_find_and_register",
+      "category": "modules",
+      "description": "find module recursive glob/excludes/size/file_type search returning sorted registered files list",
+      "fixture": "fixtures/39_module_find_and_register.json"
+    },
+    {
+      "id": "40_module_slurp_and_b64decode",
+      "category": "modules",
+      "description": "slurp module base64 remote file read combined with Jinja2 b64decode filter and idempotent write",
+      "fixture": "fixtures/40_module_slurp_and_b64decode.json"
+    },
+    {
+      "id": "41_module_fetch_and_unarchive",
+      "category": "modules",
+      "description": "fetch module file pull (flat=true) and unarchive tar.gz extraction with full content idempotency",
+      "fixture": "fixtures/41_module_fetch_and_unarchive.json"
+    },
+    {
+      "id": "42_module_get_url_checksum_idempotent",
+      "category": "modules",
+      "description": "get_url module HTTP download with sha256 checksum verification, mismatch rejection, and idempotency",
+      "fixture": "fixtures/42_module_get_url_checksum_idempotent.json"
+    },
+    {
+      "id": "43_nested_role_dependencies_meta",
+      "category": "roles",
+      "description": "Nested role dependencies via roles/*/meta/main.yml with depth-first execution and allow_duplicates deduplication",
+      "fixture": "fixtures/43_nested_role_dependencies_meta.json"
+    },
+    {
+      "id": "44_live_ssh_container_multi_task",
+      "category": "ssh",
+      "description": "End-to-end SSH multi-module execution (file, copy, template, lineinfile, blockinfile, stat, command, shell, fetch, become) against live Docker OpenSSH container (mocked offline)",
+      "fixture": "fixtures/44_live_ssh_container_multi_task.json"
+    },
+    {
+      "id": "45_stress_1000_hosts_template_fleet",
+      "category": "scale",
+      "description": "1,000-host multi-tier fleet inventory + Jinja2 template/filter evaluation benchmark vs Python ansible-core",
+      "fixture": "fixtures/45_stress_1000_hosts_template_fleet.json"
     }
   ]
 }

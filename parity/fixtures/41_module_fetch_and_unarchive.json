@@ -1,0 +1,32 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["etc", "opt/extracted", "out/fetched"],
+  "preseed_files": {
+    "etc/source.cfg": "fetched-data=42\n"
+  },
+  "preseed_archives": {
+    "files/bundle.tar.gz": {
+      "bundle/config.ini": "[core]\nversion=3\n",
+      "bundle/readme.txt": "extracted-from-tar-gz\n"
+    }
+  },
+  "playbook": "- name: Test fetch and unarchive modules with idempotency\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Fetch remote file with flat=true\n      fetch:\n        src: /etc/source.cfg\n        dest: /out/fetched/source.cfg\n        flat: true\n      register: fetch_res\n    - name: Extract tar.gz archive into target directory\n      unarchive:\n        src: bundle.tar.gz\n        dest: /opt/extracted\n        list_files: true\n      register: unarch_res\n    - name: Verify fetched and extracted files exist\n      stat:\n        path: /opt/extracted/bundle/config.ini\n      register: cfg_stat\n    - name: Assert fetch and unarchive succeeded\n      assert:\n        that:\n          - fetch_res.dest is defined\n          - cfg_stat.stat.exists\n          - cfg_stat.stat.isreg\n",
+  "expected_recap": {
+    "localhost": { "ok": 4, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "out/fetched/source.cfg": {
+      "exists": true,
+      "content": "fetched-data=42\n"
+    },
+    "opt/extracted/bundle/config.ini": {
+      "exists": true,
+      "content": "[core]\nversion=3\n"
+    },
+    "opt/extracted/bundle/readme.txt": {
+      "exists": true,
+      "content": "extracted-from-tar-gz\n"
+    }
+  },
+  "verify_idempotent": true
+}

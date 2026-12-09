@@ -1,0 +1,26 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "mock_http_routes": {
+    "/downloads/release.txt": {
+      "status": 200,
+      "content_type": "text/plain",
+      "body": "ansible-rs-release-v0.3.0\n"
+    }
+  },
+  "playbook": "- name: Test get_url module with sha256 checksum verification and idempotency\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Download release artifact with valid sha256 checksum\n      get_url:\n        url: \"{{ mock_http_url }}/downloads/release.txt\"\n        dest: /out/release.txt\n        checksum: \"sha256:c5aeb67f711f69ec958e09dc837f53b537964d1aefeb58e3878665607e686693\"\n        mode: \"0644\"\n      register: dl_ok\n    - name: Reject mismatched checksum inside block/rescue\n      block:\n        - name: Attempt download with bad sha256\n          get_url:\n            url: \"{{ mock_http_url }}/downloads/release.txt\"\n            dest: /out/should_not_exist.txt\n            checksum: \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n      rescue:\n        - name: Record checksum rejection\n          set_fact:\n            bad_checksum_rejected: true\n    - name: Assert download and checksum guard\n      assert:\n        that:\n          - dl_ok.dest is defined\n          - bad_checksum_rejected == true\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 1, "failed": 0, "rescued": 1 }
+  },
+  "expected_files": {
+    "out/release.txt": {
+      "exists": true,
+      "content": "ansible-rs-release-v0.3.0\n",
+      "mode": "0644"
+    },
+    "out/should_not_exist.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": true
+}

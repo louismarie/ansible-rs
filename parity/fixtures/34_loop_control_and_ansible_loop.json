@@ -1,0 +1,26 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Test loop_control with loop_var, index_var, label, and extended ansible_loop\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Render per-service metadata files\n      copy:\n        content: \"idx={{ idx }} name={{ svc.name }} port={{ svc.port }} index={{ ansible_loop.index }} index0={{ ansible_loop.index0 }} first={{ 'yes' if ansible_loop.first else 'no' }} last={{ 'yes' if ansible_loop.last else 'no' }} len={{ ansible_loop.length }} prev={{ ansible_loop.previtem.name | default('NONE') }} next={{ ansible_loop.nextitem.name | default('NONE') }}\\n\"\n        dest: \"/out/{{ idx }}_{{ svc.name }}.txt\"\n        mode: \"0644\"\n      loop:\n        - { name: api, port: 8001 }\n        - { name: worker, port: 8002 }\n        - { name: cron, port: 8003 }\n      loop_control:\n        loop_var: svc\n        index_var: idx\n        label: \"service-{{ svc.name }}\"\n        extended: true\n      register: loop_out\n    - name: Assert loop results\n      assert:\n        that:\n          - loop_out.results | length == 3\n          - loop_out.results[0].svc.name == 'api'\n          - loop_out.results[2].svc.port == 8003\n",
+  "expected_recap": {
+    "localhost": { "ok": 2, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "out/0_api.txt": {
+      "exists": true,
+      "content": "idx=0 name=api port=8001 index=1 index0=0 first=yes last=no len=3 prev=NONE next=worker\n",
+      "mode": "0644"
+    },
+    "out/1_worker.txt": {
+      "exists": true,
+      "content": "idx=1 name=worker port=8002 index=2 index0=1 first=no last=no len=3 prev=api next=cron\n",
+      "mode": "0644"
+    },
+    "out/2_cron.txt": {
+      "exists": true,
+      "content": "idx=2 name=cron port=8003 index=3 index0=2 first=no last=yes len=3 prev=worker next=NONE\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

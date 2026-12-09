@@ -7,13 +7,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-/// A parsed Ansible playbook (list of plays).
+/// A parsed Ansible playbook (list of plays and optional `import_playbook` entries).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Playbook {
     pub plays: Vec<Play>,
 }
 
-/// A role reference inside a play's `roles:` list.
+/// A role reference inside a play's `roles:` list or role `meta/main.yml` `dependencies:`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RoleRef {
     pub name: String,
@@ -22,13 +22,49 @@ pub struct RoleRef {
     pub tags: Vec<String>,
 }
 
-/// A single Ansible play.
+/// Parsed `roles/<role>/meta/main.yml` metadata.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RoleMeta {
+    pub allow_duplicates: bool,
+    pub dependencies: Vec<RoleRef>,
+}
+
+/// Parsed `loop_control:` options on a task.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LoopControl {
+    pub loop_var: String,
+    pub index_var: Option<String>,
+    pub label: Option<Value>,
+    pub extended: bool,
+    pub pause: Option<f64>,
+}
+
+impl Default for LoopControl {
+    fn default() -> Self {
+        Self {
+            loop_var: "item".to_string(),
+            index_var: None,
+            label: None,
+            extended: false,
+            pause: None,
+        }
+    }
+}
+
+/// A single Ansible play (or `import_playbook` directive).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Play {
     pub name: String,
     pub hosts: String,
+    /// When set, this entry imports another playbook file instead of executing inline tasks.
+    pub import_playbook: Option<String>,
+    /// Optional `when` conditions attached to `import_playbook`.
+    pub when: Vec<Value>,
     pub vars: BTreeMap<String, Value>,
+    /// Flattened `vars_files` list (for compatibility).
     pub vars_files: Vec<String>,
+    /// Structured `vars_files` entries supporting Ansible's fallback lists (`- [first.yml, fallback.yml]`).
+    pub vars_file_groups: Vec<Vec<String>>,
     pub gather_facts: bool,
     pub r#become: bool,
     pub become_user: Option<String>,
@@ -64,9 +100,16 @@ pub struct TaskSpec {
     pub when: Vec<Value>,
     pub loop_items: Option<Value>,
     pub loop_var: String,
+    pub loop_control: LoopControl,
     pub register: Option<String>,
     pub changed_when: Option<Vec<Value>>,
     pub failed_when: Option<Vec<Value>>,
+    pub until: Option<Vec<Value>>,
+    pub retries: Option<usize>,
+    pub delay: Option<f64>,
+    pub delegate_to: Option<String>,
+    pub delegate_facts: Option<bool>,
+    pub run_once: bool,
     pub notify: Vec<String>,
     pub listen: Vec<String>,
     pub tags: Vec<String>,
@@ -87,6 +130,9 @@ const TASK_KEYWORDS: &[&str] = &[
     "register",
     "changed_when",
     "failed_when",
+    "until",
+    "retries",
+    "delay",
     "notify",
     "listen",
     "tags",
@@ -100,6 +146,7 @@ const TASK_KEYWORDS: &[&str] = &[
     "rescue",
     "always",
     "delegate_to",
+    "delegate_facts",
     "run_once",
     "environment",
     "no_log",
@@ -212,12 +259,105 @@ pub fn parse_vars_yaml_with_vault(
     }
 }
 
+/// Parse a role's `meta/main.yml` file (`allow_duplicates` + `dependencies`).
+pub fn parse_role_meta_yaml_with_vault(
+    yaml_str: &str,
+    role_name: &str,
+    vault_password: Option<&str>,
+) -> Result<RoleMeta, AnsibleError> {
+    let decrypted_owned;
+    let source = if vault::is_vault_encrypted(yaml_str) {
+        let Some(pw) = vault_password else {
+            return Err(AnsibleError::Vault(format!(
+                "role '{role_name}' meta/main.yml is vault-encrypted but no vault password was provided"
+            )));
+        };
+        decrypted_owned = vault::decrypt_string(yaml_str, pw)?;
+        decrypted_owned.as_str()
+    } else {
+        yaml_str
+    };
+    let raw: serde_yaml::Value = serde_yaml::from_str(source)?;
+    let json = yaml_to_json_with_vault(raw, vault_password)?;
+    let Value::Object(mut map) = json else {
+        return Ok(RoleMeta::default());
+    };
+    let allow_duplicates = map
+        .remove("allow_duplicates")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let dependencies = parse_roles_list(map.remove("dependencies"), role_name)?;
+    Ok(RoleMeta {
+        allow_duplicates,
+        dependencies,
+    })
+}
+
 fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
     let Value::Object(mut map) = val else {
         return Err(AnsibleError::Playbook(format!(
             "play #{idx} must be a YAML mapping"
         )));
     };
+
+    // Check for `import_playbook` / `ansible.builtin.import_playbook`
+    let import_pb = map
+        .remove("import_playbook")
+        .or_else(|| map.remove("ansible.builtin.import_playbook"))
+        .or_else(|| map.remove("ansible.legacy.import_playbook"));
+
+    if let Some(imp_val) = import_pb {
+        let path = match imp_val {
+            Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+            Value::Object(mut m) => m
+                .remove("file")
+                .or_else(|| m.remove("_raw_params"))
+                .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+                .ok_or_else(|| {
+                    AnsibleError::Playbook(format!("play #{idx} 'import_playbook' missing file"))
+                })?,
+            other => {
+                return Err(AnsibleError::Playbook(format!(
+                    "play #{idx} 'import_playbook' must be a path string, got {other}"
+                )));
+            }
+        };
+        let name = map
+            .remove("name")
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| format!("import_playbook: {path}"));
+        let vars = match map.remove("vars") {
+            Some(Value::Object(m)) => m.into_iter().collect(),
+            Some(Value::Null) | None => BTreeMap::new(),
+            Some(_) => {
+                return Err(AnsibleError::Playbook(format!(
+                    "import_playbook '{name}' 'vars' must be a mapping"
+                )));
+            }
+        };
+        let tags = extract_string_list(map.remove("tags"))?;
+        let when = extract_conditions(map.remove("when"));
+        return Ok(Play {
+            name,
+            hosts: String::new(),
+            import_playbook: Some(path),
+            when,
+            vars,
+            vars_files: Vec::new(),
+            vars_file_groups: Vec::new(),
+            gather_facts: false,
+            r#become: false,
+            become_user: None,
+            tags,
+            roles: Vec::new(),
+            pre_tasks: Vec::new(),
+            tasks: Vec::new(),
+            post_tasks: Vec::new(),
+            handlers: Vec::new(),
+            connection: None,
+            check_mode: None,
+        });
+    }
 
     let hosts = match map.remove("hosts") {
         Some(Value::String(s)) => s,
@@ -253,7 +393,7 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         }
     };
 
-    let vars_files = extract_string_list(map.remove("vars_files"))?;
+    let (vars_files, vars_file_groups) = parse_vars_files(map.remove("vars_files"))?;
 
     let gather_facts = map
         .remove("gather_facts")
@@ -283,8 +423,11 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
     Ok(Play {
         name,
         hosts,
+        import_playbook: None,
+        when: Vec::new(),
         vars,
         vars_files,
+        vars_file_groups,
         gather_facts,
         r#become,
         become_user,
@@ -297,6 +440,46 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         connection,
         check_mode,
     })
+}
+
+fn parse_vars_files(val: Option<Value>) -> Result<(Vec<String>, Vec<Vec<String>>), AnsibleError> {
+    match val {
+        None | Some(Value::Null) => Ok((Vec::new(), Vec::new())),
+        Some(Value::String(s)) => Ok((vec![s.clone()], vec![vec![s]])),
+        Some(Value::Array(arr)) => {
+            let mut flat = Vec::new();
+            let mut groups = Vec::new();
+            for item in arr {
+                match item {
+                    Value::String(s) => {
+                        flat.push(s.clone());
+                        groups.push(vec![s]);
+                    }
+                    Value::Array(sub) => {
+                        let mut grp = Vec::new();
+                        for sub_item in sub {
+                            if let Value::String(s) = sub_item {
+                                flat.push(s.clone());
+                                grp.push(s);
+                            }
+                        }
+                        if !grp.is_empty() {
+                            groups.push(grp);
+                        }
+                    }
+                    other => {
+                        return Err(AnsibleError::Playbook(format!(
+                            "vars_files entry must be string or list of strings, got {other}"
+                        )));
+                    }
+                }
+            }
+            Ok((flat, groups))
+        }
+        Some(other) => Err(AnsibleError::Playbook(format!(
+            "vars_files must be string or list, got {other}"
+        ))),
+    }
 }
 
 fn parse_roles_list(val: Option<Value>, play_name: &str) -> Result<Vec<RoleRef>, AnsibleError> {
@@ -381,6 +564,30 @@ fn parse_task_list(
     }
 }
 
+fn parse_loop_control(val: Option<Value>) -> LoopControl {
+    let mut lc = LoopControl::default();
+    if let Some(Value::Object(mut m)) = val {
+        if let Some(lv) = m
+            .remove("loop_var")
+            .and_then(|v| v.as_str().map(String::from))
+        {
+            if !lv.is_empty() {
+                lc.loop_var = lv;
+            }
+        }
+        lc.index_var = m
+            .remove("index_var")
+            .and_then(|v| v.as_str().map(String::from));
+        lc.label = m.remove("label");
+        lc.extended = m
+            .remove("extended")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        lc.pause = m.remove("pause").and_then(|v| v.as_f64());
+    }
+    lc
+}
+
 fn parse_task(
     val: Value,
     play_name: &str,
@@ -404,16 +611,24 @@ fn parse_task(
     let failed_when = map
         .remove("failed_when")
         .map(|v| extract_conditions(Some(v)));
+    let until = map.remove("until").map(|v| extract_conditions(Some(v)));
+    let retries = map
+        .remove("retries")
+        .and_then(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()));
+    let delay = map.remove("delay").and_then(|v| v.as_f64());
+
+    let delegate_to = map
+        .remove("delegate_to")
+        .and_then(|v| v.as_str().map(String::from));
+    let delegate_facts = map.remove("delegate_facts").and_then(|v| v.as_bool());
+    let run_once = map
+        .remove("run_once")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let loop_items = map.remove("loop").or_else(|| map.remove("with_items"));
-    let loop_var = map
-        .remove("loop_control")
-        .and_then(|v| {
-            v.get("loop_var")
-                .and_then(|lv| lv.as_str())
-                .map(String::from)
-        })
-        .unwrap_or_else(|| "item".to_string());
+    let loop_control = parse_loop_control(map.remove("loop_control"));
+    let loop_var = loop_control.loop_var.clone();
 
     let register = map
         .remove("register")
@@ -459,9 +674,16 @@ fn parse_task(
             when,
             loop_items,
             loop_var,
+            loop_control,
             register,
             changed_when,
             failed_when,
+            until,
+            retries,
+            delay,
+            delegate_to,
+            delegate_facts,
+            run_once,
             notify,
             listen,
             tags,
@@ -506,9 +728,16 @@ fn parse_task(
         when,
         loop_items,
         loop_var,
+        loop_control,
         register,
         changed_when,
         failed_when,
+        until,
+        retries,
+        delay,
+        delegate_to,
+        delegate_facts,
+        run_once,
         notify,
         listen,
         tags,
@@ -545,11 +774,12 @@ fn merge_extra_task_args(module_name: &str, raw_args: Value, extra: Map<String, 
     }
 }
 
-/// Strip standard `ansible.builtin.` / `ansible.legacy.` / `community.general.` FQCN prefix.
+/// Strip standard `ansible.builtin.` / `ansible.legacy.` / `community.general.` / `ansible.posix.` FQCN prefix.
 pub fn normalize_module_name(name: &str) -> String {
     name.strip_prefix("ansible.builtin.")
         .or_else(|| name.strip_prefix("ansible.legacy."))
         .or_else(|| name.strip_prefix("community.general."))
+        .or_else(|| name.strip_prefix("ansible.posix."))
         .unwrap_or(name)
         .to_string()
 }

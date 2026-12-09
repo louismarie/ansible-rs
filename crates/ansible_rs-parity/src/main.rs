@@ -3,7 +3,7 @@
 use ansible_rs_core::{
     decrypt_bytes, encrypt_bytes, parse_ini_inventory_full, parse_inventory_with_vault,
     parse_playbook_with_vault, parse_yaml_inventory_with_vault, run_playbook, HostRecap, Inventory,
-    PlaybookReport, RunOptions, TaskStatus, TemplateEngine,
+    MockSshTransport, PlaybookReport, RunOptions, TaskStatus, TemplateEngine,
 };
 use clap::{Parser, Subcommand};
 use regex::Regex;
@@ -37,6 +37,8 @@ enum CommandArg {
         strict: bool,
         #[arg(long)]
         live_oracle: bool,
+        #[arg(long)]
+        filter: Option<String>,
     },
     Bench,
 }
@@ -169,6 +171,8 @@ fn default_content_type() -> String {
 struct BenchmarkScaleSpec {
     hosts: usize,
     tasks: usize,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,8 +191,14 @@ struct FixtureSpec {
     #[serde(default)]
     preseed_files: BTreeMap<String, String>,
     #[serde(default)]
+    preseed_archives: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    env_vars: BTreeMap<String, String>,
+    #[serde(default)]
     mock_http_routes: BTreeMap<String, MockHttpRoute>,
     benchmark_scale: Option<BenchmarkScaleSpec>,
+    #[serde(default)]
+    live_ssh_container: bool,
     #[serde(default)]
     options: FixtureOptions,
     #[serde(default)]
@@ -447,6 +457,31 @@ struct EvalResult {
 }
 
 fn generate_scale_fixture(scale: &BenchmarkScaleSpec) -> (String, String) {
+    if scale.mode.as_deref() == Some("template_fleet") {
+        let half = (scale.hosts / 2).max(1);
+        let width = scale.hosts.to_string().len();
+        let inv = format!(
+            "[eu]\nweb[{:0w$}:{:0w$}] region=eu-west tier=frontend\n\n\
+             [us]\nweb[{:0w$}:{:0w$}] region=us-east tier=backend\n\n\
+             [fleet:children]\neu\nus\n\n\
+             [fleet:vars]\nrelease_ver=3.0.0\napp_domain=example.internal\n",
+            1,
+            half,
+            half + 1,
+            scale.hosts,
+            w = width
+        );
+        let mut pb = String::from(
+            "- name: 1000-host template & inventory fleet benchmark\n  hosts: fleet\n  gather_facts: false\n  vars:\n    base_cfg:\n      retries: 3\n      tls: true\n  tasks:\n",
+        );
+        for i in 1..=scale.tasks {
+            pb.push_str(&format!(
+                "    - name: Render fleet fact {i:02}\n      set_fact:\n        cfg_{i:02}: \"{{{{ inventory_hostname | upper }}}}.{{{{ region }}}}.{{{{ app_domain }}}}:{{{{ release_ver }}}}-{i:02}\"\n"
+            ));
+        }
+        return (inv, pb);
+    }
+
     let mut inv = String::from("[fleet]\n");
     inv.push_str(&format!(
         "node[001:{:03}] app_tier=prod region=eu-west\n",
@@ -463,10 +498,87 @@ fn generate_scale_fixture(scale: &BenchmarkScaleSpec) -> (String, String) {
     (inv, pb)
 }
 
+struct EnvGuard {
+    saved: Vec<(String, Option<String>)>,
+}
+
+impl EnvGuard {
+    fn apply(vars: &BTreeMap<String, String>) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for (k, v) in vars {
+            saved.push((k.clone(), std::env::var(k).ok()));
+            std::env::set_var(k, v);
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, prev) in self.saved.iter().rev() {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+fn seed_archives(
+    root: &Path,
+    archives: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for (archive_rel, entries) in archives {
+        let cleaned = archive_rel.trim_start_matches('/');
+        let dest = root.join(cleaned);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let stage = TempDir::new()?;
+        for (entry_rel, content) in entries {
+            let ep = stage.path().join(entry_rel.trim_start_matches('/'));
+            if let Some(parent) = ep.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&ep, content)?;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for e in fs::read_dir(stage.path())? {
+            let e = e?;
+            names.push(e.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        let tar_flag = if cleaned.ends_with(".tar.gz") || cleaned.ends_with(".tgz") {
+            "-czf"
+        } else {
+            "-cf"
+        };
+        let mut cmd = Command::new("tar");
+        cmd.arg(tar_flag).arg(&dest).arg("-C").arg(stage.path());
+        for n in &names {
+            cmd.arg(n);
+        }
+        let out = cmd.output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "failed to create archive '{archive_rel}': {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn eval_fixture(
     spec: &FixtureSpec,
     oracle: Option<&OracleBackend>,
 ) -> Result<EvalResult, Box<dyn std::error::Error>> {
+    if spec.live_ssh_container {
+        return eval_live_ssh_fixture(spec, oracle);
+    }
+
+    let _env_guard = EnvGuard::apply(&spec.env_vars);
     let mut c = CheckCounter::new();
     let mut rust_ms: Option<f64> = None;
     let mut oracle_ms: Option<f64> = None;
@@ -703,6 +815,7 @@ fn eval_fixture(
         let playbook = parse_playbook_with_vault(pb_yaml, vault_pw)?;
         let tmp = TempDir::new()?;
         seed_sandbox(tmp.path(), &spec.preseed_dirs, &spec.preseed_files)?;
+        seed_archives(tmp.path(), &spec.preseed_archives)?;
 
         let mut extra_vars = spec.options.extra_vars.clone();
         if let Some(srv) = &mock_http {
@@ -1046,6 +1159,9 @@ fn run_live_playbook_oracle(
             .env("ANSIBLE_FORCE_COLOR", "False")
             .env("ANSIBLE_DEPRECATION_WARNINGS", "False")
             .env("ANSIBLE_ROLES_PATH", work_dir.join("roles"));
+        for (k, v) in &spec.env_vars {
+            cmd.env(k, v);
+        }
         if let Some(f) = spec.options.forks {
             cmd.arg("-f").arg(f.to_string());
         }
@@ -1075,6 +1191,11 @@ fn run_live_playbook_oracle(
 
     // Preseed sandbox
     seed_sandbox(py_sandbox.path(), &spec.preseed_dirs, &spec.preseed_files)?;
+    seed_archives(py_sandbox.path(), &spec.preseed_archives)?;
+    for archive_rel in spec.preseed_archives.keys() {
+        let cleaned = archive_rel.trim_start_matches('/');
+        harness_entries.insert(cleaned.to_string());
+    }
 
     // 1. Live `--check --diff` plan parity comparison
     if spec.verify_check_diff {
@@ -1150,7 +1271,13 @@ fn run_live_playbook_oracle(
 
     // 3. Exact resulting filesystem tree comparison (files, dirs, symlinks, contents, modes!)
     if !spec.skip_live_oracle_fs {
-        if let Some(rs_tree) = rs_sandbox_snapshot {
+        let mut rs_tree_norm = rs_sandbox_snapshot.cloned();
+        if let Some(ref mut rt) = rs_tree_norm {
+            for archive_rel in spec.preseed_archives.keys() {
+                rt.remove(archive_rel.trim_start_matches('/'));
+            }
+        }
+        if let Some(rs_tree) = rs_tree_norm.as_ref() {
             let mut py_tree = snapshot_tree_with_modes(py_sandbox.path(), py_sandbox.path())?;
             py_tree.retain(|k, _| !harness_entries.contains(k));
             c.check(&py_tree == rs_tree, || {
@@ -1186,6 +1313,8 @@ fn run_live_playbook_oracle(
         let rs_work = TempDir::new()?;
         let rs_sandbox = TempDir::new()?;
         seed_sandbox(rs_sandbox.path(), &spec.preseed_dirs, &spec.preseed_files)?;
+        seed_archives(rs_sandbox.path(), &spec.preseed_archives)?;
+        seed_archives(rs_work.path(), &spec.preseed_archives)?;
         let rs_inv_path = rs_work.path().join(format!("inventory.{inv_ext}"));
         fs::write(&rs_inv_path, inventory_text)?;
         for (rel, content) in &spec.inline_files {
@@ -1208,6 +1337,9 @@ fn run_live_playbook_oracle(
             .arg("local")
             .arg("--sandbox")
             .arg(rs_sandbox.path());
+        for (k, v) in &spec.env_vars {
+            rs_cmd.env(k, v);
+        }
         if let Some(f) = spec.options.forks {
             rs_cmd.arg("--forks").arg(f.to_string());
         }
@@ -1636,6 +1768,7 @@ fn run_verify(
     strict: bool,
     live_oracle: bool,
     write_outputs: bool,
+    filter: Option<&str>,
 ) -> Result<ParityReport, Box<dyn std::error::Error>> {
     let manifest_path = PathBuf::from("parity/manifest.json");
     let manifest: Manifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
@@ -1662,6 +1795,11 @@ fn run_verify(
     let mut total_oracle_ms = 0.0f64;
 
     for c in &manifest.cases {
+        if let Some(f) = filter {
+            if !c.id.contains(f) {
+                continue;
+            }
+        }
         let fixture_str = fs::read_to_string(PathBuf::from("parity").join(&c.fixture))?;
         let spec: FixtureSpec = serde_json::from_str(&fixture_str)?;
         let t0 = Instant::now();
@@ -1730,7 +1868,7 @@ fn run_verify(
         cases: results,
     };
 
-    if write_outputs {
+    if write_outputs && filter.is_none() {
         fs::write(
             "parity/parity-report.json",
             serde_json::to_string_pretty(&report)?,
@@ -1822,12 +1960,512 @@ fn render_parity_markdown(report: &ParityReport) -> String {
     md
 }
 
+struct EphemeralSshContainer {
+    container_name: String,
+    port: u16,
+    key_path: PathBuf,
+    _key_dir: TempDir,
+}
+
+impl EphemeralSshContainer {
+    fn start() -> Result<Self, Box<dyn std::error::Error>> {
+        let key_dir = TempDir::new()?;
+        let key_path = key_dir.path().join("id_ed25519");
+        let kg = Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-q", "-f"])
+            .arg(&key_path)
+            .output()?;
+        if !kg.status.success() {
+            return Err(
+                format!("ssh-keygen failed: {}", String::from_utf8_lossy(&kg.stderr)).into(),
+            );
+        }
+        let pubkey = fs::read_to_string(key_dir.path().join("id_ed25519.pub"))?
+            .trim()
+            .to_string();
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let container_name = format!("ansible-rs-ssh-oracle-{}-{ts}", std::process::id());
+
+        let bootstrap = "\
+set -e
+apk add --no-cache -q openssh-server python3 sudo
+ssh-keygen -A >/dev/null 2>&1
+adduser -D -s /bin/sh deploy
+sed -i 's/^deploy:!/deploy:*/' /etc/shadow
+echo 'deploy ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/deploy
+chmod 0440 /etc/sudoers.d/deploy
+mkdir -p /home/deploy/.ssh /root/.ssh
+printf '%s\\n' \"$TEST_SSH_PUBKEY\" > /home/deploy/.ssh/authorized_keys
+printf '%s\\n' \"$TEST_SSH_PUBKEY\" > /root/.ssh/authorized_keys
+chown -R deploy:deploy /home/deploy/.ssh
+chmod 700 /home/deploy/.ssh /root/.ssh
+chmod 600 /home/deploy/.ssh/authorized_keys /root/.ssh/authorized_keys
+sed -i 's/^#*PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config
+sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+sed -i 's/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
+exec /usr/sbin/sshd -D -e
+";
+
+        let run_out = Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--name",
+                &container_name,
+                "-p",
+                "127.0.0.1:0:22",
+                "-e",
+                &format!("TEST_SSH_PUBKEY={pubkey}"),
+                "alpine:3.20",
+                "sh",
+                "-c",
+                bootstrap,
+            ])
+            .output()?;
+        if !run_out.status.success() {
+            return Err(format!(
+                "docker run alpine SSH container failed: {}",
+                String::from_utf8_lossy(&run_out.stderr)
+            )
+            .into());
+        }
+
+        let mut guard = Self {
+            container_name: container_name.clone(),
+            port: 0,
+            key_path: key_path.clone(),
+            _key_dir: key_dir,
+        };
+
+        let port_out = Command::new("docker")
+            .args(["port", &container_name, "22/tcp"])
+            .output()?;
+        if !port_out.status.success() {
+            return Err(format!(
+                "docker port failed: {}",
+                String::from_utf8_lossy(&port_out.stderr)
+            )
+            .into());
+        }
+        let port_line = String::from_utf8_lossy(&port_out.stdout);
+        let port: u16 = port_line
+            .lines()
+            .next()
+            .and_then(|l| l.trim().rsplit_once(':'))
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .ok_or_else(|| format!("unable to parse docker mapped port from '{port_line}'"))?;
+
+        let mut ready = false;
+        for _ in 0..90 {
+            let probe = Command::new("ssh")
+                .args([
+                    "-i",
+                    &key_path.display().to_string(),
+                    "-p",
+                    &port.to_string(),
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    "UserKnownHostsFile=/dev/null",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=2",
+                    "deploy@127.0.0.1",
+                    "echo ssh_ready",
+                ])
+                .output();
+            if let Ok(o) = probe {
+                if o.status.success() && String::from_utf8_lossy(&o.stdout).contains("ssh_ready") {
+                    ready = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        if !ready {
+            let logs = Command::new("docker")
+                .args(["logs", &container_name])
+                .output()
+                .ok()
+                .map(|o| {
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    )
+                })
+                .unwrap_or_default();
+            return Err(
+                format!("SSH container did not become ready in time. Logs:\n{logs}").into(),
+            );
+        }
+
+        guard.port = port;
+        Ok(guard)
+    }
+
+    fn snapshot_remote_tree(&self, remote_root: &str) -> Result<Value, Box<dyn std::error::Error>> {
+        let py_script = "\
+import os, sys, stat, json, base64
+root = sys.argv[1]
+out = {}
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames.sort()
+    filenames.sort()
+    for d in dirnames:
+        p = os.path.join(dirpath, d)
+        rel = os.path.relpath(p, root) + '/'
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            out[rel] = {'type': 'symlink', 'target': os.readlink(p).replace(root, '')}
+        else:
+            out[rel] = {'type': 'dir', 'mode': f'{stat.S_IMODE(st.st_mode):04o}'}
+    for f in filenames:
+        p = os.path.join(dirpath, f)
+        rel = os.path.relpath(p, root)
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            out[rel] = {'type': 'symlink', 'target': os.readlink(p).replace(root, '')}
+        elif stat.S_ISREG(st.st_mode):
+            with open(p, 'rb') as fh:
+                b64 = base64.b64encode(fh.read()).decode('ascii')
+            out[rel] = {'type': 'file', 'mode': f'{stat.S_IMODE(st.st_mode):04o}', 'content_b64': b64}
+print(json.dumps(out, sort_keys=True))
+";
+        let out = Command::new("docker")
+            .args([
+                "exec",
+                &self.container_name,
+                "python3",
+                "-c",
+                py_script,
+                remote_root,
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "remote snapshot failed for '{remote_root}': {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        let val: Value = serde_json::from_slice(&out.stdout)?;
+        Ok(val)
+    }
+}
+
+impl Drop for EphemeralSshContainer {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &self.container_name])
+            .output();
+    }
+}
+
+fn eval_live_ssh_fixture(
+    spec: &FixtureSpec,
+    oracle: Option<&OracleBackend>,
+) -> Result<EvalResult, Box<dyn std::error::Error>> {
+    let mut c = CheckCounter::new();
+    let pb_yaml = spec
+        .playbook
+        .as_deref()
+        .ok_or("live_ssh_container fixture requires playbook")?;
+    let inv = parse_inventory_with_vault(&spec.inventory, spec.vault_password.as_deref())?;
+    let playbook = parse_playbook_with_vault(pb_yaml, spec.vault_password.as_deref())?;
+
+    // Offline / deterministic CI mode: run full multi-task playbook through MockSshTransport!
+    if oracle.is_none() {
+        let tmp = TempDir::new()?;
+        let mock = Arc::new(MockSshTransport::new());
+        let mut extra_vars = spec.options.extra_vars.clone();
+        extra_vars.insert(
+            "ssh_root".to_string(),
+            Value::String("/srv/app".to_string()),
+        );
+        extra_vars.insert(
+            "fetch_dest".to_string(),
+            Value::String("/fetched/app.conf".to_string()),
+        );
+
+        let opts = RunOptions {
+            target_root: Some(tmp.path().to_path_buf()),
+            base_dir: Some(tmp.path().to_path_buf()),
+            allow_commands: true,
+            connection: "ssh".to_string(),
+            extra_vars,
+            inline_files: spec.inline_files.clone(),
+            mock_ssh: Some(Arc::clone(&mock)),
+            ..Default::default()
+        };
+
+        let t0 = Instant::now();
+        let report1 = run_playbook(&inv, &playbook, &opts)?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        c.check(report1.succeeded(), || {
+            format!("mock-ssh run 1 failed: {report1:?}")
+        });
+        verify_playbook_report(&report1, spec, &mut c);
+        verify_sandbox_files(tmp.path(), &spec.expected_files, &mut c)?;
+
+        let recorded = mock.recorded();
+        c.check(!recorded.is_empty(), || {
+            "mock-ssh recorded 0 SSH commands".to_string()
+        });
+        c.check(recorded.iter().any(|cmd| cmd.contains("sudo -n")), || {
+            "mock-ssh never emitted sudo -n for become: true task".to_string()
+        });
+
+        let files = mock.file_contents();
+        c.check(
+            files.contains_key(&PathBuf::from("/srv/app/app.conf")),
+            || "mock-ssh missing rendered /srv/app/app.conf".to_string(),
+        );
+        c.check(
+            files.contains_key(&PathBuf::from("/srv/app/static.env")),
+            || "mock-ssh missing /srv/app/static.env".to_string(),
+        );
+        c.check(
+            files.contains_key(&PathBuf::from("/srv/app/lines.env")),
+            || "mock-ssh missing /srv/app/lines.env".to_string(),
+        );
+        c.check(
+            files.contains_key(&PathBuf::from("/srv/app/block.env")),
+            || "mock-ssh missing /srv/app/block.env".to_string(),
+        );
+
+        // Run 2 idempotency over MockSshTransport: MUST have changed == 0!
+        let report2 = run_playbook(&inv, &playbook, &opts)?;
+        c.check(report2.succeeded(), || {
+            "mock-ssh idempotency run 2 failed".to_string()
+        });
+        c.check(report2.total_changed() == 0, || {
+            format!(
+                "mock-ssh idempotency violation: run 2 changed={} (expected 0)",
+                report2.total_changed()
+            )
+        });
+
+        let detail = if c.failures.is_empty() {
+            format!(
+                "{}/{} checks (mock-ssh transport, {} tasks, {} remote cmds, idempotent (run2=0))",
+                c.passed,
+                c.total,
+                report1.tasks.len(),
+                recorded.len()
+            )
+        } else {
+            format!(
+                "{}/{} checks — {}",
+                c.passed,
+                c.total,
+                c.failures.join("; ")
+            )
+        };
+        return Ok(EvalResult {
+            passed: c.failures.is_empty(),
+            checks_passed: c.passed,
+            checks_total: c.total,
+            rust_ms: Some(elapsed_ms),
+            oracle_ms: None,
+            live_verified: false,
+            detail,
+        });
+    }
+
+    // Live Docker OpenSSH container parity proof: BOTH ansible-rs AND real ansible-playbook over SSH!
+    let Some(OracleBackend::HostBinaries { playbook_bin, .. }) = oracle else {
+        return Err("live SSH parity test requires host ansible-playbook binary".into());
+    };
+
+    let container = EphemeralSshContainer::start()?;
+    let ssh_common_args = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null";
+    let live_inv_text = format!(
+        "[targets]\nsshnode ansible_host=127.0.0.1 ansible_port={} ansible_user=deploy ansible_ssh_private_key_file={} ansible_ssh_common_args=\"{}\"\n",
+        container.port,
+        container.key_path.display(),
+        ssh_common_args
+    );
+    let live_inv = parse_ini_inventory_full(&live_inv_text)?;
+
+    // 1. Run real `ansible-rs` over live ControlMaster SSH against `/tmp/ssh_rs`
+    let rs_local = TempDir::new()?;
+    let rs_fetch_dest = rs_local.path().join("fetched_app.conf");
+    let mut rs_extra = spec.options.extra_vars.clone();
+    rs_extra.insert(
+        "ssh_root".to_string(),
+        Value::String("/tmp/ssh_rs".to_string()),
+    );
+    rs_extra.insert(
+        "fetch_dest".to_string(),
+        Value::String(rs_fetch_dest.display().to_string()),
+    );
+
+    let rs_opts = RunOptions {
+        target_root: None,
+        base_dir: Some(rs_local.path().to_path_buf()),
+        allow_commands: true,
+        connection: "ssh".to_string(),
+        extra_vars: rs_extra,
+        inline_files: spec.inline_files.clone(),
+        ..Default::default()
+    };
+
+    let t_rs = Instant::now();
+    let rs_rep1 = run_playbook(&live_inv, &playbook, &rs_opts)?;
+    let rs_ms = t_rs.elapsed().as_secs_f64() * 1000.0;
+    c.check(rs_rep1.succeeded(), || {
+        format!("live SSH ansible-rs run 1 failed: {rs_rep1:?}")
+    });
+    verify_playbook_report(&rs_rep1, spec, &mut c);
+
+    // Run 2 idempotency on live SSH container for ansible-rs!
+    let rs_rep2 = run_playbook(&live_inv, &playbook, &rs_opts)?;
+    c.check(rs_rep2.succeeded(), || {
+        format!("live SSH ansible-rs run 2 failed: {rs_rep2:?}")
+    });
+    c.check(rs_rep2.total_changed() == 0, || {
+        format!(
+            "live SSH ansible-rs idempotency violation: run 2 changed={}",
+            rs_rep2.total_changed()
+        )
+    });
+
+    // 2. Run real upstream `ansible-playbook` over live SSH against `/tmp/ssh_py`
+    let py_work = TempDir::new()?;
+    let py_inv_path = py_work.path().join("inv.ini");
+    let py_pb_path = py_work.path().join("playbook.yml");
+    let py_fetch_dest = py_work.path().join("fetched_app.conf");
+    fs::write(&py_inv_path, &live_inv_text)?;
+    fs::write(&py_pb_path, pb_yaml)?;
+    for (rel, content) in &spec.inline_files {
+        let p = py_work.path().join(rel.trim_start_matches('/'));
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&p, content)?;
+    }
+
+    let mut py_extra = spec.options.extra_vars.clone();
+    py_extra.insert(
+        "ssh_root".to_string(),
+        Value::String("/tmp/ssh_py".to_string()),
+    );
+    py_extra.insert(
+        "fetch_dest".to_string(),
+        Value::String(py_fetch_dest.display().to_string()),
+    );
+    let py_extra_path = py_work.path().join("extra.json");
+    fs::write(&py_extra_path, serde_json::to_string(&py_extra)?)?;
+
+    let build_py_ssh = || -> Command {
+        let mut cmd = Command::new(playbook_bin);
+        cmd.arg("-i")
+            .arg(&py_inv_path)
+            .arg(&py_pb_path)
+            .arg("-e")
+            .arg(format!("@{}", py_extra_path.display()))
+            .current_dir(py_work.path())
+            .env("ANSIBLE_HOST_KEY_CHECKING", "False")
+            .env("ANSIBLE_PYTHON_INTERPRETER", "auto_silent")
+            .env("ANSIBLE_NOCOLOR", "True")
+            .env("ANSIBLE_FORCE_COLOR", "False")
+            .env("ANSIBLE_DEPRECATION_WARNINGS", "False");
+        cmd
+    };
+
+    let t_py = Instant::now();
+    let py_out1 = build_py_ssh().output()?;
+    let py_ms = t_py.elapsed().as_secs_f64() * 1000.0;
+    let py_stdout1 = String::from_utf8_lossy(&py_out1.stdout);
+    let py_stderr1 = String::from_utf8_lossy(&py_out1.stderr);
+    c.check(py_out1.status.success(), || {
+        format!("live SSH ansible-playbook run 1 failed:\n{py_stdout1}\n{py_stderr1}")
+    });
+
+    let py_recap1 = parse_ansible_recap(&py_stdout1);
+    if let (Some(rs_r), Some(py_r)) = (rs_rep1.recap.get("sshnode"), py_recap1.get("sshnode")) {
+        c.check(
+            rs_r.changed == py_r.changed && rs_r.failed == py_r.failed,
+            || format!("live SSH recap mismatch: oracle={py_r:?}, rs={rs_r:?}"),
+        );
+    } else {
+        c.check(false, || {
+            format!("live SSH recap missing sshnode: oracle={py_recap1:?}")
+        });
+    }
+
+    // Run 2 idempotency on live SSH container for upstream ansible-playbook!
+    let py_out2 = build_py_ssh().output()?;
+    let py_stdout2 = String::from_utf8_lossy(&py_out2.stdout);
+    c.check(py_out2.status.success(), || {
+        format!("live SSH ansible-playbook run 2 failed:\n{py_stdout2}")
+    });
+    let py_recap2 = parse_ansible_recap(&py_stdout2);
+    let py_ch2: usize = py_recap2.values().map(|r| r.changed).sum();
+    c.check(py_ch2 == 0, || {
+        format!("live SSH ansible-playbook run 2 changed={py_ch2} (expected 0)")
+    });
+
+    // 3. Compare exact remote container filesystem trees (`/tmp/ssh_rs` vs `/tmp/ssh_py`)
+    let rs_remote_snap = container.snapshot_remote_tree("/tmp/ssh_rs")?;
+    let py_remote_snap = container.snapshot_remote_tree("/tmp/ssh_py")?;
+    c.check(rs_remote_snap == py_remote_snap, || {
+        format!(
+            "live SSH remote filesystem tree mismatch!\noracle={py_remote_snap}\nrust={rs_remote_snap}"
+        )
+    });
+
+    // 4. Compare fetched local files pulled over SSH!
+    let rs_fetched = fs::read_to_string(&rs_fetch_dest).unwrap_or_default();
+    let py_fetched = fs::read_to_string(&py_fetch_dest).unwrap_or_default();
+    c.check(!rs_fetched.is_empty() && rs_fetched == py_fetched, || {
+        format!("live SSH fetched file mismatch: oracle={py_fetched:?}, rs={rs_fetched:?}")
+    });
+
+    let detail = if c.failures.is_empty() {
+        format!(
+            "{}/{} checks (LIVE Docker OpenSSH parity, {} tasks, idempotent (run2=0), live-oracle {:.1}x ({:.1}ms vs {:.0}ms))",
+            c.passed,
+            c.total,
+            rs_rep1.tasks.len(),
+            py_ms / rs_ms.max(0.1),
+            rs_ms,
+            py_ms
+        )
+    } else {
+        format!(
+            "{}/{} checks — {}",
+            c.passed,
+            c.total,
+            c.failures.join("; ")
+        )
+    };
+
+    Ok(EvalResult {
+        passed: c.failures.is_empty(),
+        checks_passed: c.passed,
+        checks_total: c.total,
+        rust_ms: Some(rs_ms),
+        oracle_ms: Some(py_ms),
+        live_verified: true,
+        detail,
+    })
+}
+
 fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
     let iterations = 10usize;
     let t0 = Instant::now();
     let mut total_cases = 0usize;
     for _ in 0..iterations {
-        let rep = run_verify(true, false, false)?;
+        let rep = run_verify(true, false, false, None)?;
         total_cases = rep.total;
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1838,53 +2476,71 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
         elapsed_ms / (iterations as f64)
     );
 
-    // Head-to-head 500-host x 50-task fleet planning benchmark (Rust release binary vs Python ansible-playbook)
-    let scale = BenchmarkScaleSpec {
-        hosts: 500,
-        tasks: 50,
-    };
-    let (inv_s, pb_s) = generate_scale_fixture(&scale);
-    let tmp = TempDir::new()?;
-    let inv_p = tmp.path().join("fleet500.ini");
-    let pb_p = tmp.path().join("plan50.yml");
-    fs::write(&inv_p, &inv_s)?;
-    fs::write(&pb_p, &pb_s)?;
+    // Head-to-head fleet benchmarks (Rust release binary vs Python ansible-playbook)
+    let bench_cases = [
+        (
+            "500 hosts x 50 tasks = 25,000 task-host evals",
+            BenchmarkScaleSpec {
+                hosts: 500,
+                tasks: 50,
+                mode: None,
+            },
+        ),
+        (
+            "1,000 hosts x 10 template tasks = 10,000 Jinja2 fleet evals",
+            BenchmarkScaleSpec {
+                hosts: 1000,
+                tasks: 10,
+                mode: Some("template_fleet".to_string()),
+            },
+        ),
+    ];
 
     if let Some(rs_bin) = find_ansible_rs_binary() {
-        let t_rs = Instant::now();
-        let rs_out = Command::new(&rs_bin)
-            .args(["playbook", "-i"])
-            .arg(&inv_p)
-            .arg(&pb_p)
-            .args(["--connection", "local", "--forks", "32", "--json"])
-            .output()?;
-        let rs_ms = t_rs.elapsed().as_secs_f64() * 1000.0;
-        if rs_out.status.success() {
-            println!(
-                "Fleet benchmark (500 hosts x 50 tasks = 25,000 task-host evals): ansible-rs = {:.2} ms",
-                rs_ms
-            );
-            if let OracleBackend::HostBinaries { playbook_bin, .. } = OracleBackend::detect() {
-                let t_py = Instant::now();
-                let py_out = Command::new(&playbook_bin)
-                    .args(["-i"])
-                    .arg(&inv_p)
-                    .arg("-c")
-                    .arg("local")
-                    .arg("-f")
-                    .arg("32")
-                    .arg(&pb_p)
-                    .env("ANSIBLE_LOCALHOST_WARNING", "False")
-                    .env("ANSIBLE_PYTHON_INTERPRETER", "auto_silent")
-                    .env("ANSIBLE_NOCOLOR", "True")
-                    .output()?;
-                let py_ms = t_py.elapsed().as_secs_f64() * 1000.0;
-                if py_out.status.success() {
-                    println!(
-                        "Fleet benchmark (500 hosts x 50 tasks = 25,000 task-host evals): ansible-playbook (Python) = {:.2} ms  -->  {:.1}x speedup!",
-                        py_ms,
-                        py_ms / rs_ms
-                    );
+        let oracle = OracleBackend::detect();
+        for (label, scale) in bench_cases {
+            let (inv_s, pb_s) = generate_scale_fixture(&scale);
+            let tmp = TempDir::new()?;
+            let inv_p = tmp.path().join("fleet.ini");
+            let pb_p = tmp.path().join("plan.yml");
+            fs::write(&inv_p, &inv_s)?;
+            fs::write(&pb_p, &pb_s)?;
+
+            let t_rs = Instant::now();
+            let rs_out = Command::new(&rs_bin)
+                .args(["playbook", "-i"])
+                .arg(&inv_p)
+                .arg(&pb_p)
+                .args(["--connection", "local", "--forks", "32", "--json"])
+                .output()?;
+            let rs_ms = t_rs.elapsed().as_secs_f64() * 1000.0;
+            if rs_out.status.success() {
+                println!("Fleet benchmark ({label}): ansible-rs = {:.2} ms", rs_ms);
+                if let OracleBackend::HostBinaries {
+                    ref playbook_bin, ..
+                } = oracle
+                {
+                    let t_py = Instant::now();
+                    let py_out = Command::new(playbook_bin)
+                        .args(["-i"])
+                        .arg(&inv_p)
+                        .arg("-c")
+                        .arg("local")
+                        .arg("-f")
+                        .arg("32")
+                        .arg(&pb_p)
+                        .env("ANSIBLE_LOCALHOST_WARNING", "False")
+                        .env("ANSIBLE_PYTHON_INTERPRETER", "auto_silent")
+                        .env("ANSIBLE_NOCOLOR", "True")
+                        .output()?;
+                    let py_ms = t_py.elapsed().as_secs_f64() * 1000.0;
+                    if py_out.status.success() {
+                        println!(
+                            "Fleet benchmark ({label}): ansible-playbook (Python) = {:.2} ms  -->  {:.1}x speedup!",
+                            py_ms,
+                            py_ms / rs_ms
+                        );
+                    }
                 }
             }
         }
@@ -1899,8 +2555,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         CommandArg::Verify {
             strict,
             live_oracle,
+            filter,
         } => {
-            let report = run_verify(strict, live_oracle, true)?;
+            let report = run_verify(strict, live_oracle, true, filter.as_deref())?;
             println!(
                 "Parity: {}/{} cases ({:.1}%), {}/{} assertions{}",
                 report.passed,

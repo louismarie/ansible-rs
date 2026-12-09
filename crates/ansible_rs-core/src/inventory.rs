@@ -206,13 +206,46 @@ impl Inventory {
     /// Return all groups containing `host` (transitively), ordered by `(depth ASC, name ASC)`.
     pub fn groups_for_host(&self, host: &str) -> Vec<String> {
         let depths = self.group_depths();
-        let mut matching: Vec<(usize, String)> = Vec::new();
-        for group in self.group_hosts.keys() {
-            if self.hosts_in_group(group).contains(host) {
-                let d = depths.get(group).copied().unwrap_or(1);
-                matching.push((d, group.clone()));
+        let mut matched: BTreeSet<&str> = BTreeSet::new();
+
+        // 1. Find all direct groups containing `host` in O(G log N) with zero host cloning.
+        if self.hosts.contains(host) {
+            matched.insert("all");
+        }
+        for (group, members) in &self.group_hosts {
+            if members.contains(host) {
+                matched.insert(group.as_str());
             }
         }
+
+        // 2. Walk ancestor groups upward via reverse child->parent edges.
+        let mut parents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (parent, children) in &self.group_children {
+            for child in children {
+                parents
+                    .entry(child.as_str())
+                    .or_default()
+                    .push(parent.as_str());
+            }
+        }
+        let mut stack: Vec<&str> = matched.iter().copied().collect();
+        while let Some(g) = stack.pop() {
+            if let Some(plist) = parents.get(g) {
+                for &p in plist {
+                    if matched.insert(p) {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+
+        let mut matching: Vec<(usize, String)> = matched
+            .into_iter()
+            .map(|g| {
+                let d = depths.get(g).copied().unwrap_or(1);
+                (d, g.to_string())
+            })
+            .collect();
         matching.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         matching.into_iter().map(|(_, g)| g).collect()
     }

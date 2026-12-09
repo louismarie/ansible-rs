@@ -1,0 +1,24 @@
+{
+  "inventory": "[local]\nlocalhost env_name=staging\n",
+  "preseed_dirs": ["out"],
+  "env_vars": {
+    "ANSIBLE_RS_LOOKUP_TOKEN": "tok-env-2026"
+  },
+  "inline_files": {
+    "files/secret.txt": "file-payload-123\n\n",
+    "templates/banner.j2": "env={{ env_name }} host={{ inventory_hostname }}\n",
+    "files/fallback.cfg": "fallback-ok\n"
+  },
+  "playbook": "- name: Exercise Jinja2 lookup plugins\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Evaluate env, file, template, lines, and first_found lookups\n      set_fact:\n        env_tok: \"{{ lookup('env', 'ANSIBLE_RS_LOOKUP_TOKEN') }}\"\n        env_def: \"{{ lookup('env', 'ANSIBLE_RS_NONEXISTENT_VAR_XYZ', default='default-env-val') }}\"\n        file_val: \"{{ lookup('file', 'secret.txt') }}\"\n        tmpl_val: \"{{ lookup('template', 'banner.j2') }}\"\n        lines_val: \"{{ lookup('lines', 'echo line1; echo line2') }}\"\n        query_lines: \"{{ query('lines', 'echo x; echo y') }}\"\n        found_base: \"{{ lookup('first_found', ['missing_a.cfg', 'fallback.cfg']) | basename }}\"\n    - name: Assert lookup outputs\n      assert:\n        that:\n          - env_tok == 'tok-env-2026'\n          - env_def == 'default-env-val'\n          - file_val == 'file-payload-123'\n          - tmpl_val == 'env=staging host=localhost\\n'\n          - lines_val == 'line1,line2'\n          - query_lines | length == 2\n          - query_lines[0] == 'x'\n          - found_base == 'fallback.cfg'\n    - name: Write rendered lookup summary\n      copy:\n        content: \"env={{ env_tok }}|def={{ env_def }}|file={{ file_val }}|lines={{ lines_val }}|found={{ found_base }}\\n{{ tmpl_val }}\"\n        dest: /out/lookups.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "out/lookups.txt": {
+      "exists": true,
+      "content": "env=tok-env-2026|def=default-env-val|file=file-payload-123|lines=line1,line2|found=fallback.cfg\nenv=staging host=localhost\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

@@ -1,5 +1,5 @@
 use crate::error::AnsibleError;
-use crate::value::{is_jinja_truthy, merge_values, to_ansible_bool};
+use crate::value::{is_jinja_truthy, merge_values, to_ansible_bool, value_to_string};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use minijinja::value::{Kwargs, Rest};
@@ -8,10 +8,49 @@ use minijinja::{
 };
 use regex::RegexBuilder;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-/// Jinja2 template & expression evaluator with Ansible-compatible filters and tests.
+/// Ambient execution context for Jinja2 `lookup()` / `query()` plugins (thread-local per worker).
+#[derive(Debug, Clone, Default)]
+pub struct LookupContext {
+    pub base_dir: Option<PathBuf>,
+    pub role_name: Option<String>,
+    pub inline_files: BTreeMap<String, String>,
+    pub vars: BTreeMap<String, Value>,
+    pub depth: usize,
+}
+
+thread_local! {
+    static ACTIVE_LOOKUP_CTX: RefCell<Option<LookupContext>> = const { RefCell::new(None) };
+}
+
+/// RAII guard installing a `LookupContext` on the current thread and restoring the previous one on drop.
+pub struct LookupGuard {
+    prev: Option<LookupContext>,
+}
+
+impl LookupGuard {
+    pub fn enter(ctx: LookupContext) -> Self {
+        let prev = ACTIVE_LOOKUP_CTX.with(|cell| cell.borrow_mut().replace(ctx));
+        Self { prev }
+    }
+}
+
+impl Drop for LookupGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_LOOKUP_CTX.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Jinja2 template & expression evaluator with Ansible-compatible filters, tests, and `lookup()` plugins.
 pub struct TemplateEngine {
     env: Environment<'static>,
 }
@@ -35,6 +74,8 @@ impl TemplateEngine {
         env.add_filter("to_json", filter_to_json);
         env.add_filter("to_nice_json", filter_to_nice_json);
         env.add_filter("to_yaml", filter_to_yaml);
+        env.add_filter("from_json", filter_from_json);
+        env.add_filter("from_yaml", filter_from_yaml);
         env.add_filter("b64encode", filter_b64encode);
         env.add_filter("b64decode", filter_b64decode);
         env.add_filter("regex_replace", filter_regex_replace);
@@ -51,6 +92,7 @@ impl TemplateEngine {
         env.add_filter("dict2items", filter_dict2items);
         env.add_filter("items2dict", filter_items2dict);
         env.add_filter("unique", filter_unique);
+        env.add_filter("hash", filter_hash);
 
         // Ansible tests
         env.add_test("changed", test_changed);
@@ -58,6 +100,15 @@ impl TemplateEngine {
         env.add_test("skipped", test_skipped);
         env.add_test("succeeded", test_succeeded);
         env.add_test("success", test_succeeded);
+        env.add_test("search", test_search);
+        env.add_test("match", test_match);
+        env.add_test("truthy", test_truthy);
+        env.add_test("falsy", test_falsy);
+
+        // Ansible lookup / query / q functions
+        env.add_function("lookup", fn_lookup);
+        env.add_function("query", fn_query);
+        env.add_function("q", fn_query);
 
         Self { env }
     }
@@ -71,6 +122,11 @@ impl TemplateEngine {
         if !template.contains("{{") && !template.contains("{%") && !template.contains("{#") {
             return Ok(template.to_string());
         }
+        let _guard = if may_call_lookup(template) {
+            Some(ensure_vars_in_lookup_ctx(vars))
+        } else {
+            None
+        };
         let ctx = MjValue::from_serialize(vars);
         self.env
             .render_str(template, ctx)
@@ -87,6 +143,11 @@ impl TemplateEngine {
         let compiled = self.env.compile_expression(trimmed).map_err(|e| {
             AnsibleError::Template(format!("failed to compile expression '{trimmed}': {e}"))
         })?;
+        let _guard = if may_call_lookup(trimmed) {
+            Some(ensure_vars_in_lookup_ctx(vars))
+        } else {
+            None
+        };
         let ctx = MjValue::from_serialize(vars);
         let result = compiled.eval(ctx).map_err(|e| {
             AnsibleError::Template(format!("failed to evaluate expression '{trimmed}': {e}"))
@@ -94,7 +155,8 @@ impl TemplateEngine {
         mj_to_json(&result)
     }
 
-    /// Evaluate a list of `when` conditions (logical AND, Ansible semantics).
+    /// Evaluate a list of `when` / `changed_when` / `failed_when` / `until` conditions
+    /// (logical AND, matching Ansible semantics).
     pub fn eval_when(
         &self,
         conditions: &[Value],
@@ -152,6 +214,19 @@ impl TemplateEngine {
     }
 }
 
+fn may_call_lookup(s: &str) -> bool {
+    s.contains("lookup(") || s.contains("query(") || s.contains("q(")
+}
+
+/// Ensure the thread-local lookup context carries the latest `vars` (preserving `base_dir` / `role_name` / `inline_files`).
+fn ensure_vars_in_lookup_ctx(vars: &BTreeMap<String, Value>) -> LookupGuard {
+    let mut next = ACTIVE_LOOKUP_CTX
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_default();
+    next.vars = vars.clone();
+    LookupGuard::enter(next)
+}
+
 fn strip_mustache_wrapper(s: &str) -> &str {
     if let Some(inner) = extract_single_mustache(s) {
         inner
@@ -184,6 +259,369 @@ fn mj_to_json(v: &MjValue) -> Result<Value, AnsibleError> {
 
 fn mj_err(msg: impl Into<String>) -> MjError {
     MjError::new(MjErrorKind::InvalidOperation, msg.into())
+}
+
+// ---------- Ansible Lookup Plugins (`lookup()` / `query()` / `q()`) ----------
+
+fn fn_lookup(plugin: String, rest: Rest<MjValue>, kwargs: Kwargs) -> Result<MjValue, MjError> {
+    let wantlist: bool = kwargs.get("wantlist").ok().unwrap_or(false);
+    eval_lookup_plugin(&plugin, &rest.0, &kwargs, wantlist)
+}
+
+fn fn_query(plugin: String, rest: Rest<MjValue>, kwargs: Kwargs) -> Result<MjValue, MjError> {
+    eval_lookup_plugin(&plugin, &rest.0, &kwargs, true)
+}
+
+fn eval_lookup_plugin(
+    raw_plugin: &str,
+    terms: &[MjValue],
+    kwargs: &Kwargs,
+    wantlist: bool,
+) -> Result<MjValue, MjError> {
+    let plugin = raw_plugin
+        .strip_prefix("ansible.builtin.")
+        .or_else(|| raw_plugin.strip_prefix("ansible.legacy."))
+        .unwrap_or(raw_plugin);
+
+    let ctx = ACTIVE_LOOKUP_CTX
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_default();
+
+    let results: Vec<Value> = match plugin {
+        "env" => lookup_env(terms, kwargs)?,
+        "file" => lookup_file(terms, kwargs, &ctx)?,
+        "template" => lookup_template(terms, &ctx)?,
+        "lines" => lookup_lines(terms)?,
+        "first_found" => lookup_first_found(terms, kwargs, &ctx)?,
+        other => {
+            return Err(mj_err(format!("unsupported lookup plugin '{other}'")));
+        }
+    };
+
+    if wantlist {
+        Ok(MjValue::from_serialize(&results))
+    } else if results.is_empty() {
+        Ok(MjValue::from(""))
+    } else if results.len() == 1 {
+        Ok(MjValue::from_serialize(&results[0]))
+    } else {
+        let joined: Vec<String> = results.iter().map(value_to_string).collect();
+        Ok(MjValue::from(joined.join(",")))
+    }
+}
+
+fn lookup_env(terms: &[MjValue], kwargs: &Kwargs) -> Result<Vec<Value>, MjError> {
+    let default_val: Option<MjValue> = kwargs.get("default").ok().flatten();
+    let default_json = match default_val {
+        Some(v) => Some(mj_to_json(&v).map_err(|e| mj_err(e.to_string()))?),
+        None => None,
+    };
+    let mut out = Vec::with_capacity(terms.len());
+    for t in terms {
+        let name = t.to_string();
+        match std::env::var(&name) {
+            Ok(val) => out.push(Value::String(val)),
+            Err(_) => {
+                if let Some(def) = &default_json {
+                    out.push(def.clone());
+                } else {
+                    out.push(Value::String(String::new()));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn lookup_file(
+    terms: &[MjValue],
+    kwargs: &Kwargs,
+    ctx: &LookupContext,
+) -> Result<Vec<Value>, MjError> {
+    let rstrip: bool = kwargs.get("rstrip").ok().unwrap_or(true);
+    let lstrip: bool = kwargs.get("lstrip").ok().unwrap_or(false);
+    let mut out = Vec::with_capacity(terms.len());
+    for t in terms {
+        let spec = t.to_string();
+        let Some(mut content) = resolve_lookup_file_content(&spec, "files", ctx)? else {
+            return Err(mj_err(format!("lookup('file') could not find '{spec}'")));
+        };
+        if rstrip {
+            content = content.trim_end().to_string();
+        }
+        if lstrip {
+            content = content.trim_start().to_string();
+        }
+        out.push(Value::String(content));
+    }
+    Ok(out)
+}
+
+fn lookup_template(terms: &[MjValue], ctx: &LookupContext) -> Result<Vec<Value>, MjError> {
+    if ctx.depth >= 16 {
+        return Err(mj_err("lookup('template') recursion depth limit exceeded"));
+    }
+    let engine = TemplateEngine::new();
+    let mut nested_ctx = ctx.clone();
+    nested_ctx.depth += 1;
+    let _guard = LookupGuard::enter(nested_ctx);
+
+    let mut out = Vec::with_capacity(terms.len());
+    for t in terms {
+        let spec = t.to_string();
+        let Some(src) = resolve_lookup_file_content(&spec, "templates", ctx)? else {
+            return Err(mj_err(format!(
+                "lookup('template') could not find '{spec}'"
+            )));
+        };
+        let rendered = engine
+            .render_str(&src, &ctx.vars)
+            .map_err(|e| mj_err(format!("lookup('template') failed for '{spec}': {e}")))?;
+        out.push(Value::String(rendered));
+    }
+    Ok(out)
+}
+
+fn lookup_lines(terms: &[MjValue]) -> Result<Vec<Value>, MjError> {
+    let mut out = Vec::new();
+    for t in terms {
+        let cmd_str = t.to_string();
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&cmd_str)
+            .output()
+            .map_err(|e| mj_err(format!("lookup('lines') command failed: {e}")))?;
+        if !output.status.success() {
+            return Err(mj_err(format!(
+                "lookup('lines') command '{}' returned rc={:?}",
+                cmd_str,
+                output.status.code()
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            out.push(Value::String(line.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+fn lookup_first_found(
+    terms: &[MjValue],
+    kwargs: &Kwargs,
+    ctx: &LookupContext,
+) -> Result<Vec<Value>, MjError> {
+    let mut skip: bool = kwargs.get("skip").ok().unwrap_or(false);
+    let mut candidates: Vec<String> = Vec::new();
+    let mut search_paths: Vec<String> = Vec::new();
+
+    // Optional kwargs `files` / `paths`
+    if let Ok(Some(fv)) = kwargs.get::<Option<MjValue>>("files") {
+        let jv = mj_to_json(&fv).map_err(|e| mj_err(e.to_string()))?;
+        collect_string_list(&jv, &mut candidates);
+    }
+    if let Ok(Some(pv)) = kwargs.get::<Option<MjValue>>("paths") {
+        let jv = mj_to_json(&pv).map_err(|e| mj_err(e.to_string()))?;
+        collect_string_list(&jv, &mut search_paths);
+    }
+
+    for t in terms {
+        let jv = mj_to_json(t).map_err(|e| mj_err(e.to_string()))?;
+        match jv {
+            Value::String(s) => candidates.push(s),
+            Value::Array(arr) => {
+                for item in arr {
+                    match item {
+                        Value::String(s) => candidates.push(s),
+                        Value::Object(map) => {
+                            if let Some(sk) = map.get("skip").and_then(|v| v.as_bool()) {
+                                skip = sk;
+                            }
+                            if let Some(f) = map.get("files") {
+                                collect_string_list(f, &mut candidates);
+                            }
+                            if let Some(p) = map.get("paths") {
+                                collect_string_list(p, &mut search_paths);
+                            }
+                        }
+                        other => candidates.push(value_to_string(&other)),
+                    }
+                }
+            }
+            Value::Object(map) => {
+                if let Some(sk) = map.get("skip").and_then(|v| v.as_bool()) {
+                    skip = sk;
+                }
+                if let Some(f) = map.get("files") {
+                    collect_string_list(f, &mut candidates);
+                }
+                if let Some(p) = map.get("paths") {
+                    collect_string_list(p, &mut search_paths);
+                }
+            }
+            other => candidates.push(value_to_string(&other)),
+        }
+    }
+
+    // Expand Cartesian product of (paths x files) if `paths` was provided; otherwise search `candidates` directly.
+    let mut expanded: Vec<String> = Vec::new();
+    if search_paths.is_empty() {
+        expanded = candidates;
+    } else {
+        for p in &search_paths {
+            let trimmed_p = p.trim_end_matches('/');
+            for f in &candidates {
+                if trimmed_p.is_empty() {
+                    expanded.push(f.clone());
+                } else {
+                    expanded.push(format!("{trimmed_p}/{f}"));
+                }
+            }
+        }
+    }
+
+    for cand in expanded {
+        if let Some(found) = find_lookup_file_path(&cand, ctx) {
+            return Ok(vec![Value::String(found)]);
+        }
+    }
+
+    if skip {
+        Ok(Vec::new())
+    } else {
+        Err(mj_err(
+            "lookup('first_found'): no file was found when using first_found",
+        ))
+    }
+}
+
+fn collect_string_list(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(arr) => {
+            for item in arr {
+                collect_string_list(item, out);
+            }
+        }
+        Value::Null => {}
+        other => out.push(value_to_string(other)),
+    }
+}
+
+fn find_lookup_file_path(spec: &str, ctx: &LookupContext) -> Option<String> {
+    if let Some(role) = &ctx.role_name {
+        for sub in ["files", "templates", "vars"] {
+            let key = format!("roles/{role}/{sub}/{spec}");
+            if ctx.inline_files.contains_key(&key) {
+                return Some(key);
+            }
+        }
+    }
+    if ctx.inline_files.contains_key(spec) {
+        return Some(spec.to_string());
+    }
+    for sub in ["files", "templates"] {
+        let key = format!("{sub}/{spec}");
+        if ctx.inline_files.contains_key(&key) {
+            return Some(key);
+        }
+    }
+    let p = Path::new(spec);
+    if p.is_absolute() && p.is_file() {
+        return Some(p.display().to_string());
+    }
+    if let Some(base) = &ctx.base_dir {
+        if let Some(role) = &ctx.role_name {
+            for sub in ["files", "templates", "vars"] {
+                let rp = base.join("roles").join(role).join(sub).join(p);
+                if rp.is_file() {
+                    return Some(rp.display().to_string());
+                }
+            }
+        }
+        let direct = base.join(p);
+        if direct.is_file() {
+            return Some(direct.display().to_string());
+        }
+        for sub in ["files", "templates"] {
+            let sp = base.join(sub).join(p);
+            if sp.is_file() {
+                return Some(sp.display().to_string());
+            }
+        }
+    }
+    if p.is_file() {
+        return Some(p.display().to_string());
+    }
+    None
+}
+
+fn resolve_lookup_file_content(
+    spec: &str,
+    preferred_subdir: &str,
+    ctx: &LookupContext,
+) -> Result<Option<String>, MjError> {
+    let alt_subdir = if preferred_subdir == "templates" {
+        "files"
+    } else {
+        "templates"
+    };
+    if let Some(role) = &ctx.role_name {
+        for sub in [preferred_subdir, alt_subdir] {
+            let key = format!("roles/{role}/{sub}/{spec}");
+            if let Some(content) = ctx.inline_files.get(&key) {
+                return Ok(Some(content.clone()));
+            }
+        }
+    }
+    if let Some(content) = ctx.inline_files.get(spec) {
+        return Ok(Some(content.clone()));
+    }
+    for sub in [preferred_subdir, alt_subdir] {
+        let key = format!("{sub}/{spec}");
+        if let Some(content) = ctx.inline_files.get(&key) {
+            return Ok(Some(content.clone()));
+        }
+    }
+    let p = Path::new(spec);
+    if p.is_absolute() {
+        if p.is_file() {
+            let text = fs::read_to_string(p)
+                .map_err(|e| mj_err(format!("failed reading '{}': {e}", p.display())))?;
+            return Ok(Some(text));
+        }
+        return Ok(None);
+    }
+    if let Some(base) = &ctx.base_dir {
+        if let Some(role) = &ctx.role_name {
+            for sub in [preferred_subdir, alt_subdir] {
+                let rp = base.join("roles").join(role).join(sub).join(p);
+                if rp.is_file() {
+                    let text = fs::read_to_string(&rp)
+                        .map_err(|e| mj_err(format!("failed reading '{}': {e}", rp.display())))?;
+                    return Ok(Some(text));
+                }
+            }
+        }
+        for candidate in [
+            base.join(p),
+            base.join(preferred_subdir).join(p),
+            base.join(alt_subdir).join(p),
+        ] {
+            if candidate.is_file() {
+                let text = fs::read_to_string(&candidate).map_err(|e| {
+                    mj_err(format!("failed reading '{}': {e}", candidate.display()))
+                })?;
+                return Ok(Some(text));
+            }
+        }
+    }
+    if p.is_file() {
+        let text = fs::read_to_string(p)
+            .map_err(|e| mj_err(format!("failed reading '{}': {e}", p.display())))?;
+        return Ok(Some(text));
+    }
+    Ok(None)
 }
 
 // ---------- Ansible Filters ----------
@@ -226,13 +664,26 @@ fn filter_to_yaml(value: MjValue) -> Result<String, MjError> {
     serde_yaml::to_string(&jv).map_err(|e| mj_err(format!("to_yaml error: {e}")))
 }
 
+fn filter_from_json(value: String) -> Result<MjValue, MjError> {
+    let parsed: Value =
+        serde_json::from_str(&value).map_err(|e| mj_err(format!("from_json error: {e}")))?;
+    Ok(MjValue::from_serialize(&parsed))
+}
+
+fn filter_from_yaml(value: String) -> Result<MjValue, MjError> {
+    let parsed: Value =
+        serde_yaml::from_str(&value).map_err(|e| mj_err(format!("from_yaml error: {e}")))?;
+    Ok(MjValue::from_serialize(&parsed))
+}
+
 fn filter_b64encode(value: String) -> String {
     BASE64_STD.encode(value.as_bytes())
 }
 
 fn filter_b64decode(value: String) -> Result<String, MjError> {
+    let compact: String = value.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = BASE64_STD
-        .decode(value.trim().as_bytes())
+        .decode(compact.as_bytes())
         .map_err(|e| mj_err(format!("b64decode error: {e}")))?;
     String::from_utf8(bytes).map_err(|e| mj_err(format!("b64decode utf8 error: {e}")))
 }
@@ -251,7 +702,6 @@ fn filter_regex_replace(
         .multi_line(multiline)
         .build()
         .map_err(|e| mj_err(format!("regex_replace invalid regex '{pattern}': {e}")))?;
-    // Convert Python/Ansible backreferences `\1`, `\2` -> Rust regex `$1`, `$2`
     let rust_rep = convert_backreferences(&rep);
     Ok(re.replace_all(&value, rust_rep.as_str()).into_owned())
 }
@@ -442,6 +892,17 @@ fn filter_unique(value: MjValue) -> Result<MjValue, MjError> {
     Ok(MjValue::from_serialize(&out))
 }
 
+fn filter_hash(value: String, algo: Option<String>) -> Result<String, MjError> {
+    let kind = algo.unwrap_or_else(|| "sha1".to_string());
+    match kind.to_ascii_lowercase().as_str() {
+        "sha256" => {
+            let digest = Sha256::digest(value.as_bytes());
+            Ok(hex::encode(digest))
+        }
+        other => Err(mj_err(format!("unsupported hash algorithm '{other}'"))),
+    }
+}
+
 // ---------- Ansible Tests ----------
 
 fn test_changed(value: MjValue) -> bool {
@@ -458,4 +919,27 @@ fn test_skipped(value: MjValue) -> bool {
 
 fn test_succeeded(value: MjValue) -> bool {
     !test_failed(value)
+}
+
+fn test_search(value: String, pattern: String) -> Result<bool, MjError> {
+    let re = RegexBuilder::new(&pattern)
+        .build()
+        .map_err(|e| mj_err(format!("search invalid regex '{pattern}': {e}")))?;
+    Ok(re.is_match(&value))
+}
+
+fn test_match(value: String, pattern: String) -> Result<bool, MjError> {
+    let anchored = format!("^(?:{pattern})");
+    let re = RegexBuilder::new(&anchored)
+        .build()
+        .map_err(|e| mj_err(format!("match invalid regex '{pattern}': {e}")))?;
+    Ok(re.is_match(&value))
+}
+
+fn test_truthy(value: MjValue) -> bool {
+    mj_to_json(&value).is_ok_and(|j| is_jinja_truthy(&j))
+}
+
+fn test_falsy(value: MjValue) -> bool {
+    !test_truthy(value)
 }

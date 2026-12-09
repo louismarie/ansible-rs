@@ -253,6 +253,7 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
         r#become: args.r#become,
         become_user: args.become_user,
         inline_files: BTreeMap::new(),
+        mock_ssh: None,
     };
 
     let report = run_playbook(&inventory, &playbook, &options)?;
@@ -409,7 +410,12 @@ fn print_task_record(rec: &TaskRecord) {
                 print!("{d}");
             }
             let label = status_label(item.status);
-            println!("{label}: [{}] => (item={})", rec.host, item.item);
+            let display_item = item
+                .label
+                .as_deref()
+                .map(String::from)
+                .unwrap_or_else(|| item.item.to_string());
+            println!("{label}: [{}] => (item={display_item})", rec.host);
         }
         if rec.ignored {
             println!("...ignoring");

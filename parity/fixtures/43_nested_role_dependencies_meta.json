@@ -1,0 +1,25 @@
+{
+  "inventory": "[web]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "roles/base_os/defaults/main.yml": "os_pkg: curl\n",
+    "roles/base_os/tasks/main.yml": "- name: Base OS init line\n  lineinfile:\n    path: /out/order.log\n    line: \"1:base_os:{{ os_pkg }}\"\n    create: true\n    mode: \"0644\"\n- name: Record base_os run count\n  set_fact:\n    base_runs: \"{{ (base_runs | default(0) | int) + 1 }}\"\n",
+    "roles/middleware/meta/main.yml": "dependencies:\n  - role: base_os\n",
+    "roles/middleware/defaults/main.yml": "mw_port: 8000\n",
+    "roles/middleware/tasks/main.yml": "- name: Middleware init line\n  lineinfile:\n    path: /out/order.log\n    line: \"2:middleware:{{ mw_port }}\"\n    create: true\n    mode: \"0644\"\n",
+    "roles/web_app/meta/main.yml": "dependencies:\n  - role: middleware\n    vars:\n      mw_port: 8080\n  - role: base_os\n",
+    "roles/web_app/tasks/main.yml": "- name: Web app init line\n  lineinfile:\n    path: /out/order.log\n    line: \"3:web_app:{{ app_name }}\"\n    create: true\n    mode: \"0644\"\n- name: Assert base_os ran only once (allow_duplicates=false)\n  assert:\n    that:\n      - base_runs | int == 1\n"
+  },
+  "playbook": "- name: Test nested role meta/main.yml dependencies and deduplication\n  hosts: web\n  gather_facts: false\n  roles:\n    - role: web_app\n      vars:\n        app_name: storefront\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 3, "failed": 0 }
+  },
+  "expected_files": {
+    "out/order.log": {
+      "exists": true,
+      "content": "1:base_os:curl\n2:middleware:8080\n3:web_app:storefront\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

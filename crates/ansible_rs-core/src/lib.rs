@@ -25,18 +25,18 @@ pub use inventory::{
 pub use modules::{compute_unified_diff, sha256_hex, ModuleOutput};
 pub use playbook::{
     parse_playbook, parse_playbook_file, parse_playbook_file_with_vault, parse_playbook_with_vault,
-    parse_tasks_yaml_with_vault, parse_vars_yaml_with_vault, Play, Playbook, RoleRef, TaskAction,
-    TaskSpec,
+    parse_role_meta_yaml_with_vault, parse_tasks_yaml_with_vault, parse_vars_yaml_with_vault,
+    LoopControl, Play, Playbook, RoleMeta, RoleRef, TaskAction, TaskSpec,
 };
 pub use runner::{
     run_playbook, should_run_tags, HostRecap, LoopItemRecord, PlaybookReport, RunOptions,
     TaskRecord, TaskStatus,
 };
 pub use ssh::{
-    shell_escape, CommandResult, LocalTransport, MockSshTransport, SshConfig, SshTransport,
-    Transport,
+    shell_escape, CommandResult, LocalTransport, MockSshTransport, RemoteStat, SshConfig,
+    SshTransport, Transport,
 };
-pub use template::TemplateEngine;
+pub use template::{LookupContext, LookupGuard, TemplateEngine};
 pub use value::{is_jinja_truthy, parse_extra_var, parse_ini_value, to_ansible_bool};
 pub use vault::{
     decrypt_bytes, decrypt_string, encrypt_bytes, encrypt_bytes_with_salt, encrypt_string,

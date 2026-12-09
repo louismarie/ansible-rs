@@ -1,0 +1,18 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "options": {
+    "allow_commands": true
+  },
+  "playbook": "- name: Test changed_when and failed_when Jinja2 boolean expressions and lists\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Read-only command with changed_when false\n      command: echo status=clean\n      register: c1\n      changed_when: false\n    - name: List changed_when all true (ANDed)\n      command: echo APPLY_DELTA\n      register: c2\n      changed_when:\n        - c2.rc == 0\n        - \"'APPLY' in c2.stdout\"\n    - name: List changed_when partially false (ANDed -> not changed)\n      command: echo APPLY_DELTA\n      register: c3\n      changed_when:\n        - c3.rc == 0\n        - \"'NOPE' in c3.stdout\"\n    - name: Non-zero exit tolerated via failed_when list\n      shell: \"echo WARN_ONLY >&2; exit 2\"\n      register: c4\n      changed_when: false\n      failed_when:\n        - c4.rc != 0\n        - \"'FATAL' in c4.stderr\"\n    - name: Zero exit turned into ignored failure via failed_when\n      command: echo ERR_DETECTED\n      register: c5\n      changed_when: false\n      failed_when: \"'ERR_DETECTED' in c5.stdout\"\n      ignore_errors: true\n    - name: Assert registered states\n      assert:\n        that:\n          - not c1.changed\n          - c2.changed\n          - not c3.changed\n          - c4.rc == 2\n          - not c4.failed\n          - c5.failed\n",
+  "expected_recap": {
+    "localhost": { "ok": 6, "changed": 1, "failed": 0, "ignored": 1 }
+  },
+  "expected_tasks": [
+    { "task": "Read-only command with changed_when false", "status": "ok", "changed": false },
+    { "task": "List changed_when all true (ANDed)", "status": "changed", "changed": true },
+    { "task": "List changed_when partially false (ANDed -> not changed)", "status": "ok", "changed": false },
+    { "task": "Non-zero exit tolerated via failed_when list", "status": "ok", "changed": false },
+    { "task": "Zero exit turned into ignored failure via failed_when", "status": "ignored" }
+  ]
+}

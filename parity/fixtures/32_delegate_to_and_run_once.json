@@ -1,0 +1,33 @@
+{
+  "inventory": "[app]\napp01 role=primary\napp02 role=secondary\napp03 role=worker\n",
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Test delegate_to and run_once propagation\n  hosts: app\n  gather_facts: false\n  tasks:\n    - name: Write cluster marker once on localhost\n      copy:\n        content: \"leader={{ inventory_hostname }} role={{ role }}\\n\"\n        dest: /out/cluster_init.txt\n        mode: \"0644\"\n      delegate_to: localhost\n      run_once: true\n      register: init_reg\n    - name: Publish shared fact once to all hosts\n      set_fact:\n        cluster_leader: \"{{ inventory_hostname }}\"\n      run_once: true\n    - name: Verify all hosts received run_once register and fact\n      assert:\n        that:\n          - init_reg is defined\n          - cluster_leader == 'app01'\n    - name: Delegate per-host report to localhost\n      copy:\n        content: \"host={{ inventory_hostname }} leader={{ cluster_leader }}\\n\"\n        dest: \"/out/node_{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n      delegate_to: localhost\n",
+  "expected_recap": {
+    "app01": { "ok": 4, "changed": 2, "failed": 0 },
+    "app02": { "ok": 2, "changed": 1, "failed": 0 },
+    "app03": { "ok": 2, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "out/cluster_init.txt": {
+      "exists": true,
+      "content": "leader=app01 role=primary\n",
+      "mode": "0644"
+    },
+    "out/node_app01.txt": {
+      "exists": true,
+      "content": "host=app01 leader=app01\n",
+      "mode": "0644"
+    },
+    "out/node_app02.txt": {
+      "exists": true,
+      "content": "host=app02 leader=app01\n",
+      "mode": "0644"
+    },
+    "out/node_app03.txt": {
+      "exists": true,
+      "content": "host=app03 leader=app01\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

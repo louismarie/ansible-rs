@@ -1,0 +1,18 @@
+{
+  "live_ssh_container": true,
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_port=2222 ansible_user=deploy\n",
+  "inline_files": {
+    "templates/app.conf.j2": "host={{ inventory_hostname }}\nenv={{ app_env }}\nport={{ app_port }}\n"
+  },
+  "playbook": "- name: End-to-end SSH multi-module playbook with become and idempotency\n  hosts: targets\n  gather_facts: false\n  vars:\n    app_env: production\n    app_port: 8443\n  tasks:\n    - name: Create remote app directory\n      file:\n        path: \"{{ ssh_root }}\"\n        state: directory\n        mode: \"0755\"\n    - name: Copy static config file over SSH\n      copy:\n        content: \"MODE=strict\\n\"\n        dest: \"{{ ssh_root }}/static.env\"\n        mode: \"0644\"\n    - name: Render Jinja2 template over SSH\n      template:\n        src: app.conf.j2\n        dest: \"{{ ssh_root }}/app.conf\"\n        mode: \"0640\"\n    - name: Manage line via lineinfile over SSH\n      lineinfile:\n        path: \"{{ ssh_root }}/lines.env\"\n        regexp: \"^VERSION=\"\n        line: \"VERSION=2\"\n        create: true\n        mode: \"0644\"\n    - name: Manage block via blockinfile over SSH\n      blockinfile:\n        path: \"{{ ssh_root }}/block.env\"\n        create: true\n        mode: \"0644\"\n        block: |\n          EXTRA_A=10\n          EXTRA_B=20\n    - name: Create symlink over SSH\n      file:\n        src: \"{{ ssh_root }}/app.conf\"\n        dest: \"{{ ssh_root }}/current.conf\"\n        state: link\n    - name: Write root-owned file with become=true over SSH\n      copy:\n        content: \"escalated=yes\\n\"\n        dest: \"{{ ssh_root }}/root_only.txt\"\n        mode: \"0600\"\n      become: true\n      become_user: root\n    - name: Stat remote template file over SSH\n      stat:\n        path: \"{{ ssh_root }}/app.conf\"\n      register: conf_stat\n    - name: Run read-only command over SSH\n      command: echo ssh-cmd-ok\n      register: cmd_out\n      changed_when: false\n    - name: Run idempotent shell command guarded by creates over SSH\n      shell: \"echo 'bootstrapped' > '{{ ssh_root }}/boot.flag'\"\n      args:\n        creates: \"{{ ssh_root }}/boot.flag\"\n    - name: Fetch remote rendered config back to controller\n      fetch:\n        src: \"{{ ssh_root }}/app.conf\"\n        dest: \"{{ fetch_dest }}\"\n        flat: true\n    - name: Assert remote stat and command outputs\n      assert:\n        that:\n          - conf_stat.stat.exists\n          - conf_stat.stat.isreg\n          - conf_stat.stat.mode == '0640'\n          - cmd_out.rc == 0\n          - cmd_out.stdout == 'ssh-cmd-ok'\n",
+  "expected_recap": {
+    "sshnode": { "ok": 12, "changed": 9, "failed": 0 }
+  },
+  "expected_files": {
+    "fetched/app.conf": {
+      "exists": true,
+      "content": "host=sshnode\nenv=production\nport=8443\n"
+    }
+  },
+  "verify_idempotent": true
+}

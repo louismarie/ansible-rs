@@ -1,0 +1,18 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "options": {
+    "allow_commands": true
+  },
+  "playbook": "- name: Test until retries polling loop\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Poll shell counter until attempt 3\n      shell: \"n=$(cat 'out/poll.cnt' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > 'out/poll.cnt'; echo ready=$n\"\n      register: poll\n      until: poll.stdout == 'ready=3'\n      retries: 5\n      delay: 0\n    - name: Assert polling converged on attempt 3\n      assert:\n        that:\n          - poll.attempts == 3\n          - poll.stdout == 'ready=3'\n          - poll.rc == 0\n    - name: Record polling result\n      copy:\n        content: \"attempts={{ poll.attempts }} out={{ poll.stdout }}\\n\"\n        dest: /out/poll_result.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "out/poll_result.txt": {
+      "exists": true,
+      "content": "attempts=3 out=ready=3\n",
+      "mode": "0644"
+    }
+  }
+}

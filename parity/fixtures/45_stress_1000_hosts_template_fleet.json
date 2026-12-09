@@ -1,0 +1,10 @@
+{
+  "benchmark_scale": {
+    "hosts": 1000,
+    "tasks": 10,
+    "mode": "template_fleet"
+  },
+  "options": {
+    "forks": 32
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "vault_password": "pass3-vars-vault",
+  "preseed_dirs": [
+    "out"
+  ],
+  "inline_files": {
+    "vars/common.yml": "app_tier: production\napp_port: 8443\ninline_secret: !vault |\n  $ANSIBLE_VAULT;1.1;AES256\n  61303963383265616530373735613263663931383739333464633263343931646438613934366131\n  3663643562336339616233353536623037333861373161300a326266303363333934663163306562\n  65333830636166663037323437626439396265336635666439646632383162383135323261346162\n  3665346136323833660a336636646439373464313937383631316237633563346665643137383437\n  3333\n",
+    "vars/secrets.yml": "$ANSIBLE_VAULT;1.1;AES256\n66656663663933656266656239363764623265633565363036616531646365643863303236643863\n3661663331663166376338353630313832373865626234360a623331623730653936313763373163\n66303533663065313934323534656233343232386137663366336361386562303865653637626564\n3136616635623835350a616539623861323164633634313765646234666663636439343431663938\n64363362386330616362663239356339326163613161663639643135316462353339666561336163\n61393963633261306235633463623030643566653964333362623736663463323739323338343864\n313965663537383065326134323134376662\n"
+  },
+  "playbook": "- name: Load vars_files including fallback list, inline !vault, and full-file encrypted vault\n  hosts: localhost\n  gather_facts: false\n  vars_files:\n    - [\"vars/override_missing.yml\", \"vars/common.yml\"]\n    - vars/secrets.yml\n  tasks:\n    - name: Verify decrypted vars_files variables\n      assert:\n        that:\n          - app_tier == 'production'\n          - app_port == 8443\n          - inline_secret == 'inline_tok_9876'\n          - vault_db_user == 'admin_prod'\n          - vault_db_pass == 'ultra_secret_2026'\n    - name: Write combined config\n      copy:\n        content: \"tier={{ app_tier }} port={{ app_port }} user={{ vault_db_user }} pass={{ vault_db_pass }} inline={{ inline_secret }}\\n\"\n        dest: /out/vars_files.env\n        mode: \"0600\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/vars_files.env": {
+      "exists": true,
+      "content": "tier=production port=8443 user=admin_prod pass=ultra_secret_2026 inline=inline_tok_9876\n",
+      "mode": "0600"
+    }
+  },
+  "verify_idempotent": true
+}
