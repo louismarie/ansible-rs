@@ -314,6 +314,90 @@
       "category": "ssh",
       "description": "Adversarial SSH shell quoting safety (quotes, $(), backticks, spaces, leading dashes -rf, UTF-8) verified live over Docker OpenSSH against ansible-core",
       "fixture": "fixtures/52_ssh_adversarial_quoting_and_filenames.json"
+    },
+    {
+      "id": "53_module_replace_backup_and_scoping",
+      "category": "modules",
+      "description": "replace module multiline regex with after/before scoping, backup=true (backup_file verification), --check --diff, and run-2 idempotency",
+      "fixture": "fixtures/53_module_replace_backup_and_scoping.json"
+    },
+    {
+      "id": "54_module_unarchive_zip_and_creates",
+      "category": "modules",
+      "description": "unarchive module .zip (remote_src) and .tar.gz extraction with creates: idempotent skip and run-2 idempotency",
+      "fixture": "fixtures/54_module_unarchive_zip_and_creates.json"
+    },
+    {
+      "id": "55_module_unarchive_zip_slip_rejection",
+      "category": "security",
+      "description": "unarchive strict zip-slip and tar-slip path-traversal rejection blocking ../../ escape entries in .zip and .tar.gz archives",
+      "fixture": "fixtures/55_module_unarchive_zip_slip_rejection.json"
+    },
+    {
+      "id": "56_module_get_url_guards_and_force_skip",
+      "category": "modules",
+      "description": "get_url HTTP download with sha256 checksum verification, force=false idempotent skip, directory dest, and checksum mismatch rejection",
+      "fixture": "fixtures/56_module_get_url_guards_and_force_skip.json"
+    },
+    {
+      "id": "57_module_uri_rest_methods_and_changed_when",
+      "category": "modules",
+      "description": "uri module HTTP GET/POST/PUT/DELETE with body_format=json, custom headers, status_code list, return_content=true, and changed_when",
+      "fixture": "fixtures/57_module_uri_rest_methods_and_changed_when.json"
+    },
+    {
+      "id": "58_module_wait_for_port_file_regex",
+      "category": "modules",
+      "description": "wait_for module live TCP port readiness, file path exists + search_regex named capture groups, state=absent, and bounded timeout",
+      "fixture": "fixtures/58_module_wait_for_port_file_regex.json"
+    },
+    {
+      "id": "59_module_cron_idempotent_lifecycle",
+      "category": "modules",
+      "description": "cron module idempotent managed #Ansible: <name> crontab blocks (update, add disabled special_time, remove state=absent, --check --diff)",
+      "fixture": "fixtures/59_module_cron_idempotent_lifecycle.json"
+    },
+    {
+      "id": "60_jinja2_complete_filter_pipeline",
+      "category": "templates",
+      "description": "Complete 21-filter Ansible Jinja2 pipeline (regex_replace/search/findall, combine recursive, dict2items/items2dict, selectattr/rejectattr/map, b64, sha256, json/nice_yaml, ternary, path, flatten, unique)",
+      "fixture": "fixtures/60_jinja2_complete_filter_pipeline.json"
+    },
+    {
+      "id": "61_serial_rolling_batches_and_percentages",
+      "category": "playbook",
+      "description": "Rolling deployment serial: [1, '50%', 2] batch ordering, ansible_play_batch, per-batch run_once, and per-batch handler flushes",
+      "fixture": "fixtures/61_serial_rolling_batches_and_percentages.json"
+    },
+    {
+      "id": "62_serial_max_fail_percentage_abort",
+      "category": "playbook",
+      "description": "Rolling deployment max_fail_percentage abort guard halting current and remaining serial batches when failure threshold is exceeded",
+      "fixture": "fixtures/62_serial_max_fail_percentage_abort.json"
+    },
+    {
+      "id": "63_serial_max_fail_percentage_within_limit",
+      "category": "playbook",
+      "description": "Rolling deployment max_fail_percentage exact > boundary continuing remaining hosts and batches when failure rate equals threshold",
+      "fixture": "fixtures/63_serial_max_fail_percentage_within_limit.json"
+    },
+    {
+      "id": "64_delegate_to_run_once_advanced",
+      "category": "playbook",
+      "description": "Advanced delegate_to (dynamic templated host + localhost), delegate_facts=true, and run_once=true fleet manifest aggregation",
+      "fixture": "fixtures/64_delegate_to_run_once_advanced.json"
+    },
+    {
+      "id": "65_cli_limit_tags_skip_tags_start_at_task",
+      "category": "playbook",
+      "description": "Combined CLI --limit, --tags, --skip-tags, and --start-at-task execution gating verified live against ansible-playbook",
+      "fixture": "fixtures/65_cli_limit_tags_skip_tags_start_at_task.json"
+    },
+    {
+      "id": "66_ssh_become_and_production_modules_live",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH parity for become/become_user (root & deploy), replace, cron, wait_for, unarchive, and fetch with run-2 idempotency",
+      "fixture": "fixtures/66_ssh_become_and_production_modules_live.json"
     }
   ]
 }

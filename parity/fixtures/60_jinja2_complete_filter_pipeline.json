@@ -1,0 +1,32 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Comprehensive 21-filter Jinja2 pipeline verified live against ansible-core\n  hosts: localhost\n  gather_facts: false\n  vars:\n    servers:\n      - { name: web1, state: active, port: 80 }\n      - { name: web2, state: inactive, port: 8080 }\n      - { name: api1, state: active, port: 443 }\n    nested: [1, [2, [3, 4]], 5]\n    dups: [a, b, a, c, b]\n    d1: { a: 1, sub: { x: 10, y: 20 } }\n    d2: { b: 2, sub: { y: 99, z: 30 } }\n    raw_json: '{\"k\":\"v\",\"n\":7}'\n    raw_yaml: \"role: worker\\ncount: 3\\n\"\n    sample_path: \"/usr/share/nginx/sites-enabled/app.conf\"\n  tasks:\n    - name: Compute all 21 Jinja2 filters into facts\n      set_fact:\n        f_regex_replace: \"{{ 'app-v12-beta' | regex_replace('v([0-9]+)', 'rel_\\\\g<1>') }}\"\n        f_regex_search: \"{{ 'build-2026.12-ok' | regex_search('[0-9]+[.][0-9]+') }}\"\n        f_regex_findall: \"{{ 'p80 p443 p8080' | regex_findall('[0-9]+') }}\"\n        f_combine: \"{{ d1 | combine(d2, recursive=true) }}\"\n        f_d2i: \"{{ {'alpha': 1, 'beta': 2} | dict2items }}\"\n        f_i2d: \"{{ [{'key': 'x', 'value': 10}, {'key': 'y', 'value': 20}] | items2dict }}\"\n        f_selectattr: \"{{ servers | selectattr('state', 'equalto', 'active') | map(attribute='name') | list }}\"\n        f_rejectattr: \"{{ servers | rejectattr('state', 'equalto', 'active') | map(attribute='port') | list }}\"\n        f_b64enc: \"{{ 'ansible-rs' | b64encode }}\"\n        f_b64dec: \"{{ 'YW5zaWJsZS1ycw==' | b64decode }}\"\n        f_hash: \"{{ 'ansible-rs' | hash('sha256') }}\"\n        f_from_json: \"{{ raw_json | from_json }}\"\n        f_from_yaml: \"{{ raw_yaml | from_yaml }}\"\n        f_json_roundtrip: \"{{ d1 | to_json | from_json }}\"\n        f_ternary_t: \"{{ true | ternary('ON', 'OFF') }}\"\n        f_ternary_f: \"{{ false | ternary('ON', 'OFF') }}\"\n        f_ternary_n: \"{{ None | ternary('ON', 'OFF', 'UNSET') }}\"\n        f_basename: \"{{ sample_path | basename }}\"\n        f_dirname: \"{{ sample_path | dirname }}\"\n        f_flatten_all: \"{{ nested | flatten }}\"\n        f_flatten_1: \"{{ nested | flatten(levels=1) }}\"\n        f_unique: \"{{ dups | unique }}\"\n    - name: Render combined filter outputs to file\n      copy:\n        content: |\n          regex_replace={{ f_regex_replace }}\n          regex_search={{ f_regex_search }}\n          regex_findall={{ f_regex_findall | join(',') }}\n          combine_y={{ f_combine.sub.y }}\n          d2i_count={{ f_d2i | length }}\n          i2d_x={{ f_i2d.x }}\n          selectattr={{ f_selectattr | join(',') }}\n          rejectattr={{ f_rejectattr | join(',') }}\n          b64={{ f_b64enc }}->{{ f_b64dec }}\n          hash={{ f_hash }}\n          from_json={{ f_from_json.k }}:{{ f_from_json.n }}\n          from_yaml={{ f_from_yaml.role }}:{{ f_from_yaml.count }}\n          json_rt={{ f_json_roundtrip.sub.x }}\n          ternary={{ f_ternary_t }}/{{ f_ternary_f }}/{{ f_ternary_n }}\n          path={{ f_dirname }}|{{ f_basename }}\n          flatten_all={{ f_flatten_all | join(',') }}\n          flatten_1_len={{ f_flatten_1 | length }}\n          unique={{ f_unique | join(',') }}\n          nice_yaml:\n          {{ f_combine | to_nice_yaml | trim }}\n        dest: /out/filters.txt\n    - name: Assert all 21 filters produced exact expected values\n      assert:\n        that:\n          - f_regex_replace == 'app-rel_12-beta'\n          - f_regex_search == '2026.12'\n          - f_regex_findall == ['80', '443', '8080']\n          - f_combine.sub.x == 10\n          - f_combine.sub.y == 99\n          - f_combine.sub.z == 30\n          - f_i2d.y == 20\n          - f_selectattr == ['web1', 'api1']\n          - f_rejectattr == [8080]\n          - f_b64dec == 'ansible-rs'\n          - f_json_roundtrip.a == 1\n          - f_ternary_t == 'ON'\n          - f_ternary_f == 'OFF'\n          - f_ternary_n == 'UNSET'\n          - f_basename == 'app.conf'\n          - f_dirname == '/usr/share/nginx/sites-enabled'\n          - f_flatten_all == [1, 2, 3, 4, 5]\n          - f_flatten_1 == [1, 2, [3, 4], 5]\n          - f_unique == ['a', 'b', 'c']\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "out/filters.txt": {
+      "exists": true,
+      "contains": [
+        "regex_replace=app-rel_12-beta",
+        "regex_search=2026.12",
+        "regex_findall=80,443,8080",
+        "combine_y=99",
+        "selectattr=web1,api1",
+        "rejectattr=8080",
+        "b64=YW5zaWJsZS1ycw==->ansible-rs",
+        "from_json=v:7",
+        "from_yaml=worker:3",
+        "json_rt=10",
+        "ternary=ON/OFF/UNSET",
+        "path=/usr/share/nginx/sites-enabled|app.conf",
+        "flatten_all=1,2,3,4,5",
+        "flatten_1_len=4",
+        "unique=a,b,c",
+        "    y: 99"
+      ]
+    }
+  },
+  "verify_idempotent": true
+}

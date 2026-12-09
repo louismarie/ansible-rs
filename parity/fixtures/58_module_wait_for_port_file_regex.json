@@ -1,0 +1,22 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["var", "out"],
+  "mock_http_routes": {
+    "/ping": {
+      "status": 200,
+      "content_type": "text/plain",
+      "body": "pong"
+    }
+  },
+  "playbook": "- name: Test wait_for TCP port ready, file path exists + search_regex, state=absent, and bounded timeout\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Wait for live local TCP port\n      ansible.builtin.wait_for:\n        host: 127.0.0.1\n        port: \"{{ mock_http_port }}\"\n        state: started\n        timeout: 5\n      register: port_res\n    - name: Create service log file\n      copy:\n        content: \"init=ok\\nLISTENING version=4.2.0 port=8080\\n\"\n        dest: /var/service.log\n    - name: Wait for file and search_regex\n      ansible.builtin.wait_for:\n        path: /var/service.log\n        search_regex: 'version=(?P<ver>[0-9.]+)'\n        timeout: 5\n      register: file_res\n    - name: Wait for absent lock file\n      ansible.builtin.wait_for:\n        path: /var/absent.lock\n        state: absent\n        timeout: 2\n      register: absent_res\n    - name: Bounded timeout failure on missing file\n      ansible.builtin.wait_for:\n        path: /var/never_appears.flag\n        timeout: 1\n        sleep: 1\n      register: timeout_res\n      ignore_errors: true\n    - name: Write matched regex result\n      copy:\n        content: \"ver={{ file_res.match_groupdict.ver }}\\n\"\n        dest: /out/wait_result.txt\n    - name: Assert wait_for behaviors\n      assert:\n        that:\n          - not port_res.changed\n          - not file_res.changed\n          - not absent_res.changed\n          - file_res.match_groupdict.ver == '4.2.0'\n          - timeout_res.failed\n",
+  "expected_recap": {
+    "localhost": { "ok": 7, "changed": 2, "failed": 0, "ignored": 1 }
+  },
+  "expected_files": {
+    "out/wait_result.txt": {
+      "exists": true,
+      "content": "ver=4.2.0\n"
+    }
+  },
+  "verify_idempotent": true
+}

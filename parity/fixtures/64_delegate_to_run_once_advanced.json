@@ -1,0 +1,17 @@
+{
+  "inventory": "[app]\napp1\napp2\napp3\n\n[control]\nbastion role_tag=ctrl\n",
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Advanced delegate_to, delegate_facts, and run_once across multi-host fleet\n  hosts: app\n  gather_facts: false\n  vars:\n    control_node: bastion\n  tasks:\n    - name: Set delegated fact onto bastion using templated delegate_to\n      set_fact:\n        bastion_marker: \"recorded-from-{{ inventory_hostname }}\"\n      delegate_to: \"{{ control_node }}\"\n      delegate_facts: true\n      run_once: true\n    - name: Write fleet manifest once on localhost\n      copy:\n        content: \"hosts={{ ansible_play_hosts | join(',') }} bastion={{ hostvars['bastion'].bastion_marker }}\\n\"\n        dest: /out/fleet_manifest.txt\n      delegate_to: localhost\n      run_once: true\n    - name: Verify bastion fact is visible to every app host\n      assert:\n        that:\n          - hostvars['bastion'].bastion_marker == 'recorded-from-app1'\n",
+  "expected_recap": {
+    "app1": { "ok": 3, "changed": 1, "failed": 0 },
+    "app2": { "ok": 1, "changed": 0, "failed": 0 },
+    "app3": { "ok": 1, "changed": 0, "failed": 0 }
+  },
+  "expected_files": {
+    "out/fleet_manifest.txt": {
+      "exists": true,
+      "content": "hosts=app1,app2,app3 bastion=recorded-from-app1\n"
+    }
+  },
+  "verify_idempotent": true
+}

@@ -22,11 +22,12 @@ pub use inventory::{
     parse_inventory_file, parse_inventory_file_with_vault, parse_inventory_with_vault,
     parse_yaml_inventory, parse_yaml_inventory_with_vault, Inventory, ResolvedInventory,
 };
-pub use modules::{compute_unified_diff, sha256_hex, ModuleOutput};
+pub use modules::{compute_unified_diff, sha256_hex, validate_archive_entry_path, ModuleOutput};
 pub use playbook::{
-    parse_playbook, parse_playbook_file, parse_playbook_file_with_vault, parse_playbook_with_vault,
-    parse_role_meta_yaml_with_vault, parse_tasks_yaml_with_vault, parse_vars_yaml_with_vault,
-    LoopControl, Play, Playbook, RoleMeta, RoleRef, TaskAction, TaskSpec,
+    compute_serial_batches, parse_playbook, parse_playbook_file, parse_playbook_file_with_vault,
+    parse_playbook_with_vault, parse_role_meta_yaml_with_vault, parse_tasks_yaml_with_vault,
+    parse_vars_yaml_with_vault, LoopControl, Play, Playbook, RoleMeta, RoleRef, SerialSpec,
+    TaskAction, TaskSpec,
 };
 pub use runner::{
     run_playbook, should_run_tags, HostRecap, LoopItemRecord, PlaybookReport, RunOptions,

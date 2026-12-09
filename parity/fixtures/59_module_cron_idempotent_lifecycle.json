@@ -1,0 +1,19 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["etc/cron.d"],
+  "preseed_files": {
+    "etc/cron.d/release_jobs": "#Ansible: db_backup\n15 2 * * * deploy /usr/local/bin/old_backup.sh\n#Ansible: stale_job\n*/5 * * * * deploy /usr/local/bin/stale.sh\n"
+  },
+  "playbook": "- name: Test cron module add, update, disabled special_time, remove, check/diff, and idempotency\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Update existing db_backup cron entry\n      ansible.builtin.cron:\n        name: db_backup\n        minute: \"30\"\n        hour: \"4\"\n        user: deploy\n        job: /usr/local/bin/backup.sh\n        cron_file: /etc/cron.d/release_jobs\n    - name: Add disabled reboot cron entry\n      ansible.builtin.cron:\n        name: boot_warm\n        special_time: reboot\n        user: deploy\n        job: /usr/local/bin/warm.sh\n        disabled: true\n        cron_file: /etc/cron.d/release_jobs\n    - name: Remove stale cron entry\n      ansible.builtin.cron:\n        name: stale_job\n        state: absent\n        cron_file: /etc/cron.d/release_jobs\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 3, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/cron.d/release_jobs": {
+      "exists": true,
+      "content": "#Ansible: db_backup\n30 4 * * * deploy /usr/local/bin/backup.sh\n#Ansible: boot_warm\n#@reboot deploy /usr/local/bin/warm.sh\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

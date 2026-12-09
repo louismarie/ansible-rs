@@ -298,3 +298,65 @@ fn cli_vault_view_preserves_binary_bytes_and_no_log_redacts_stdout() {
     assert!(json_out.status.success());
     assert!(!String::from_utf8_lossy(&json_out.stdout).contains(secret));
 }
+
+#[test]
+fn cli_start_at_task_and_ansible_stdout_callback_json() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = tmp.path().join("hosts.ini");
+    let pb = tmp.path().join("site.yml");
+    fs::write(&inv, "[web]\nweb1\nweb2\n[db]\ndb1\n").expect("inv");
+    fs::write(
+        &pb,
+        r#"
+- name: CLI flags parity
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Step 1 skip before start
+      set_fact: { ran_1: true }
+      tags: [deploy]
+    - name: Step 2 start here
+      set_fact: { ran_2: true }
+      tags: [deploy]
+    - name: Step 3 skip by tag
+      set_fact: { ran_3: true }
+      tags: [deploy, slow]
+    - name: Step 4 final
+      set_fact: { ran_4: true }
+      tags: [deploy]
+"#,
+    )
+    .expect("pb");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["playbook", "-i"])
+        .arg(&inv)
+        .arg(&pb)
+        .args([
+            "--limit",
+            "web:!web2",
+            "--tags",
+            "deploy",
+            "--skip-tags",
+            "slow",
+            "--start-at-task",
+            "Step 2 start here",
+        ])
+        .env("ANSIBLE_STDOUT_CALLBACK", "json")
+        .output()
+        .expect("run");
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).expect("ANSIBLE_STDOUT_CALLBACK=json");
+    assert_eq!(rep["recap"]["web1"]["ok"], 2);
+    assert!(rep["recap"].get("web2").is_none());
+    assert!(rep["recap"].get("db1").is_none());
+    assert!(rep["host_facts"]["web1"].get("ran_1").is_none());
+    assert_eq!(rep["host_facts"]["web1"]["ran_2"], true);
+    assert!(rep["host_facts"]["web1"].get("ran_3").is_none());
+    assert_eq!(rep["host_facts"]["web1"]["ran_4"], true);
+}

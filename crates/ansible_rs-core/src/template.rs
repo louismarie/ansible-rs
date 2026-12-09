@@ -8,7 +8,7 @@ use minijinja::{
 };
 use regex::RegexBuilder;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -74,6 +74,7 @@ fn configure_env(undefined: UndefinedBehavior) -> Environment<'static> {
     env.add_filter("to_json", filter_to_json);
     env.add_filter("to_nice_json", filter_to_nice_json);
     env.add_filter("to_yaml", filter_to_yaml);
+    env.add_filter("to_nice_yaml", filter_to_nice_yaml);
     env.add_filter("from_json", filter_from_json);
     env.add_filter("from_yaml", filter_from_yaml);
     env.add_filter("b64encode", filter_b64encode);
@@ -93,8 +94,11 @@ fn configure_env(undefined: UndefinedBehavior) -> Environment<'static> {
     env.add_filter("items2dict", filter_items2dict);
     env.add_filter("unique", filter_unique);
     env.add_filter("hash", filter_hash);
+    env.add_filter("ternary", filter_ternary);
+    env.add_filter("flatten", filter_flatten);
 
     // Ansible tests
+    env.add_test("equalto", test_equalto);
     env.add_test("changed", test_changed);
     env.add_test("failed", test_failed);
     env.add_test("skipped", test_skipped);
@@ -744,6 +748,153 @@ fn filter_to_yaml(value: MjValue) -> Result<String, MjError> {
     serde_yaml::to_string(&jv).map_err(|e| mj_err(format!("to_yaml error: {e}")))
 }
 
+fn filter_to_nice_yaml(
+    value: MjValue,
+    indent: Option<usize>,
+    kwargs: Kwargs,
+) -> Result<String, MjError> {
+    let kw_indent: Option<usize> = kwargs.get("indent").ok().flatten();
+    let spaces = indent.or(kw_indent).unwrap_or(4).max(1);
+    let jv = mj_to_json(&value).map_err(|e| mj_err(e.to_string()))?;
+    let mut out = String::new();
+    write_nice_yaml(&jv, 0, spaces, &mut out);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn yaml_scalar_str(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    let lower = s.to_ascii_lowercase();
+    let reserved = matches!(
+        lower.as_str(),
+        "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+    );
+    let looks_numeric = s.parse::<f64>().is_ok() || s.starts_with("0x") || s.starts_with("0o");
+    let has_special = s.chars().any(|c| {
+        matches!(
+            c,
+            ':' | '#'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | ','
+                | '&'
+                | '*'
+                | '!'
+                | '|'
+                | '>'
+                | '\''
+                | '"'
+                | '%'
+                | '@'
+                | '`'
+                | '\n'
+                | '\r'
+                | '\t'
+        )
+    }) || s.starts_with(' ')
+        || s.ends_with(' ')
+        || s.starts_with('-')
+        || s.starts_with('?');
+    if reserved || looks_numeric || has_special {
+        let escaped = s
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t");
+        format!("\"{escaped}\"")
+    } else {
+        s.to_string()
+    }
+}
+
+fn write_nice_yaml(val: &Value, depth: usize, indent: usize, out: &mut String) {
+    let pad = " ".repeat(depth * indent);
+    match val {
+        Value::Null => out.push_str("null\n"),
+        Value::Bool(b) => {
+            out.push_str(if *b { "true\n" } else { "false\n" });
+        }
+        Value::Number(n) => {
+            out.push_str(&n.to_string());
+            out.push('\n');
+        }
+        Value::String(s) => {
+            out.push_str(&yaml_scalar_str(s));
+            out.push('\n');
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                out.push_str("[]\n");
+                return;
+            }
+            for item in arr {
+                match item {
+                    Value::Object(map) if !map.is_empty() => {
+                        let mut first = true;
+                        for (k, v) in map {
+                            if first {
+                                out.push_str(&format!("{pad}- {}: ", yaml_scalar_str(k)));
+                                first = false;
+                            } else {
+                                out.push_str(&format!("{pad}  {}: ", yaml_scalar_str(k)));
+                            }
+                            match v {
+                                Value::Object(m) if !m.is_empty() => {
+                                    out.push('\n');
+                                    write_nice_yaml(v, depth + 1, indent, out);
+                                }
+                                Value::Array(a) if !a.is_empty() => {
+                                    out.push('\n');
+                                    write_nice_yaml(v, depth + 1, indent, out);
+                                }
+                                _ => write_nice_yaml(v, 0, indent, out),
+                            }
+                        }
+                    }
+                    Value::Array(sub) if !sub.is_empty() => {
+                        out.push_str(&format!("{pad}-\n"));
+                        write_nice_yaml(item, depth + 1, indent, out);
+                    }
+                    _ => {
+                        out.push_str(&format!("{pad}- "));
+                        write_nice_yaml(item, 0, indent, out);
+                    }
+                }
+            }
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}\n");
+                return;
+            }
+            for (k, v) in map {
+                out.push_str(&format!("{pad}{}:", yaml_scalar_str(k)));
+                match v {
+                    Value::Object(m) if !m.is_empty() => {
+                        out.push('\n');
+                        write_nice_yaml(v, depth + 1, indent, out);
+                    }
+                    Value::Array(a) if !a.is_empty() => {
+                        out.push('\n');
+                        write_nice_yaml(v, depth + 1, indent, out);
+                    }
+                    _ => {
+                        out.push(' ');
+                        write_nice_yaml(v, 0, indent, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn filter_from_json(value: String) -> Result<MjValue, MjError> {
     let parsed: Value =
         serde_json::from_str(&value).map_err(|e| mj_err(format!("from_json error: {e}")))?;
@@ -791,17 +942,43 @@ fn convert_backreferences(rep: &str) -> String {
     let chars: Vec<char> = rep.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
-            out.push('$');
-            i += 1;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                out.push(chars[i]);
+        let ch = chars.get(i).copied().unwrap_or_default();
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars.get(i + 1).copied().unwrap_or_default();
+            if next.is_ascii_digit() {
+                out.push_str("${");
                 i += 1;
+                while let Some(&d) = chars.get(i) {
+                    if d.is_ascii_digit() {
+                        out.push(d);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push('}');
+                continue;
             }
-        } else {
-            out.push(chars[i]);
-            i += 1;
+            if next == 'g' && chars.get(i + 2) == Some(&'<') {
+                if let Some(close_rel) = chars
+                    .get(i + 3..)
+                    .and_then(|s| s.iter().position(|&c| c == '>'))
+                {
+                    let group_name: String = chars
+                        .get(i + 3..i + 3 + close_rel)
+                        .unwrap_or(&[])
+                        .iter()
+                        .collect();
+                    out.push_str("${");
+                    out.push_str(&group_name);
+                    out.push('}');
+                    i += 3 + close_rel + 1;
+                    continue;
+                }
+            }
         }
+        out.push(ch);
+        i += 1;
     }
     out
 }
@@ -883,32 +1060,86 @@ fn filter_dirname(value: String) -> String {
         .to_string()
 }
 
-fn filter_regex_search(value: String, pattern: String, kwargs: Kwargs) -> Result<MjValue, MjError> {
+fn filter_regex_search(
+    value: String,
+    pattern: String,
+    rest: Rest<MjValue>,
+    kwargs: Kwargs,
+) -> Result<MjValue, MjError> {
     let ignorecase: bool = kwargs.get("ignorecase").ok().unwrap_or(false);
+    let multiline: bool = kwargs.get("multiline").ok().unwrap_or(false);
     let re = RegexBuilder::new(&pattern)
         .case_insensitive(ignorecase)
+        .multi_line(multiline)
         .build()
         .map_err(|e| mj_err(format!("regex_search invalid regex '{pattern}': {e}")))?;
-    Ok(match re.find(&value) {
-        Some(m) => MjValue::from(m.as_str()),
-        None => MjValue::from(()),
-    })
+    let Some(caps) = re.captures(&value) else {
+        return Ok(MjValue::from(()));
+    };
+    if rest.0.is_empty() {
+        return Ok(match caps.get(0) {
+            Some(m) => MjValue::from(m.as_str()),
+            None => MjValue::from(()),
+        });
+    }
+    let mut groups = Vec::with_capacity(rest.0.len());
+    for sel in &rest.0 {
+        let s = sel.to_string();
+        if let Some(num_str) = s.strip_prefix('\\') {
+            if let Some(named) = num_str.strip_prefix("g<").and_then(|r| r.strip_suffix('>')) {
+                let val = caps
+                    .name(named)
+                    .map(|m| Value::String(m.as_str().to_string()))
+                    .unwrap_or(Value::Null);
+                groups.push(val);
+            } else if let Ok(idx) = num_str.parse::<usize>() {
+                let val = caps
+                    .get(idx)
+                    .map(|m| Value::String(m.as_str().to_string()))
+                    .unwrap_or(Value::Null);
+                groups.push(val);
+            }
+        }
+    }
+    Ok(MjValue::from_serialize(&groups))
 }
 
 fn filter_regex_findall(
     value: String,
     pattern: String,
     kwargs: Kwargs,
-) -> Result<Vec<String>, MjError> {
+) -> Result<MjValue, MjError> {
     let ignorecase: bool = kwargs.get("ignorecase").ok().unwrap_or(false);
+    let multiline: bool = kwargs.get("multiline").ok().unwrap_or(false);
     let re = RegexBuilder::new(&pattern)
         .case_insensitive(ignorecase)
+        .multi_line(multiline)
         .build()
         .map_err(|e| mj_err(format!("regex_findall invalid regex '{pattern}': {e}")))?;
-    Ok(re
-        .find_iter(&value)
-        .map(|m| m.as_str().to_string())
-        .collect())
+    let num_groups = re.captures_len().saturating_sub(1);
+    if num_groups == 0 {
+        let out: Vec<String> = re
+            .find_iter(&value)
+            .map(|m| m.as_str().to_string())
+            .collect();
+        Ok(MjValue::from_serialize(&out))
+    } else if num_groups == 1 {
+        let out: Vec<String> = re
+            .captures_iter(&value)
+            .map(|c| c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default())
+            .collect();
+        Ok(MjValue::from_serialize(&out))
+    } else {
+        let out: Vec<Vec<String>> = re
+            .captures_iter(&value)
+            .map(|c| {
+                (1..=num_groups)
+                    .map(|i| c.get(i).map(|m| m.as_str().to_string()).unwrap_or_default())
+                    .collect()
+            })
+            .collect();
+        Ok(MjValue::from_serialize(&out))
+    }
 }
 
 fn filter_dict2items(value: MjValue, kwargs: Kwargs) -> Result<MjValue, MjError> {
@@ -958,14 +1189,23 @@ fn filter_items2dict(value: MjValue, kwargs: Kwargs) -> Result<MjValue, MjError>
     Ok(MjValue::from_serialize(Value::Object(out)))
 }
 
-fn filter_unique(value: MjValue) -> Result<MjValue, MjError> {
+fn filter_unique(value: MjValue, kwargs: Kwargs) -> Result<MjValue, MjError> {
+    let case_sensitive: bool = kwargs.get("case_sensitive").ok().unwrap_or(true);
     let jv = mj_to_json(&value).map_err(|e| mj_err(e.to_string()))?;
     let Value::Array(items) = jv else {
         return Err(mj_err("unique requires a list"));
     };
-    let mut out = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
     for item in items {
-        if !out.contains(&item) {
+        let already = if case_sensitive {
+            out.contains(&item)
+        } else if let Value::String(ref s) = item {
+            out.iter()
+                .any(|existing| matches!(existing, Value::String(es) if es.eq_ignore_ascii_case(s)))
+        } else {
+            out.contains(&item)
+        };
+        if !already {
             out.push(item);
         }
     }
@@ -975,15 +1215,72 @@ fn filter_unique(value: MjValue) -> Result<MjValue, MjError> {
 fn filter_hash(value: String, algo: Option<String>) -> Result<String, MjError> {
     let kind = algo.unwrap_or_else(|| "sha1".to_string());
     match kind.to_ascii_lowercase().as_str() {
-        "sha256" => {
-            let digest = Sha256::digest(value.as_bytes());
-            Ok(hex::encode(digest))
-        }
+        "sha256" => Ok(hex::encode(Sha256::digest(value.as_bytes()))),
+        "sha384" => Ok(hex::encode(Sha384::digest(value.as_bytes()))),
+        "sha512" => Ok(hex::encode(Sha512::digest(value.as_bytes()))),
         other => Err(mj_err(format!("unsupported hash algorithm '{other}'"))),
     }
 }
 
+fn filter_ternary(
+    value: MjValue,
+    true_val: MjValue,
+    false_val: MjValue,
+    none_val: Option<MjValue>,
+) -> MjValue {
+    if (value.is_none() || value.is_undefined()) && none_val.is_some() {
+        return none_val.unwrap_or(false_val);
+    }
+    if value.is_true() {
+        true_val
+    } else {
+        false_val
+    }
+}
+
+fn flatten_recursive(
+    items: &[Value],
+    levels: Option<usize>,
+    skip_nulls: bool,
+    out: &mut Vec<Value>,
+) {
+    for item in items {
+        if skip_nulls && item.is_null() {
+            continue;
+        }
+        match item {
+            Value::Array(sub) => match levels {
+                Some(0) => out.push(item.clone()),
+                Some(n) => flatten_recursive(sub, Some(n - 1), skip_nulls, out),
+                None => flatten_recursive(sub, None, skip_nulls, out),
+            },
+            other => out.push(other.clone()),
+        }
+    }
+}
+
+fn filter_flatten(
+    value: MjValue,
+    levels: Option<usize>,
+    kwargs: Kwargs,
+) -> Result<MjValue, MjError> {
+    let kw_levels: Option<usize> = kwargs.get("levels").ok().flatten();
+    let effective_levels = levels.or(kw_levels);
+    let skip_nulls: bool = kwargs.get("skip_nulls").ok().unwrap_or(true);
+    let jv = mj_to_json(&value).map_err(|e| mj_err(e.to_string()))?;
+    let Value::Array(items) = jv else {
+        return Err(mj_err("flatten requires a list"));
+    };
+    let mut out = Vec::new();
+    flatten_recursive(&items, effective_levels, skip_nulls, &mut out);
+    Ok(MjValue::from_serialize(&out))
+}
+
 // ---------- Ansible Tests ----------
+
+fn test_equalto(a: MjValue, b: MjValue) -> bool {
+    a == b
+}
 
 fn test_changed(value: MjValue) -> bool {
     value.get_attr("changed").ok().is_some_and(|v| v.is_true())

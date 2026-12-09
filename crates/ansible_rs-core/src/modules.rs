@@ -9,16 +9,16 @@ use base64::Engine;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use similar::TextDiff;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -195,6 +195,14 @@ pub fn execute_module(
         "get_url" => {
             let args = normalize_args_map(raw_args);
             mod_get_url(&args, ctx)
+        }
+        "wait_for" => {
+            let args = normalize_args_map(raw_args);
+            mod_wait_for(&args, ctx)
+        }
+        "cron" => {
+            let args = normalize_args_map(raw_args);
+            mod_cron(&args, ctx)
         }
         other => Ok(ModuleOutput::failed(format!(
             "unsupported module '{other}'"
@@ -1554,7 +1562,35 @@ fn mod_command(
         };
         (res.rc, res.stdout, res.stderr)
     } else {
-        let mut command = if use_shell {
+        let mut command = if ctx.use_become {
+            let mut c = Command::new("sudo");
+            c.arg("-n");
+            if let Some(u) = ctx.become_user.filter(|s| !s.is_empty()) {
+                c.arg("-u").arg(u);
+            }
+            c.arg("--");
+            if use_shell {
+                c.arg(executable.as_deref().unwrap_or("sh"))
+                    .arg("-c")
+                    .arg(&cmd_str);
+            } else {
+                let argv: Vec<String> = match &argv_opt {
+                    Some(v) => v.clone(),
+                    None => split_tokens(&cmd_str)
+                        .into_iter()
+                        .map(|t| unquote_token(&t))
+                        .collect(),
+                };
+                let Some(prog) = argv.first() else {
+                    return Ok(ModuleOutput::failed("empty command"));
+                };
+                c.arg(prog);
+                for arg in argv.iter().skip(1) {
+                    c.arg(arg);
+                }
+            }
+            c
+        } else if use_shell {
             let mut c = Command::new(executable.as_deref().unwrap_or("sh"));
             c.arg("-c").arg(&cmd_str);
             c
@@ -1658,6 +1694,31 @@ fn convert_py_backrefs(rep: &str) -> String {
     out
 }
 
+fn format_backup_path(raw_path: &str) -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+    // Howard Hinnant civil-from-days (UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let pid = std::process::id();
+    format!("{raw_path}.{pid}.{year:04}-{m:02}-{d:02}@{hh:02}:{mm:02}:{ss:02}~")
+}
+
 // ---------- Module: replace ----------
 
 fn mod_replace(
@@ -1673,6 +1734,7 @@ fn mod_replace(
     let replacement = get_str_arg(args, &["replace"]).unwrap_or_default();
     let after_pat = get_str_arg(args, &["after"]);
     let before_pat = get_str_arg(args, &["before"]);
+    let backup = get_bool_arg(args, "backup", false);
     let desired_mode = match args.get("mode") {
         Some(v) if !v.is_null() => Some(parse_mode(v)?),
         _ => None,
@@ -1688,15 +1750,20 @@ fn mod_replace(
     let re = RegexBuilder::new(&pattern).multi_line(true).build()?;
     let rust_rep = convert_py_backrefs(&replacement);
 
-    // Optional `after` / `before` section scoping (matching Ansible's replace module).
+    // Optional `after` / `before` section scoping (matching Ansible's replace module:
+    // upstream compiles `after`/`before` with re.DOTALL, not re.MULTILINE).
     let section_start = if let Some(after_s) = &after_pat {
-        let are = RegexBuilder::new(after_s).multi_line(true).build()?;
+        let are = RegexBuilder::new(after_s)
+            .dot_matches_new_line(true)
+            .build()?;
         are.find(&before_text).map(|m| m.end())
     } else {
         Some(0)
     };
     let section_end = if let Some(before_s) = &before_pat {
-        let bre = RegexBuilder::new(before_s).multi_line(true).build()?;
+        let bre = RegexBuilder::new(before_s)
+            .dot_matches_new_line(true)
+            .build()?;
         let search_from = section_start.unwrap_or(0);
         before_text
             .get(search_from..)
@@ -1705,15 +1772,16 @@ fn mod_replace(
         Some(before_text.len())
     };
 
-    let after_text = match (section_start, section_end) {
+    let (after_text, replacement_count) = match (section_start, section_end) {
         (Some(start), Some(end)) if start <= end => {
             let prefix = before_text.get(..start).unwrap_or("");
             let middle = before_text.get(start..end).unwrap_or("");
             let suffix = before_text.get(end..).unwrap_or("");
+            let count = re.find_iter(middle).count();
             let replaced = re.replace_all(middle, rust_rep.as_str());
-            format!("{prefix}{replaced}{suffix}")
+            (format!("{prefix}{replaced}{suffix}"), count)
         }
-        _ => before_text.clone(),
+        _ => (before_text.clone(), 0),
     };
 
     let mut out = ModuleOutput::ok();
@@ -1722,7 +1790,7 @@ fn mod_replace(
 
     if after_text != before_text {
         out.changed = true;
-        out.msg = Some("replacements made".to_string());
+        out.msg = Some(format!("{replacement_count} replacements made"));
         if ctx.diff_mode {
             out.diff = Some(compute_unified_diff(
                 &format!("before: {raw_path}"),
@@ -1732,6 +1800,19 @@ fn mod_replace(
             ));
         }
         if !ctx.check_mode {
+            if backup {
+                let backup_path = format_backup_path(&raw_path);
+                let existing_mode = if ctx.transport.is_none() {
+                    resolve_target_path(&raw_path, ctx.target_root, ctx.base_dir)
+                        .ok()
+                        .and_then(|p| current_mode(&p).ok())
+                } else {
+                    None
+                };
+                write_target_bytes(&backup_path, &existing_bytes, existing_mode, ctx)?;
+                out.data
+                    .insert("backup_file".to_string(), Value::String(backup_path));
+            }
             write_target_bytes(&raw_path, after_text.as_bytes(), desired_mode, ctx)?;
         }
     } else if let Some(mode) = desired_mode {
@@ -2282,7 +2363,10 @@ fn mod_uri(
         _ => Vec::new(),
     };
 
-    let (host, port, path_and_query) = parse_http_url(&url)?;
+    let (host, port, path_and_query) = match validate_http_target("uri", &url, &headers) {
+        Ok(parts) => parts,
+        Err(msg) => return Ok(ModuleOutput::failed(msg)),
+    };
 
     if ctx.check_mode && dest_arg.is_some() {
         let mut out = ModuleOutput::ok();
@@ -2291,7 +2375,7 @@ fn mod_uri(
         return Ok(out);
     }
 
-    let resp = send_http_request(
+    let resp = match send_http_request(
         &host,
         port,
         &method,
@@ -2299,7 +2383,10 @@ fn mod_uri(
         &headers,
         &body_bytes,
         Duration::from_secs(timeout_secs),
-    )?;
+    ) {
+        Ok(r) => r,
+        Err(e) => return Ok(ModuleOutput::failed(e.to_string())),
+    };
 
     let status_ok = allowed_codes.contains(&resp.status);
     let mut out = ModuleOutput::ok();
@@ -2392,6 +2479,55 @@ fn parse_status_codes(val: Option<&Value>) -> Vec<u16> {
     }
 }
 
+fn is_blocked_ssrf_host(host: &str) -> bool {
+    let lower = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "169.254.169.254"
+            | "169.254.170.2"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "100.100.100.200"
+            | "fd00:ec2::254"
+            | "0.0.0.0"
+            | "::"
+    ) || lower.starts_with("169.254.")
+}
+
+fn validate_http_target(
+    module: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<(String, u16, String), String> {
+    if url.contains('\r') || url.contains('\n') || url.contains('\0') {
+        return Err(format!(
+            "{module}: URL contains forbidden control characters (CRLF/NUL)"
+        ));
+    }
+    for (k, v) in headers {
+        if k.contains('\r')
+            || k.contains('\n')
+            || k.contains('\0')
+            || v.contains('\r')
+            || v.contains('\n')
+            || v.contains('\0')
+        {
+            return Err(format!(
+                "{module}: HTTP header '{k}' contains forbidden control characters"
+            ));
+        }
+    }
+    let (host, port, path) = parse_http_url(url).map_err(|e| e.to_string())?;
+    if is_blocked_ssrf_host(&host) {
+        return Err(format!(
+            "{module}: blocked SSRF target host '{host}' (cloud metadata / unspecified address)"
+        ));
+    }
+    Ok((host, port, path))
+}
+
 fn parse_http_url(url: &str) -> Result<(String, u16, String), AnsibleError> {
     let Some(rest) = url.strip_prefix("http://") else {
         return Err(AnsibleError::module(
@@ -2403,7 +2539,36 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String), AnsibleError> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let (host, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
+    if authority.contains('@') {
+        return Err(AnsibleError::module(
+            "uri",
+            format!("embedded credentials/authority '@' not allowed in URL '{url}'"),
+        ));
+    }
+    let (host, port) = if authority.starts_with('[') {
+        // Bracketed IPv6 literal, e.g. [::1]:8080 or [::1]
+        let Some(end_bracket) = authority.find(']') else {
+            return Err(AnsibleError::module(
+                "uri",
+                format!("unclosed IPv6 bracket in URL '{url}'"),
+            ));
+        };
+        let ipv6_host = &authority[..=end_bracket];
+        let after = &authority[end_bracket + 1..];
+        let port = if let Some(p_str) = after.strip_prefix(':') {
+            p_str.parse::<u16>().map_err(|e| {
+                AnsibleError::module("uri", format!("invalid port '{p_str}' in URL '{url}': {e}"))
+            })?
+        } else if after.is_empty() {
+            80
+        } else {
+            return Err(AnsibleError::module(
+                "uri",
+                format!("malformed IPv6 authority in URL '{url}'"),
+            ));
+        };
+        (ipv6_host.to_string(), port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
         let port = p_str.parse::<u16>().map_err(|e| {
             AnsibleError::module("uri", format!("invalid port '{p_str}' in URL '{url}': {e}"))
         })?;
@@ -2436,8 +2601,19 @@ fn send_http_request(
     body: &[u8],
     timeout: Duration,
 ) -> Result<HttpResponse, AnsibleError> {
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(AnsibleError::module(
+            "uri",
+            format!("invalid HTTP method '{method}'"),
+        ));
+    }
     let addr = format!("{host}:{port}");
-    let mut stream = TcpStream::connect(&addr)
+    let sock_addr = addr
+        .to_socket_addrs()
+        .map_err(|e| AnsibleError::module("uri", format!("failed to resolve '{addr}': {e}")))?
+        .next()
+        .ok_or_else(|| AnsibleError::module("uri", format!("no address resolved for '{addr}'")))?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)
         .map_err(|e| AnsibleError::module("uri", format!("failed to connect to '{addr}': {e}")))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -3035,6 +3211,242 @@ impl Drop for EphemeralDir {
     }
 }
 
+/// Strict zip-slip / path-traversal guard for archive member names.
+/// Rejects absolute paths, Windows drive prefixes, NUL bytes, backslashes, and `..` parent traversal.
+pub fn validate_archive_entry_path(raw_entry: &str) -> Result<(), String> {
+    if raw_entry.contains('\0') {
+        return Err(format!(
+            "archive entry '{raw_entry}' contains forbidden NUL byte"
+        ));
+    }
+    if raw_entry.starts_with('/') || raw_entry.starts_with('\\') {
+        return Err(format!(
+            "archive entry '{raw_entry}' uses an absolute path (path traversal rejected)"
+        ));
+    }
+    if raw_entry.len() >= 2
+        && raw_entry
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && raw_entry.as_bytes().get(1) == Some(&b':')
+    {
+        return Err(format!(
+            "archive entry '{raw_entry}' uses a drive-prefixed path (path traversal rejected)"
+        ));
+    }
+    for segment in raw_entry.split(['/', '\\']) {
+        if segment == ".." {
+            return Err(format!(
+                "archive entry '{raw_entry}' contains '..' parent traversal (zip-slip rejected)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that a symlink at `entry_path` (relative to dest root) pointing to `target`
+/// does not escape the destination root directory.
+fn validate_archive_symlink_target(entry_path: &str, target: &str) -> Result<(), String> {
+    if target.contains('\0') {
+        return Err(format!(
+            "archive symlink '{entry_path}' -> '{target}' contains forbidden NUL byte"
+        ));
+    }
+    if target.starts_with('/') || target.starts_with('\\') {
+        return Err(format!(
+            "archive symlink '{entry_path}' -> '{target}' points to absolute path outside dest"
+        ));
+    }
+    let mut depth: isize = 0;
+    if let Some(parent) = Path::new(entry_path).parent() {
+        for comp in parent.components() {
+            if matches!(comp, Component::Normal(_)) {
+                depth += 1;
+            }
+        }
+    }
+    for seg in target.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!(
+                        "archive symlink '{entry_path}' -> '{target}' escapes destination root"
+                    ));
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    Ok(())
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([*slice.first()?, *slice.get(1)?]))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([
+        *slice.first()?,
+        *slice.get(1)?,
+        *slice.get(2)?,
+        *slice.get(3)?,
+    ]))
+}
+
+/// Pure-Rust ZIP Central Directory + Local File Header inspector to block zip-slip before extraction.
+fn inspect_zip_archive_safe(archive_path: &Path) -> Result<(), String> {
+    let data = fs::read(archive_path).map_err(|e| {
+        format!(
+            "failed to read zip archive '{}': {e}",
+            archive_path.display()
+        )
+    })?;
+    if data.len() < 22 {
+        return Err(format!(
+            "archive '{}' is too small to be a valid zip archive",
+            archive_path.display()
+        ));
+    }
+
+    // Locate End of Central Directory record (PK\x05\x06) scanning backwards from EOF.
+    let min_pos = data.len().saturating_sub(65_557);
+    let mut eocd_pos: Option<usize> = None;
+    let mut pos = data.len().saturating_sub(22);
+    loop {
+        if data.get(pos..pos + 4) == Some(b"PK\x05\x06") {
+            eocd_pos = Some(pos);
+            break;
+        }
+        if pos == min_pos {
+            break;
+        }
+        pos -= 1;
+    }
+
+    let Some(eocd) = eocd_pos else {
+        return Err(format!(
+            "archive '{}' is missing ZIP End of Central Directory header",
+            archive_path.display()
+        ));
+    };
+
+    let entry_count = read_u16_le(&data, eocd + 10).unwrap_or(0) as usize;
+    let cd_size = read_u32_le(&data, eocd + 12).unwrap_or(0) as usize;
+    let cd_offset = read_u32_le(&data, eocd + 16).unwrap_or(0) as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| "corrupt ZIP central directory bounds".to_string())?;
+
+    let mut cursor = cd_offset;
+    for _ in 0..entry_count {
+        if cursor + 46 > cd_end || data.get(cursor..cursor + 4) != Some(b"PK\x01\x02") {
+            return Err("corrupt ZIP central directory file header".to_string());
+        }
+        let name_len = read_u16_le(&data, cursor + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16_le(&data, cursor + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16_le(&data, cursor + 32).unwrap_or(0) as usize;
+        let ext_attrs = read_u32_le(&data, cursor + 38).unwrap_or(0);
+        let local_offset = read_u32_le(&data, cursor + 42).unwrap_or(0) as usize;
+
+        let name_end = cursor + 46 + name_len;
+        let Some(name_bytes) = data.get(cursor + 46..name_end) else {
+            return Err("truncated ZIP central directory filename".to_string());
+        };
+        let cd_name = String::from_utf8_lossy(name_bytes);
+        validate_archive_entry_path(&cd_name)?;
+
+        // Also validate matching local file header filename to prevent CD/LFH spoofing.
+        if data.get(local_offset..local_offset + 4) == Some(b"PK\x03\x04") {
+            let lh_name_len = read_u16_le(&data, local_offset + 26).unwrap_or(0) as usize;
+            let lh_extra_len = read_u16_le(&data, local_offset + 28).unwrap_or(0) as usize;
+            let lh_method = read_u16_le(&data, local_offset + 8).unwrap_or(0);
+            let lh_comp_size = read_u32_le(&data, local_offset + 18).unwrap_or(0) as usize;
+            if let Some(lh_name_bytes) =
+                data.get(local_offset + 30..local_offset + 30 + lh_name_len)
+            {
+                let lh_name = String::from_utf8_lossy(lh_name_bytes);
+                validate_archive_entry_path(&lh_name)?;
+            }
+            // Reject Unix symlinks inside ZIP archives whose target escapes dest.
+            let unix_mode = (ext_attrs >> 16) & 0o170000;
+            if unix_mode == 0o120000 {
+                if lh_method == 0 {
+                    let payload_start = local_offset + 30 + lh_name_len + lh_extra_len;
+                    if let Some(target_bytes) =
+                        data.get(payload_start..payload_start.saturating_add(lh_comp_size))
+                    {
+                        let target = String::from_utf8_lossy(target_bytes);
+                        validate_archive_symlink_target(&cd_name, &target)?;
+                    } else {
+                        return Err(format!(
+                            "zip archive symlink entry '{cd_name}' has unreadable target"
+                        ));
+                    }
+                } else {
+                    return Err(format!(
+                        "zip archive entry '{cd_name}' is a compressed symlink (rejected for safety)"
+                    ));
+                }
+            }
+        }
+
+        cursor = name_end + extra_len + comment_len;
+    }
+    Ok(())
+}
+
+/// Inspect TAR / TAR.GZ archive entries before extraction to reject zip-slip / path traversal and escaping symlinks.
+fn inspect_tar_archive_safe(archive_path: &Path) -> Result<(), String> {
+    let list_out = Command::new("tar")
+        .arg("-tf")
+        .arg(archive_path)
+        .output()
+        .map_err(|e| {
+            format!(
+                "failed to list tar archive '{}': {e}",
+                archive_path.display()
+            )
+        })?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "failed to inspect tar archive '{}': {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&list_out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&list_out.stdout);
+    for line in stdout.lines() {
+        if !line.is_empty() {
+            validate_archive_entry_path(line)?;
+        }
+    }
+
+    let verbose_out = Command::new("tar")
+        .arg("-tvf")
+        .arg(archive_path)
+        .output()
+        .map_err(|e| format!("failed to inspect tar metadata: {e}"))?;
+    if verbose_out.status.success() {
+        let vstdout = String::from_utf8_lossy(&verbose_out.stdout);
+        for line in vstdout.lines() {
+            if line.starts_with('l') || line.starts_with('h') {
+                if let Some((left, target)) = line.split_once(" -> ") {
+                    let entry = left.split_whitespace().last().unwrap_or("");
+                    validate_archive_entry_path(entry)?;
+                    validate_archive_symlink_target(entry, target.trim())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn mod_unarchive(
     args: &Map<String, Value>,
     ctx: &ModuleContext<'_>,
@@ -3057,6 +3469,8 @@ fn mod_unarchive(
         }
     }
 
+    let is_zip_name = raw_src.to_ascii_lowercase().ends_with(".zip");
+
     // Remote SSH unarchive support
     if let Some(transport) = ctx.transport {
         let dest_st =
@@ -3067,17 +3481,49 @@ fn mod_unarchive(
             )));
         }
         let remote_archive = if remote_src {
-            PathBuf::from(&raw_src)
+            let p = PathBuf::from(&raw_src);
+            // Inspect remote archive entries before extraction to prevent zip-slip on remote target.
+            let esc_src = shell_escape(&raw_src);
+            let inspect_cmd = if is_zip_name {
+                format!("unzip -Z1 -- {esc_src} 2>/dev/null || python3 -c \"import sys,zipfile; print('\\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))\" {esc_src}")
+            } else {
+                format!("tar -tf {esc_src}")
+            };
+            let insp =
+                transport.exec_command(&inspect_cmd, None, ctx.use_become, ctx.become_user)?;
+            if insp.rc != 0 {
+                return Ok(ModuleOutput::failed(format!(
+                    "failed to inspect remote archive '{raw_src}': {}",
+                    insp.stderr.trim()
+                )));
+            }
+            for entry in insp.stdout.lines() {
+                if !entry.is_empty() {
+                    if let Err(reason) = validate_archive_entry_path(entry) {
+                        return Ok(ModuleOutput::failed(reason));
+                    }
+                }
+            }
+            p
         } else {
             let local_src = resolve_controller_archive(&raw_src, ctx)?;
+            if !local_src.is_file() {
+                return Ok(ModuleOutput::failed(format!(
+                    "archive '{raw_src}' not found"
+                )));
+            }
+            let guard_res = if is_zip_name {
+                inspect_zip_archive_safe(&local_src)
+            } else {
+                inspect_tar_archive_safe(&local_src)
+            };
+            if let Err(reason) = guard_res {
+                return Ok(ModuleOutput::failed(reason));
+            }
             let bytes = fs::read(&local_src)
                 .map_err(|e| AnsibleError::io(local_src.display().to_string(), e))?;
             let seq = TEMPFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let ext = if raw_src.ends_with(".zip") {
-                "zip"
-            } else {
-                "tar.gz"
-            };
+            let ext = if is_zip_name { "zip" } else { "tar.gz" };
             let remote_tmp = PathBuf::from(format!("/tmp/ansible_rs_unarchive_{seq}.{ext}"));
             transport.write_file(&remote_tmp, &bytes, None, ctx.use_become, ctx.become_user)?;
             remote_tmp
@@ -3091,7 +3537,7 @@ fn mod_unarchive(
         if !ctx.check_mode {
             let esc_src = shell_escape(&remote_archive.display().to_string());
             let esc_dest = shell_escape(&raw_dest);
-            let cmd = if raw_src.ends_with(".zip") {
+            let cmd = if is_zip_name {
                 format!("unzip -o -q -d {esc_dest} -- {esc_src}")
             } else {
                 format!("tar -C {esc_dest} -xf {esc_src}")
@@ -3107,6 +3553,8 @@ fn mod_unarchive(
                     res.stderr.trim()
                 )));
             }
+        } else if !remote_src {
+            let _ = transport.remove_path(&remote_archive, ctx.use_become, ctx.become_user);
         }
         return Ok(out);
     }
@@ -3129,11 +3577,23 @@ fn mod_unarchive(
         )));
     }
 
+    let is_zip = is_zip_name
+        || archive_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+
+    // Mandatory pre-extraction zip-slip / path-traversal validation!
+    let guard_res = if is_zip {
+        inspect_zip_archive_safe(&archive_path)
+    } else {
+        inspect_tar_archive_safe(&archive_path)
+    };
+    if let Err(reason) = guard_res {
+        return Ok(ModuleOutput::failed(reason));
+    }
+
     let stage = EphemeralDir::create("ansible-rs-unarchive")?;
-    let is_zip = archive_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
 
     let extract_out = if is_zip {
         Command::new("unzip")
@@ -3230,10 +3690,38 @@ fn sync_staged_tree(
             continue;
         };
         let rel_str = rel.display().to_string();
+        if let Err(reason) = validate_archive_entry_path(&rel_str) {
+            return Err(AnsibleError::module("unarchive", reason));
+        }
         let target = dest_root.join(rel);
         let meta =
             fs::symlink_metadata(&p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
-        if meta.file_type().is_dir() {
+        if meta.file_type().is_symlink() {
+            let link_target =
+                fs::read_link(&p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
+            if let Err(reason) =
+                validate_archive_symlink_target(&rel_str, &link_target.display().to_string())
+            {
+                return Err(AnsibleError::module("unarchive", reason));
+            }
+            listed.push(rel_str);
+            let existing_target = fs::read_link(&target).ok();
+            if existing_target.as_ref() != Some(&link_target) {
+                *changed = true;
+                if !check_mode {
+                    if target.exists() || fs::symlink_metadata(&target).is_ok() {
+                        let _ = fs::remove_file(&target);
+                    }
+                    if let Some(parent) = target.parent() {
+                        if !parent.exists() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
+                        }
+                    }
+                    create_symlink(&link_target, &target)?;
+                }
+            }
+        } else if meta.file_type().is_dir() {
             listed.push(format!("{rel_str}/"));
             if !target.is_dir() {
                 *changed = true;
@@ -3273,6 +3761,15 @@ fn sync_staged_tree(
 
 // ---------- Module: get_url ----------
 
+fn compute_digest_hex(algo: &str, bytes: &[u8]) -> Option<String> {
+    match algo.to_ascii_lowercase().as_str() {
+        "sha256" => Some(sha256_hex(bytes)),
+        "sha384" => Some(hex::encode(Sha384::digest(bytes))),
+        "sha512" => Some(hex::encode(Sha512::digest(bytes))),
+        _ => None,
+    }
+}
+
 fn mod_get_url(
     args: &Map<String, Value>,
     ctx: &ModuleContext<'_>,
@@ -3290,7 +3787,7 @@ fn mod_get_url(
         _ => None,
     };
     let checksum_spec = get_str_arg(args, &["checksum"]);
-    let expected_sha256: Option<String> = match &checksum_spec {
+    let expected_checksum: Option<(String, String)> = match &checksum_spec {
         Some(spec) if !spec.trim().is_empty() => {
             let trimmed = spec.trim();
             let Some((algo, digest)) = trimmed.split_once(':') else {
@@ -3298,19 +3795,30 @@ fn mod_get_url(
                     "invalid checksum format '{trimmed}' (expected 'sha256:<hex>')"
                 )));
             };
-            if !algo.eq_ignore_ascii_case("sha256") {
+            let algo_lower = algo.trim().to_ascii_lowercase();
+            if !matches!(algo_lower.as_str(), "sha256" | "sha384" | "sha512") {
                 return Ok(ModuleOutput::failed(format!(
-                    "unsupported checksum algorithm '{algo}' (supported: sha256)"
+                    "unsupported checksum algorithm '{algo}' (supported: sha256, sha384, sha512)"
                 )));
             }
-            Some(digest.trim().to_ascii_lowercase())
+            Some((algo_lower, digest.trim().to_ascii_lowercase()))
         }
         _ => None,
     };
 
-    let (host, port, path_and_query) = parse_http_url(&url)?;
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(Value::Object(hmap)) = args.get("headers") {
+        for (k, v) in hmap {
+            headers.insert(k.clone(), value_to_string(v));
+        }
+    }
 
-    // If dest is an existing directory or ends with `/`, append URL filename.
+    let (host, port, path_and_query) = match validate_http_target("get_url", &url, &headers) {
+        Ok(parts) => parts,
+        Err(msg) => return Ok(ModuleOutput::failed(msg)),
+    };
+
+    // If dest is an existing directory or ends with `/`, append sanitized URL filename.
     let dest_is_dir = if raw_dest_arg.ends_with('/') {
         true
     } else if let Some(transport) = ctx.transport {
@@ -3328,10 +3836,16 @@ fn mod_get_url(
 
     let raw_dest = if dest_is_dir {
         let path_only = path_and_query.split('?').next().unwrap_or("/");
+        // Reject explicit traversal patterns in URL path when deriving destination filename.
+        if path_only.split('/').any(|seg| seg == "..") {
+            return Ok(ModuleOutput::failed(format!(
+                "get_url: refusing URL path traversal in '{url}'"
+            )));
+        }
         let fname = Path::new(path_only)
             .file_name()
             .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains('\\'))
             .unwrap_or("index.html");
         format!("{}/{fname}", raw_dest_arg.trim_end_matches('/'))
     } else {
@@ -3341,9 +3855,9 @@ fn mod_get_url(
     let existing_bytes = read_target_bytes(&raw_dest, ctx)?;
     if let Some(existing) = &existing_bytes {
         if !force {
-            let existing_sum = sha256_hex(existing);
-            let skip_download = match &expected_sha256 {
-                Some(want) => existing_sum == *want,
+            let existing_sha256 = sha256_hex(existing);
+            let skip_download = match &expected_checksum {
+                Some((algo, want)) => compute_digest_hex(algo, existing).as_deref() == Some(want),
                 None => true,
             };
             if skip_download {
@@ -3359,7 +3873,7 @@ fn mod_get_url(
                 out.data
                     .insert("status_code".to_string(), Value::Number(200.into()));
                 out.data
-                    .insert("checksum_dest".to_string(), Value::String(existing_sum));
+                    .insert("checksum_dest".to_string(), Value::String(existing_sha256));
                 out.data
                     .insert("size".to_string(), Value::Number(existing.len().into()));
                 return Ok(out);
@@ -3367,14 +3881,7 @@ fn mod_get_url(
         }
     }
 
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(Value::Object(hmap)) = args.get("headers") {
-        for (k, v) in hmap {
-            headers.insert(k.clone(), value_to_string(v));
-        }
-    }
-
-    let resp = send_http_request(
+    let resp = match send_http_request(
         &host,
         port,
         "GET",
@@ -3382,7 +3889,10 @@ fn mod_get_url(
         &headers,
         &[],
         Duration::from_secs(timeout_secs),
-    )?;
+    ) {
+        Ok(r) => r,
+        Err(e) => return Ok(ModuleOutput::failed(e.to_string())),
+    };
 
     if resp.status != 200 {
         return Ok(ModuleOutput::failed(format!(
@@ -3391,11 +3901,12 @@ fn mod_get_url(
         )));
     }
 
-    let downloaded_sum = sha256_hex(&resp.body);
-    if let Some(want) = &expected_sha256 {
-        if downloaded_sum != *want {
+    let downloaded_sha256 = sha256_hex(&resp.body);
+    if let Some((algo, want)) = &expected_checksum {
+        let actual = compute_digest_hex(algo, &resp.body).unwrap_or_default();
+        if actual != *want {
             return Ok(ModuleOutput::failed(format!(
-                "The checksum for {raw_dest} did not match {want}; it was {downloaded_sum}"
+                "The checksum for {raw_dest} did not match {want}; it was {actual}"
             )));
         }
     }
@@ -3408,10 +3919,10 @@ fn mod_get_url(
         .insert("status_code".to_string(), Value::Number(resp.status.into()));
     out.data.insert(
         "checksum_dest".to_string(),
-        Value::String(downloaded_sum.clone()),
+        Value::String(downloaded_sha256.clone()),
     );
     out.data
-        .insert("checksum_src".to_string(), Value::String(downloaded_sum));
+        .insert("checksum_src".to_string(), Value::String(downloaded_sha256));
     out.data
         .insert("size".to_string(), Value::Number(resp.body.len().into()));
 
@@ -3438,6 +3949,574 @@ fn mod_get_url(
     } else if let Some(m) = desired_mode {
         if ensure_target_mode(&raw_dest, m, ctx)? {
             out.changed = true;
+        }
+    }
+
+    Ok(out)
+}
+
+// ---------- Module: wait_for ----------
+
+fn get_f64_arg(args: &Map<String, Value>, key: &str, default: f64) -> f64 {
+    match args.get(key) {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
+        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn mod_wait_for(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let host = get_str_arg(args, &["host"]).unwrap_or_else(|| "127.0.0.1".to_string());
+    let port: Option<u16> = match args.get("port") {
+        Some(Value::Number(n)) => n.as_u64().and_then(|u| u16::try_from(u).ok()),
+        Some(Value::String(s)) => s.trim().parse::<u16>().ok(),
+        _ => None,
+    };
+    let raw_path = get_str_arg(args, &["path"]);
+    let search_regex_str = get_str_arg(args, &["search_regex"]);
+    let state = get_str_arg(args, &["state"]).unwrap_or_else(|| "started".to_string());
+    let delay = get_f64_arg(args, "delay", 0.0).max(0.0);
+    let sleep_secs = get_f64_arg(args, "sleep", 1.0).clamp(0.01, 60.0);
+    let timeout_secs = get_f64_arg(args, "timeout", 300.0).max(0.0);
+    let connect_timeout_secs = get_f64_arg(args, "connect_timeout", 5.0).clamp(0.05, 60.0);
+    let custom_msg = get_str_arg(args, &["msg"]);
+
+    if !matches!(
+        state.as_str(),
+        "started" | "present" | "stopped" | "absent" | "drained"
+    ) {
+        return Ok(ModuleOutput::failed(format!(
+            "wait_for: invalid state '{state}'"
+        )));
+    }
+
+    let compiled_re = match &search_regex_str {
+        Some(pat) => Some(
+            RegexBuilder::new(pat)
+                .multi_line(true)
+                .build()
+                .map_err(|e| AnsibleError::module("wait_for", format!("invalid regex: {e}")))?,
+        ),
+        None => None,
+    };
+
+    let start = Instant::now();
+    if delay > 0.0 {
+        std::thread::sleep(Duration::from_secs_f64(delay));
+    }
+    let deadline = start + Duration::from_secs_f64(delay + timeout_secs);
+
+    // Neither path nor port specified -> pure delay wait (matches Ansible).
+    if raw_path.is_none() && port.is_none() {
+        let mut out = ModuleOutput::ok();
+        out.data.insert(
+            "elapsed".to_string(),
+            Value::Number((start.elapsed().as_secs()).into()),
+        );
+        out.data.insert("path".to_string(), Value::Null);
+        out.data.insert("port".to_string(), Value::Null);
+        out.data.insert("state".to_string(), Value::String(state));
+        return Ok(out);
+    }
+
+    let sleep_dur = Duration::from_secs_f64(sleep_secs);
+    let connect_dur = Duration::from_secs_f64(connect_timeout_secs);
+
+    loop {
+        let mut matched_groups: Option<Vec<Value>> = None;
+        let mut matched_groupdict: Option<Map<String, Value>> = None;
+
+        let satisfied = if let Some(path_str) = &raw_path {
+            let exists = target_path_exists(path_str, ctx)?;
+            if state == "absent" {
+                !exists
+            } else if !exists {
+                false
+            } else if let Some(re) = &compiled_re {
+                match read_target_bytes(path_str, ctx)? {
+                    Some(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        if let Some(caps) = re.captures(&text) {
+                            let mut groups = Vec::new();
+                            for idx in 1..caps.len() {
+                                match caps.get(idx) {
+                                    Some(m) => groups.push(Value::String(m.as_str().to_string())),
+                                    None => groups.push(Value::Null),
+                                }
+                            }
+                            let mut gdict = Map::new();
+                            for name in re.capture_names().flatten() {
+                                if let Some(m) = caps.name(name) {
+                                    gdict.insert(
+                                        name.to_string(),
+                                        Value::String(m.as_str().to_string()),
+                                    );
+                                }
+                            }
+                            matched_groups = Some(groups);
+                            matched_groupdict = Some(gdict);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                }
+            } else {
+                true
+            }
+        } else if let Some(p) = port {
+            let want_closed = matches!(state.as_str(), "stopped" | "absent" | "drained");
+            if let Some(transport) = ctx.transport {
+                let py_probe = format!(
+                    "python3 -c 'import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=float(sys.argv[3])); s.close()' {} {} {}",
+                    shell_escape(&host),
+                    p,
+                    connect_timeout_secs
+                );
+                let res =
+                    transport.exec_command(&py_probe, None, ctx.use_become, ctx.become_user)?;
+                let is_open = res.rc == 0;
+                if want_closed {
+                    !is_open
+                } else {
+                    is_open
+                }
+            } else {
+                let addr_str = format!("{host}:{p}");
+                let conn_result = addr_str
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut it| it.next())
+                    .and_then(|sa| TcpStream::connect_timeout(&sa, connect_dur).ok());
+                match conn_result {
+                    Some(mut stream) => {
+                        if want_closed {
+                            false
+                        } else if let Some(re) = &compiled_re {
+                            let _ = stream.set_read_timeout(Some(
+                                connect_dur.min(Duration::from_millis(500)),
+                            ));
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let banner = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                            if let Some(caps) = re.captures(&banner) {
+                                let mut groups = Vec::new();
+                                for idx in 1..caps.len() {
+                                    match caps.get(idx) {
+                                        Some(m) => {
+                                            groups.push(Value::String(m.as_str().to_string()))
+                                        }
+                                        None => groups.push(Value::Null),
+                                    }
+                                }
+                                let mut gdict = Map::new();
+                                for name in re.capture_names().flatten() {
+                                    if let Some(m) = caps.name(name) {
+                                        gdict.insert(
+                                            name.to_string(),
+                                            Value::String(m.as_str().to_string()),
+                                        );
+                                    }
+                                }
+                                matched_groups = Some(groups);
+                                matched_groupdict = Some(gdict);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    None => want_closed,
+                }
+            }
+        } else {
+            true
+        };
+
+        if satisfied {
+            let mut out = ModuleOutput::ok();
+            out.data.insert(
+                "elapsed".to_string(),
+                Value::Number(start.elapsed().as_secs().into()),
+            );
+            out.data.insert(
+                "path".to_string(),
+                raw_path.map(Value::String).unwrap_or(Value::Null),
+            );
+            out.data.insert(
+                "port".to_string(),
+                port.map(|p| Value::Number(p.into())).unwrap_or(Value::Null),
+            );
+            out.data.insert("state".to_string(), Value::String(state));
+            if let Some(pat) = search_regex_str {
+                out.data
+                    .insert("search_regex".to_string(), Value::String(pat));
+            }
+            if let Some(groups) = matched_groups {
+                out.data
+                    .insert("match_groups".to_string(), Value::Array(groups));
+            }
+            if let Some(gdict) = matched_groupdict {
+                out.data
+                    .insert("match_groupdict".to_string(), Value::Object(gdict));
+            }
+            return Ok(out);
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            let elapsed = start.elapsed().as_secs();
+            let default_msg = if let Some(path_str) = &raw_path {
+                if let Some(pat) = &search_regex_str {
+                    format!("Timeout when waiting for search string {pat} in {path_str}")
+                } else {
+                    format!("Timeout when waiting for file {path_str} to be {state}")
+                }
+            } else if let Some(p) = port {
+                format!("Timeout when waiting for {host}:{p} to be {state}")
+            } else {
+                "Timeout reached in wait_for".to_string()
+            };
+            let mut out = ModuleOutput::failed(custom_msg.unwrap_or(default_msg));
+            out.data
+                .insert("elapsed".to_string(), Value::Number(elapsed.into()));
+            return Ok(out);
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(sleep_dur.min(remaining));
+    }
+}
+
+// ---------- Module: cron ----------
+
+fn remove_target_file(raw_path: &str, ctx: &ModuleContext<'_>) -> Result<(), AnsibleError> {
+    if let Some(transport) = ctx.transport {
+        transport.remove_path(Path::new(raw_path), ctx.use_become, ctx.become_user)?;
+        return Ok(());
+    }
+    let p = resolve_target_path(raw_path, ctx.target_root, ctx.base_dir)?;
+    if p.exists() {
+        fs::remove_file(&p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
+    }
+    Ok(())
+}
+
+fn read_user_crontab(user: Option<&str>, ctx: &ModuleContext<'_>) -> Result<String, AnsibleError> {
+    if let Some(transport) = ctx.transport {
+        let cmd = match user.filter(|u| !u.is_empty()) {
+            Some(u) => format!("crontab -u {} -l", shell_escape(u)),
+            None => "crontab -l".to_string(),
+        };
+        let res = transport.exec_command(&cmd, None, ctx.use_become, ctx.become_user)?;
+        if res.rc == 0 {
+            Ok(res.stdout)
+        } else {
+            Ok(String::new())
+        }
+    } else {
+        let mut c = if ctx.use_become {
+            let mut cmd = Command::new("sudo");
+            cmd.arg("-n");
+            if let Some(bu) = ctx.become_user.filter(|s| !s.is_empty()) {
+                cmd.arg("-u").arg(bu);
+            }
+            cmd.arg("--").arg("crontab");
+            cmd
+        } else {
+            Command::new("crontab")
+        };
+        if let Some(u) = user.filter(|u| !u.is_empty()) {
+            c.arg("-u").arg(u);
+        }
+        c.arg("-l");
+        let out = c
+            .output()
+            .map_err(|e| AnsibleError::module("cron", format!("failed to run crontab -l: {e}")))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Ok(String::new())
+        }
+    }
+}
+
+fn write_user_crontab(
+    user: Option<&str>,
+    content: &str,
+    ctx: &ModuleContext<'_>,
+) -> Result<(), AnsibleError> {
+    if let Some(transport) = ctx.transport {
+        let b64 = BASE64_STD.encode(content.as_bytes());
+        let target_cmd = match user.filter(|u| !u.is_empty()) {
+            Some(u) => format!("crontab -u {} -", shell_escape(u)),
+            None => "crontab -".to_string(),
+        };
+        let cmd = format!("printf '%s' '{}' | base64 -d | {target_cmd}", b64);
+        let res = transport.exec_command(&cmd, None, ctx.use_become, ctx.become_user)?;
+        if res.rc != 0 {
+            return Err(AnsibleError::module(
+                "cron",
+                format!(
+                    "crontab write failed (rc={}): {}",
+                    res.rc,
+                    res.stderr.trim()
+                ),
+            ));
+        }
+        Ok(())
+    } else {
+        let mut c = if ctx.use_become {
+            let mut cmd = Command::new("sudo");
+            cmd.arg("-n");
+            if let Some(bu) = ctx.become_user.filter(|s| !s.is_empty()) {
+                cmd.arg("-u").arg(bu);
+            }
+            cmd.arg("--").arg("crontab");
+            cmd
+        } else {
+            Command::new("crontab")
+        };
+        if let Some(u) = user.filter(|u| !u.is_empty()) {
+            c.arg("-u").arg(u);
+        }
+        c.arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c
+            .spawn()
+            .map_err(|e| AnsibleError::module("cron", format!("failed to spawn crontab: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(content.as_bytes()).map_err(|e| {
+                AnsibleError::module("cron", format!("failed to pipe crontab: {e}"))
+            })?;
+        }
+        let out = child.wait_with_output().map_err(|e| {
+            AnsibleError::module("cron", format!("failed waiting for crontab: {e}"))
+        })?;
+        if !out.status.success() {
+            return Err(AnsibleError::module(
+                "cron",
+                format!(
+                    "crontab write failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn mod_cron(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let state = get_str_arg(args, &["state"]).unwrap_or_else(|| "present".to_string());
+    if state != "present" && state != "absent" {
+        return Ok(ModuleOutput::failed(format!(
+            "cron: invalid state '{state}' (expected 'present' or 'absent')"
+        )));
+    }
+    let name = get_str_arg(args, &["name"]);
+    let job = get_str_arg(args, &["job"]);
+    let env_mode = get_bool_arg(args, "env", false);
+    let disabled = get_bool_arg(args, "disabled", false);
+    let backup = get_bool_arg(args, "backup", false);
+    let cron_file_arg = get_str_arg(args, &["cron_file"]);
+    let user_arg = get_str_arg(args, &["user"]);
+
+    let minute = get_str_arg(args, &["minute"]).unwrap_or_else(|| "*".to_string());
+    let hour = get_str_arg(args, &["hour"]).unwrap_or_else(|| "*".to_string());
+    let day = get_str_arg(args, &["day"]).unwrap_or_else(|| "*".to_string());
+    let month = get_str_arg(args, &["month"]).unwrap_or_else(|| "*".to_string());
+    let weekday = get_str_arg(args, &["weekday"]).unwrap_or_else(|| "*".to_string());
+    let special_time = get_str_arg(args, &["special_time"]);
+
+    if let Some(st) = &special_time {
+        if !matches!(
+            st.as_str(),
+            "reboot" | "yearly" | "annually" | "monthly" | "weekly" | "daily" | "hourly"
+        ) {
+            return Ok(ModuleOutput::failed(format!(
+                "cron: invalid special_time '{st}'"
+            )));
+        }
+    }
+
+    let cron_file_path: Option<String> = cron_file_arg.map(|cf| {
+        if cf.starts_with('/') {
+            cf
+        } else {
+            format!("/etc/cron.d/{cf}")
+        }
+    });
+
+    // Removing an entire cron_file when `name` is omitted and `state: absent`.
+    if state == "absent" && name.is_none() {
+        if let Some(cf_path) = &cron_file_path {
+            let exists = target_path_exists(cf_path, ctx)?;
+            let mut out = ModuleOutput::ok();
+            out.data
+                .insert("cron_file".to_string(), Value::String(cf_path.clone()));
+            if exists {
+                out.changed = true;
+                if !ctx.check_mode {
+                    remove_target_file(cf_path, ctx)?;
+                }
+            }
+            return Ok(out);
+        }
+        return Ok(ModuleOutput::failed(
+            "cron: 'name' is required unless removing an entire 'cron_file'",
+        ));
+    }
+
+    let Some(entry_name) = name else {
+        return Ok(ModuleOutput::failed("cron: 'name' is required"));
+    };
+
+    if state == "present" && job.is_none() {
+        return Ok(ModuleOutput::failed(
+            "cron: 'job' is required when state=present",
+        ));
+    }
+
+    // Read existing crontab / cron_file text.
+    let before_text = if let Some(cf_path) = &cron_file_path {
+        match read_target_bytes(cf_path, ctx)? {
+            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            None => String::new(),
+        }
+    } else {
+        read_user_crontab(user_arg.as_deref(), ctx)?
+    };
+
+    let mut lines: Vec<String> = before_text.lines().map(String::from).collect();
+
+    if env_mode {
+        // Manage environment variable assignment `NAME=VALUE`
+        let prefix = format!("{entry_name}=");
+        let existing_idx = lines.iter().position(|l| {
+            l.starts_with(&prefix) || l.strip_prefix('#').is_some_and(|r| r.starts_with(&prefix))
+        });
+        if state == "present" {
+            let val = job.unwrap_or_default();
+            let desired_line = if disabled {
+                format!("#{entry_name}={val}")
+            } else {
+                format!("{entry_name}={val}")
+            };
+            match existing_idx {
+                Some(idx) => {
+                    if let Some(slot) = lines.get_mut(idx) {
+                        *slot = desired_line;
+                    }
+                }
+                None => lines.insert(0, desired_line),
+            }
+        } else if let Some(idx) = existing_idx {
+            lines.remove(idx);
+        }
+    } else {
+        // Manage `#Ansible: <name>` block + job line.
+        let marker = format!("#Ansible: {entry_name}");
+        let existing_idx = lines.iter().position(|l| l.trim_end() == marker);
+
+        if state == "present" {
+            let job_cmd = job.unwrap_or_default();
+            let schedule = match &special_time {
+                Some(st) => format!("@{st}"),
+                None => format!("{minute} {hour} {day} {month} {weekday}"),
+            };
+            let user_part = if cron_file_path.is_some() {
+                let effective_user = user_arg.as_deref().unwrap_or("root");
+                format!(" {effective_user}")
+            } else {
+                String::new()
+            };
+            let prefix = if disabled { "#" } else { "" };
+            let desired_job_line = format!("{prefix}{schedule}{user_part} {job_cmd}");
+
+            match existing_idx {
+                Some(idx) => {
+                    let next_idx = idx + 1;
+                    if let Some(next_line) = lines.get_mut(next_idx) {
+                        if next_line.starts_with("#Ansible:") {
+                            lines.insert(next_idx, desired_job_line);
+                        } else {
+                            *next_line = desired_job_line;
+                        }
+                    } else {
+                        lines.push(desired_job_line);
+                    }
+                }
+                None => {
+                    lines.push(marker);
+                    lines.push(desired_job_line);
+                }
+            }
+        } else if let Some(idx) = existing_idx {
+            lines.remove(idx);
+            if idx < lines.len()
+                && lines
+                    .get(idx)
+                    .is_some_and(|l| !l.trim_start().starts_with("#Ansible:"))
+            {
+                lines.remove(idx);
+            }
+        }
+    }
+
+    let after_text = if lines.is_empty() {
+        String::new()
+    } else {
+        let mut s = lines.join("\n");
+        s.push('\n');
+        s
+    };
+
+    let mut out = ModuleOutput::ok();
+    out.data
+        .insert("name".to_string(), Value::String(entry_name));
+    if let Some(cf_path) = &cron_file_path {
+        out.data
+            .insert("cron_file".to_string(), Value::String(cf_path.clone()));
+    }
+
+    if after_text != before_text {
+        out.changed = true;
+        if ctx.diff_mode {
+            let label = cron_file_path.as_deref().unwrap_or("crontab");
+            out.diff = Some(compute_unified_diff(
+                &format!("before: {label}"),
+                &before_text,
+                &format!("after: {label}"),
+                &after_text,
+            ));
+        }
+        if !ctx.check_mode {
+            if let Some(cf_path) = &cron_file_path {
+                if backup && !before_text.is_empty() {
+                    let backup_path = format_backup_path(cf_path);
+                    write_target_bytes(&backup_path, before_text.as_bytes(), None, ctx)?;
+                    out.data
+                        .insert("backup_file".to_string(), Value::String(backup_path));
+                }
+                if after_text.trim().is_empty() && state == "absent" {
+                    remove_target_file(cf_path, ctx)?;
+                } else {
+                    write_target_bytes(cf_path, after_text.as_bytes(), None, ctx)?;
+                }
+            } else {
+                write_user_crontab(user_arg.as_deref(), &after_text, ctx)?;
+            }
         }
     }
 

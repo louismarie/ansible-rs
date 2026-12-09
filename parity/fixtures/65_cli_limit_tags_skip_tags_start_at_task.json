@@ -1,0 +1,24 @@
+{
+  "inventory": "[web]\nweb1\nweb2\n\n[db]\ndb1\n",
+  "preseed_dirs": ["out"],
+  "options": {
+    "limit": "web:!web2",
+    "tags": ["deploy"],
+    "skip_tags": ["slow"],
+    "start_at_task": "Step 2 write release"
+  },
+  "playbook": "- name: CLI --limit, --tags, --skip-tags, and --start-at-task combined parity\n  hosts: all\n  gather_facts: false\n  tasks:\n    - name: Step 1 skipped before start-at-task\n      copy:\n        content: \"should-not-run\\n\"\n        dest: \"/out/step1_{{ inventory_hostname }}.txt\"\n      tags: [deploy]\n    - name: Step 2 write release\n      copy:\n        content: \"release={{ inventory_hostname }}\\n\"\n        dest: \"/out/step2_{{ inventory_hostname }}.txt\"\n      tags: [deploy]\n    - name: Step 3 skipped by skip-tags\n      copy:\n        content: \"slow\\n\"\n        dest: \"/out/step3_{{ inventory_hostname }}.txt\"\n      tags: [deploy, slow]\n    - name: Step 4 skipped by tags filter\n      copy:\n        content: \"other\\n\"\n        dest: \"/out/step4_{{ inventory_hostname }}.txt\"\n      tags: [other]\n    - name: Step 5 finalize deploy\n      copy:\n        content: \"done={{ inventory_hostname }}\\n\"\n        dest: \"/out/step5_{{ inventory_hostname }}.txt\"\n      tags: [deploy]\n",
+  "expected_recap": {
+    "web1": { "ok": 2, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "out/step1_web1.txt": { "exists": false },
+    "out/step2_web1.txt": { "exists": true, "content": "release=web1\n" },
+    "out/step2_web2.txt": { "exists": false },
+    "out/step2_db1.txt": { "exists": false },
+    "out/step3_web1.txt": { "exists": false },
+    "out/step4_web1.txt": { "exists": false },
+    "out/step5_web1.txt": { "exists": true, "content": "done=web1\n" }
+  },
+  "verify_idempotent": true
+}

@@ -3,8 +3,9 @@ use crate::facts;
 use crate::inventory::Inventory;
 use crate::modules::{execute_module, ModuleContext, ModuleOutput};
 use crate::playbook::{
-    parse_playbook_with_vault, parse_role_meta_yaml_with_vault, parse_tasks_yaml_with_vault,
-    parse_vars_yaml_with_vault, Play, Playbook, RoleRef, TaskAction, TaskSpec,
+    compute_serial_batches, parse_playbook_with_vault, parse_role_meta_yaml_with_vault,
+    parse_tasks_yaml_with_vault, parse_vars_yaml_with_vault, Play, Playbook, RoleRef, TaskAction,
+    TaskSpec,
 };
 use crate::ssh::{MockSshTransport, SshConfig, SshTransport, Transport};
 use crate::template::{LookupContext, LookupGuard, TemplateEngine};
@@ -32,6 +33,8 @@ pub struct RunOptions {
     pub limit: Option<String>,
     pub tags: Vec<String>,
     pub skip_tags: Vec<String>,
+    /// Start playbook execution at the first task whose name matches this exact name or glob pattern (`--start-at-task`).
+    pub start_at_task: Option<String>,
     pub extra_vars: BTreeMap<String, Value>,
     pub target_root: Option<PathBuf>,
     pub base_dir: Option<PathBuf>,
@@ -60,6 +63,7 @@ impl Default for RunOptions {
             limit: None,
             tags: Vec::new(),
             skip_tags: Vec::new(),
+            start_at_task: None,
             extra_vars: BTreeMap::new(),
             target_root: None,
             base_dir: None,
@@ -307,9 +311,11 @@ pub fn run_playbook(
     let mut plays_run: Vec<String> = Vec::new();
     // Populate `hostvars` magic variable for modest inventories (<= 64 hosts) to stay O(1) on 500/1000-host scale fleets.
     let expose_hostvars = inventory.hosts.len() <= 64;
+    let mut start_at_reached = options.start_at_task.is_none();
 
     for play in &expanded_plays {
-        let hosts = inventory.match_hosts_with_limit(&play.hosts, options.limit.as_deref())?;
+        let all_play_hosts =
+            inventory.match_hosts_with_limit(&play.hosts, options.limit.as_deref())?;
         plays_run.push(play.name.clone());
 
         // Merge play vars with any `vars_files` declared on the play (supporting templating, fallback lists, and vault).
@@ -351,57 +357,7 @@ pub fn run_playbook(
             }
         }
 
-        for h in &hosts {
-            recap.entry(h.clone()).or_default();
-            let gathered_map = gathered_facts.entry(h.clone()).or_default();
-            gathered_map.insert(
-                "ansible_check_mode".to_string(),
-                Value::Bool(options.check_mode || play.check_mode.unwrap_or(false)),
-            );
-            if play.gather_facts {
-                let gathered = facts::gather_local_facts(h);
-                facts::inject_facts(gathered, gathered_map);
-                if let Some(rec) = recap.get_mut(h) {
-                    rec.ok += 1;
-                }
-                tasks_log.push(TaskRecord {
-                    play: play.name.clone(),
-                    task: "Gathering Facts".to_string(),
-                    host: h.clone(),
-                    module: "gather_facts".to_string(),
-                    is_handler: false,
-                    status: TaskStatus::Ok,
-                    changed: false,
-                    failed: false,
-                    skipped: false,
-                    ignored: false,
-                    no_log: false,
-                    msg: None,
-                    diff: None,
-                    data: BTreeMap::new(),
-                    item_results: Vec::new(),
-                });
-            }
-        }
-
-        let mut active_hosts: BTreeSet<String> = hosts.iter().cloned().collect();
-        let mut notified: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut play_handlers: Vec<PlayHandler> = play
-            .handlers
-            .iter()
-            .cloned()
-            .map(|spec| PlayHandler {
-                spec,
-                role_name: None,
-                role_params: BTreeMap::new(),
-            })
-            .collect();
-        let mut role_defaults: BTreeMap<String, Value> = BTreeMap::new();
-        let mut role_vars: BTreeMap<String, Value> = BTreeMap::new();
-        let mut executed_roles: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut play_ended = false;
-
-        // Precompute immutable per-play inventory magic `groups` and per-host base vars once.
+        // Precompute immutable per-play inventory magic `groups`.
         // On huge fleets (> 64 hosts), skip injecting the O(N) `groups`/`ansible_play_hosts` arrays
         // unless the play actually references them (avoids O(N^2 * T) Jinja2 context serialization).
         let play_debug_hint = if inventory.hosts.len() > 64 {
@@ -428,143 +384,237 @@ pub fn run_playbook(
         } else {
             None
         };
-        let play_hosts_val = if expose_play_groups {
+        let all_play_hosts_val = if expose_play_groups {
             Some(Value::Array(
-                hosts.iter().cloned().map(Value::String).collect(),
+                all_play_hosts.iter().cloned().map(Value::String).collect(),
             ))
         } else {
             None
         };
 
-        let mut cached_host_base_vars: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
-        for h in &hosts {
-            let mut base = inventory.inventory_vars_for_host(h);
-            base.entry("inventory_hostname".to_string())
-                .or_insert_with(|| Value::String(h.clone()));
-            let short_name = h.split('.').next().unwrap_or(h);
-            base.entry("inventory_hostname_short".to_string())
-                .or_insert_with(|| Value::String(short_name.to_string()));
-            let group_names: Vec<Value> = inventory
-                .groups_for_host(h)
-                .into_iter()
-                .filter(|g| g != "all")
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .map(Value::String)
+        let batches = compute_serial_batches(&all_play_hosts, &play.serial);
+        let mut abort_remaining_batches = false;
+
+        for batch_hosts in &batches {
+            if abort_remaining_batches {
+                break;
+            }
+
+            let batch_hosts_val = if expose_play_groups {
+                Some(Value::Array(
+                    batch_hosts.iter().cloned().map(Value::String).collect(),
+                ))
+            } else {
+                None
+            };
+
+            let run_gather_facts = play.gather_facts
+                && (start_at_reached
+                    || options
+                        .start_at_task
+                        .as_deref()
+                        .is_some_and(|p| matches_start_at_pattern("Gathering Facts", p)));
+            if run_gather_facts {
+                start_at_reached = true;
+            }
+
+            for h in batch_hosts {
+                recap.entry(h.clone()).or_default();
+                let gathered_map = gathered_facts.entry(h.clone()).or_default();
+                gathered_map.insert(
+                    "ansible_check_mode".to_string(),
+                    Value::Bool(options.check_mode || play.check_mode.unwrap_or(false)),
+                );
+                if run_gather_facts {
+                    let gathered = facts::gather_local_facts(h);
+                    facts::inject_facts(gathered, gathered_map);
+                    if let Some(rec) = recap.get_mut(h) {
+                        rec.ok += 1;
+                    }
+                    tasks_log.push(TaskRecord {
+                        play: play.name.clone(),
+                        task: "Gathering Facts".to_string(),
+                        host: h.clone(),
+                        module: "gather_facts".to_string(),
+                        is_handler: false,
+                        status: TaskStatus::Ok,
+                        changed: false,
+                        failed: false,
+                        skipped: false,
+                        ignored: false,
+                        no_log: false,
+                        msg: None,
+                        diff: None,
+                        data: BTreeMap::new(),
+                        item_results: Vec::new(),
+                    });
+                }
+            }
+
+            let mut active_hosts: BTreeSet<String> = batch_hosts.iter().cloned().collect();
+            let mut batch_failed_hosts: BTreeSet<String> = BTreeSet::new();
+            let batch_total_hosts = batch_hosts.len();
+            let mut notified: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut play_handlers: Vec<PlayHandler> = play
+                .handlers
+                .iter()
+                .cloned()
+                .map(|spec| PlayHandler {
+                    spec,
+                    role_name: None,
+                    role_params: BTreeMap::new(),
+                })
                 .collect();
-            base.entry("group_names".to_string())
-                .or_insert(Value::Array(group_names));
-            if let Some(gv) = &cached_groups_val {
-                base.entry("groups".to_string())
-                    .or_insert_with(|| gv.clone());
+            let mut role_defaults: BTreeMap<String, Value> = BTreeMap::new();
+            let mut role_vars: BTreeMap<String, Value> = BTreeMap::new();
+            let mut executed_roles: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut play_ended = false;
+
+            let mut cached_host_base_vars: BTreeMap<String, BTreeMap<String, Value>> =
+                BTreeMap::new();
+            for h in batch_hosts {
+                let mut base = inventory.inventory_vars_for_host(h);
+                base.entry("inventory_hostname".to_string())
+                    .or_insert_with(|| Value::String(h.clone()));
+                let short_name = h.split('.').next().unwrap_or(h);
+                base.entry("inventory_hostname_short".to_string())
+                    .or_insert_with(|| Value::String(short_name.to_string()));
+                let group_names: Vec<Value> = inventory
+                    .groups_for_host(h)
+                    .into_iter()
+                    .filter(|g| g != "all")
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(Value::String)
+                    .collect();
+                base.entry("group_names".to_string())
+                    .or_insert(Value::Array(group_names));
+                if let Some(gv) = &cached_groups_val {
+                    base.entry("groups".to_string())
+                        .or_insert_with(|| gv.clone());
+                }
+                if let Some(aphv) = &all_play_hosts_val {
+                    base.entry("ansible_play_hosts_all".to_string())
+                        .or_insert_with(|| aphv.clone());
+                }
+                if let Some(bhv) = &batch_hosts_val {
+                    base.entry("ansible_play_hosts".to_string())
+                        .or_insert_with(|| bhv.clone());
+                    base.entry("ansible_play_batch".to_string())
+                        .or_insert_with(|| bhv.clone());
+                }
+                cached_host_base_vars.insert(h.clone(), base);
             }
-            if let Some(phv) = &play_hosts_val {
-                base.entry("ansible_play_hosts".to_string())
-                    .or_insert_with(|| phv.clone());
-                base.entry("ansible_play_batch".to_string())
-                    .or_insert_with(|| phv.clone());
+
+            let play_any_errors_fatal = play.any_errors_fatal.unwrap_or(false);
+            let play_no_log = play.no_log.clone();
+
+            let mut state = PlayState {
+                inventory,
+                play,
+                effective_play_vars: &effective_play_vars,
+                cached_host_base_vars: &cached_host_base_vars,
+                role_defaults: &mut role_defaults,
+                role_vars: &mut role_vars,
+                executed_roles: &mut executed_roles,
+                play_handlers: &mut play_handlers,
+                options,
+                engine: &engine,
+                ssh_pool: &ssh_pool,
+                expose_hostvars,
+                gathered_facts: &mut gathered_facts,
+                host_facts: &mut host_facts,
+                no_log_fact_keys: &mut no_log_fact_keys,
+                recap: &mut recap,
+                tasks_log: &mut tasks_log,
+                handlers_log: &mut handlers_log,
+                active_hosts: &mut active_hosts,
+                batch_total_hosts,
+                batch_failed_hosts: &mut batch_failed_hosts,
+                notified: &mut notified,
+                current_role: None,
+                play_ended: &mut play_ended,
+                abort_remaining_batches: &mut abort_remaining_batches,
+                start_at_reached: &mut start_at_reached,
+            };
+
+            // 1. pre_tasks -> flush handlers
+            for task in &play.pre_tasks {
+                if *state.play_ended {
+                    break;
+                }
+                state.run_task_spec(
+                    task,
+                    &play.tags,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &[],
+                    play_no_log.as_ref(),
+                    play_any_errors_fatal,
+                    false,
+                )?;
             }
-            cached_host_base_vars.insert(h.clone(), base);
+            if !*state.play_ended {
+                state.flush_handlers()?;
+            }
+
+            // 2. roles -> executed before play `tasks`, with role defaults/vars/handlers/meta dependencies loaded
+            for role_ref in &play.roles {
+                if *state.play_ended {
+                    break;
+                }
+                state.run_role(
+                    role_ref,
+                    &play.tags,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &[],
+                    play_no_log.as_ref(),
+                    play_any_errors_fatal,
+                    0,
+                )?;
+            }
+
+            // 3. tasks -> flush handlers
+            for task in &play.tasks {
+                if *state.play_ended {
+                    break;
+                }
+                state.run_task_spec(
+                    task,
+                    &play.tags,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &[],
+                    play_no_log.as_ref(),
+                    play_any_errors_fatal,
+                    false,
+                )?;
+            }
+            if !*state.play_ended {
+                state.flush_handlers()?;
+            }
+
+            // 4. post_tasks -> flush handlers
+            for task in &play.post_tasks {
+                if *state.play_ended {
+                    break;
+                }
+                state.run_task_spec(
+                    task,
+                    &play.tags,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &[],
+                    play_no_log.as_ref(),
+                    play_any_errors_fatal,
+                    false,
+                )?;
+            }
+            if !*state.play_ended {
+                state.flush_handlers()?;
+            }
         }
-
-        let play_any_errors_fatal = play.any_errors_fatal.unwrap_or(false);
-        let play_no_log = play.no_log.clone();
-
-        let mut state = PlayState {
-            inventory,
-            play,
-            effective_play_vars: &effective_play_vars,
-            cached_host_base_vars: &cached_host_base_vars,
-            role_defaults: &mut role_defaults,
-            role_vars: &mut role_vars,
-            executed_roles: &mut executed_roles,
-            play_handlers: &mut play_handlers,
-            options,
-            engine: &engine,
-            ssh_pool: &ssh_pool,
-            expose_hostvars,
-            gathered_facts: &mut gathered_facts,
-            host_facts: &mut host_facts,
-            no_log_fact_keys: &mut no_log_fact_keys,
-            recap: &mut recap,
-            tasks_log: &mut tasks_log,
-            handlers_log: &mut handlers_log,
-            active_hosts: &mut active_hosts,
-            notified: &mut notified,
-            current_role: None,
-            play_ended: &mut play_ended,
-        };
-
-        // 1. pre_tasks -> flush handlers
-        for task in &play.pre_tasks {
-            if *state.play_ended {
-                break;
-            }
-            state.run_task_spec(
-                task,
-                &play.tags,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-                play_no_log.as_ref(),
-                play_any_errors_fatal,
-                false,
-            )?;
-        }
-        state.flush_handlers()?;
-
-        // 2. roles -> executed before play `tasks`, with role defaults/vars/handlers/meta dependencies loaded
-        for role_ref in &play.roles {
-            if *state.play_ended {
-                break;
-            }
-            state.run_role(
-                role_ref,
-                &play.tags,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-                play_no_log.as_ref(),
-                play_any_errors_fatal,
-                0,
-            )?;
-        }
-
-        // 3. tasks -> flush handlers
-        for task in &play.tasks {
-            if *state.play_ended {
-                break;
-            }
-            state.run_task_spec(
-                task,
-                &play.tags,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-                play_no_log.as_ref(),
-                play_any_errors_fatal,
-                false,
-            )?;
-        }
-        state.flush_handlers()?;
-
-        // 4. post_tasks -> flush handlers
-        for task in &play.post_tasks {
-            if *state.play_ended {
-                break;
-            }
-            state.run_task_spec(
-                task,
-                &play.tags,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-                play_no_log.as_ref(),
-                play_any_errors_fatal,
-                false,
-            )?;
-        }
-        state.flush_handlers()?;
     }
 
     // Merge gathered_facts + host_facts for the returned report, redacting any `no_log` keys so
@@ -623,12 +673,59 @@ struct PlayState<'a> {
     tasks_log: &'a mut Vec<TaskRecord>,
     handlers_log: &'a mut Vec<TaskRecord>,
     active_hosts: &'a mut BTreeSet<String>,
+    batch_total_hosts: usize,
+    batch_failed_hosts: &'a mut BTreeSet<String>,
     notified: &'a mut BTreeMap<String, BTreeSet<String>>,
     current_role: Option<String>,
     play_ended: &'a mut bool,
+    abort_remaining_batches: &'a mut bool,
+    start_at_reached: &'a mut bool,
+}
+
+fn matches_start_at_pattern(task_name: &str, pattern: &str) -> bool {
+    if task_name == pattern {
+        return true;
+    }
+    // Support simple glob `*` and `?` matching (matching Ansible's fnmatch `--start-at-task`).
+    let t: Vec<char> = task_name.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p.get(pi) == Some(&'?') || p.get(pi) == t.get(ti)) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p.get(pi) == Some(&'*') {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p.get(pi) == Some(&'*') {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 impl PlayState<'_> {
+    fn check_max_fail_percentage(&mut self) {
+        if let Some(max_pct) = self.play.max_fail_percentage {
+            if self.batch_total_hosts > 0 && !self.batch_failed_hosts.is_empty() {
+                let fail_pct =
+                    (self.batch_failed_hosts.len() as f64 / self.batch_total_hosts as f64) * 100.0;
+                if fail_pct > max_pct {
+                    *self.play_ended = true;
+                    *self.abort_remaining_batches = true;
+                }
+            }
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     fn run_role(
         &mut self,
@@ -916,10 +1013,19 @@ impl PlayState<'_> {
             }
         }
 
-        // Tag filtering for regular tasks and block descent.
+        // Tag filtering and `--start-at-task` gating for regular tasks and block descent.
         if !is_handler {
             match &task.action {
                 TaskAction::Module { .. } => {
+                    if !*self.start_at_reached {
+                        if let Some(pat) = self.options.start_at_task.as_deref() {
+                            if matches_start_at_pattern(&task.name, pat) {
+                                *self.start_at_reached = true;
+                            } else {
+                                return Ok(());
+                            }
+                        }
+                    }
                     if !should_run_tags(
                         &effective_tags,
                         &self.options.tags,
@@ -1035,6 +1141,10 @@ impl PlayState<'_> {
                 }
                 if prop_failed && effective_any_errors_fatal {
                     *self.play_ended = true;
+                    *self.abort_remaining_batches = true;
+                }
+                if prop_failed {
+                    self.check_max_fail_percentage();
                 }
             }
             return Ok(());
@@ -1082,6 +1192,10 @@ impl PlayState<'_> {
 
         if any_failed && effective_any_errors_fatal {
             *self.play_ended = true;
+            *self.abort_remaining_batches = true;
+        }
+        if any_failed {
+            self.check_max_fail_percentage();
         }
 
         Ok(())
@@ -1180,6 +1294,7 @@ impl PlayState<'_> {
         }
         if remove_on_fail && outcome.failed {
             self.active_hosts.remove(&outcome.host);
+            self.batch_failed_hosts.insert(outcome.host);
         }
     }
 
@@ -1256,6 +1371,7 @@ impl PlayState<'_> {
                         if failed {
                             any_failed = true;
                             self.active_hosts.remove(&host);
+                            self.batch_failed_hosts.insert(host.clone());
                             break;
                         }
                     }
@@ -1300,6 +1416,7 @@ impl PlayState<'_> {
                     if failed {
                         any_failed = true;
                         self.active_hosts.remove(&host);
+                        self.batch_failed_hosts.insert(host.clone());
                         break;
                     }
                 }
@@ -1307,6 +1424,10 @@ impl PlayState<'_> {
         }
         if any_failed && effective_any_errors_fatal {
             *self.play_ended = true;
+            *self.abort_remaining_batches = true;
+        }
+        if any_failed {
+            self.check_max_fail_percentage();
         }
         Ok(())
     }
@@ -1337,10 +1458,15 @@ impl PlayState<'_> {
             if failed {
                 any_failed = true;
                 self.active_hosts.remove(&host);
+                self.batch_failed_hosts.insert(host);
             }
         }
         if any_failed && effective_any_errors_fatal {
             *self.play_ended = true;
+            *self.abort_remaining_batches = true;
+        }
+        if any_failed {
+            self.check_max_fail_percentage();
         }
         Ok(())
     }
@@ -1620,10 +1746,15 @@ impl PlayState<'_> {
             if (block_failed && !host_rescued) || rescue_failed || always_failed {
                 any_unrescued_failure = true;
                 self.active_hosts.remove(&host);
+                self.batch_failed_hosts.insert(host);
             }
         }
         if any_unrescued_failure && inherited_any_errors_fatal {
             *self.play_ended = true;
+            *self.abort_remaining_batches = true;
+        }
+        if any_unrescued_failure {
+            self.check_max_fail_percentage();
         }
         Ok(())
     }
@@ -1854,6 +1985,15 @@ impl PlayState<'_> {
                     _ => {}
                 }
 
+                if !*self.start_at_reached {
+                    if let Some(pat) = self.options.start_at_task.as_deref() {
+                        if matches_start_at_pattern(&task.name, pat) {
+                            *self.start_at_reached = true;
+                        } else {
+                            return Ok(false);
+                        }
+                    }
+                }
                 if !should_run_tags(&effective_tags, &self.options.tags, &self.options.skip_tags) {
                     return Ok(false);
                 }
@@ -2006,13 +2146,9 @@ impl PlayState<'_> {
 
         let use_become = task
             .r#become
-            .or_else(|| {
-                exec_conn_vars
-                    .get("ansible_become")
-                    .and_then(|v| v.as_bool())
-            })
+            .or_else(|| exec_conn_vars.get("ansible_become").map(to_ansible_bool))
             .unwrap_or(self.play.r#become || self.options.r#become);
-        let become_user: Option<String> = task
+        let raw_become_user: Option<String> = task
             .become_user
             .clone()
             .or_else(|| {
@@ -2023,6 +2159,10 @@ impl PlayState<'_> {
             })
             .or_else(|| self.play.become_user.clone())
             .or_else(|| self.options.become_user.clone());
+        let become_user: Option<String> = match raw_become_user {
+            Some(raw_bu) => Some(self.engine.render_str(&raw_bu, &base_vars)?),
+            None => None,
+        };
 
         let effective_conn = if delegated_host
             .as_deref()

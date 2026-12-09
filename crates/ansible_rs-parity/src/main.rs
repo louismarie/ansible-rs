@@ -106,6 +106,7 @@ struct FixtureOptions {
     tags: Vec<String>,
     #[serde(default)]
     skip_tags: Vec<String>,
+    start_at_task: Option<String>,
     #[serde(default)]
     extra_vars: BTreeMap<String, Value>,
     #[serde(default)]
@@ -159,7 +160,10 @@ struct MockHttpRoute {
     status: u16,
     #[serde(default = "default_content_type")]
     content_type: String,
+    #[serde(default)]
     body: String,
+    #[serde(default)]
+    echo: bool,
 }
 
 fn default_http_status() -> u16 {
@@ -202,6 +206,8 @@ struct FixtureSpec {
     #[serde(default)]
     preseed_archives: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
+    preseed_raw_archives: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
     forbidden_in_report_and_stdout: Vec<String>,
     #[serde(default)]
     expected_mock_ssh_files: Vec<String>,
@@ -230,6 +236,8 @@ struct FixtureSpec {
     expected_recap: BTreeMap<String, ExpectedRecap>,
     #[serde(default)]
     expected_tasks: Vec<ExpectedTaskCheck>,
+    #[serde(default)]
+    expected_task_order: Vec<[String; 2]>,
     expected_handlers: Option<Vec<String>>,
     #[serde(default)]
     expected_facts: BTreeMap<String, BTreeMap<String, Value>>,
@@ -386,6 +394,7 @@ impl CheckCounter {
 
 struct MockHttpServer {
     base_url: String,
+    port: u16,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -402,30 +411,105 @@ impl MockHttpServer {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut raw = Vec::new();
                         let mut buf = [0u8; 4096];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req_str = String::from_utf8_lossy(&buf[..n]);
-                        let req_path = req_str
-                            .lines()
-                            .next()
-                            .and_then(|l| l.split_whitespace().nth(1))
-                            .unwrap_or("/");
-                        let (status, ct, body) = match routes.get(req_path) {
-                            Some(r) => (r.status, r.content_type.as_str(), r.body.as_str()),
-                            None => (404, "text/plain", "not found"),
+                        let mut header_end: Option<usize> = None;
+                        let mut content_len: usize = 0;
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    if header_end.is_none() {
+                                        if let Some(pos) =
+                                            raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            header_end = Some(pos + 4);
+                                            let hdr_text = String::from_utf8_lossy(&raw[..pos]);
+                                            for line in hdr_text.lines().skip(1) {
+                                                if let Some((k, v)) = line.split_once(':') {
+                                                    if k.trim()
+                                                        .eq_ignore_ascii_case("content-length")
+                                                    {
+                                                        content_len =
+                                                            v.trim().parse::<usize>().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(he) = header_end {
+                                        if raw.len() >= he + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+
+                        let he = header_end.unwrap_or(raw.len());
+                        let hdr_str =
+                            String::from_utf8_lossy(&raw[..he.saturating_sub(4).min(raw.len())]);
+                        let req_body_bytes = if he <= raw.len() { &raw[he..] } else { &[] };
+                        let req_body = String::from_utf8_lossy(req_body_bytes).into_owned();
+                        let mut lines = hdr_str.lines();
+                        let first_line = lines.next().unwrap_or("");
+                        let mut parts = first_line.split_whitespace();
+                        let req_method = parts.next().unwrap_or("GET").to_ascii_uppercase();
+                        let req_path = parts.next().unwrap_or("/");
+
+                        let mut req_headers = serde_json::Map::new();
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                req_headers.insert(
+                                    k.trim().to_ascii_lowercase(),
+                                    Value::String(v.trim().to_string()),
+                                );
+                            }
+                        }
+
+                        let method_key = format!("{req_method} {req_path}");
+                        let route_opt = routes.get(&method_key).or_else(|| routes.get(req_path));
+                        let (status, ct, body_owned): (u16, String, String) = match route_opt {
+                            Some(r) if r.echo => {
+                                let parsed_json =
+                                    serde_json::from_str::<Value>(&req_body).unwrap_or(Value::Null);
+                                let payload = serde_json::json!({
+                                    "method": req_method,
+                                    "path": req_path,
+                                    "headers": req_headers,
+                                    "body": req_body,
+                                    "json": parsed_json,
+                                });
+                                (
+                                    r.status,
+                                    "application/json".to_string(),
+                                    payload.to_string(),
+                                )
+                            }
+                            Some(r) => (r.status, r.content_type.clone(), r.body.clone()),
+                            None => (404, "text/plain".to_string(), "not found".to_string()),
                         };
                         let reason = match status {
                             200 => "OK",
                             201 => "Created",
+                            202 => "Accepted",
                             204 => "No Content",
+                            400 => "Bad Request",
                             404 => "Not Found",
+                            500 => "Internal Server Error",
                             _ => "Status",
                         };
-                        let resp = format!(
-                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
+                        let resp = if status == 204 {
+                            format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\n\r\n")
+                        } else {
+                            format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_owned}",
+                                body_owned.len()
+                            )
+                        };
                         let _ = stream.write_all(resp.as_bytes());
                         let _ = stream.flush();
                     }
@@ -439,6 +523,7 @@ impl MockHttpServer {
 
         Ok(Self {
             base_url: format!("http://127.0.0.1:{port}"),
+            port,
             stop,
             handle: Some(handle),
         })
@@ -549,6 +634,23 @@ fn seed_archives(
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
+        if cleaned.to_ascii_lowercase().ends_with(".zip") {
+            let entries_json = serde_json::to_string(entries)?;
+            let py_code = "import sys, json, zipfile\ndest = sys.argv[1]\nentries = json.loads(sys.argv[2])\nwith zipfile.ZipFile(dest, 'w', compression=zipfile.ZIP_DEFLATED) as zf:\n    for name in sorted(entries.keys()):\n        zf.writestr(name, entries[name].encode('utf-8'))\n";
+            let out = Command::new("python3")
+                .args(["-c", py_code])
+                .arg(&dest)
+                .arg(&entries_json)
+                .output()?;
+            if !out.status.success() {
+                return Err(format!(
+                    "failed to create zip archive '{archive_rel}': {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .into());
+            }
+            continue;
+        }
         let stage = TempDir::new()?;
         for (entry_rel, content) in entries {
             let ep = stage.path().join(entry_rel.trim_start_matches('/'));
@@ -577,6 +679,39 @@ fn seed_archives(
         if !out.status.success() {
             return Err(format!(
                 "failed to create archive '{archive_rel}': {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Create archives with verbatim (potentially adversarial/zip-slip) entry names like `../../escape.txt`.
+fn seed_raw_archives(
+    root: &Path,
+    archives: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for (archive_rel, entries) in archives {
+        let cleaned = archive_rel.trim_start_matches('/');
+        let dest = root.join(cleaned);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let entries_json = serde_json::to_string(entries)?;
+        let py_code = if cleaned.to_ascii_lowercase().ends_with(".zip") {
+            "import sys, json, zipfile\ndest = sys.argv[1]\nentries = json.loads(sys.argv[2])\nwith zipfile.ZipFile(dest, 'w', compression=zipfile.ZIP_DEFLATED) as zf:\n    for name in sorted(entries.keys()):\n        zf.writestr(name, entries[name].encode('utf-8'))\n"
+        } else {
+            "import sys, json, io, tarfile\ndest = sys.argv[1]\nentries = json.loads(sys.argv[2])\nmode = 'w:gz' if dest.endswith(('.tar.gz', '.tgz')) else 'w'\nwith tarfile.open(dest, mode) as tf:\n    for name in sorted(entries.keys()):\n        raw = entries[name].encode('utf-8')\n        ti = tarfile.TarInfo(name=name)\n        ti.size = len(raw)\n        tf.addfile(ti, io.BytesIO(raw))\n"
+        };
+        let out = Command::new("python3")
+            .args(["-c", py_code])
+            .arg(&dest)
+            .arg(&entries_json)
+            .output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "failed to create raw archive '{archive_rel}': {}",
                 String::from_utf8_lossy(&out.stderr)
             )
             .into());
@@ -839,6 +974,7 @@ fn eval_fixture(
             false,
         )?;
         seed_archives(tmp.path(), &spec.preseed_archives)?;
+        seed_raw_archives(tmp.path(), &spec.preseed_raw_archives)?;
 
         let mut extra_vars = spec.options.extra_vars.clone();
         if let Some(srv) = &mock_http {
@@ -846,6 +982,7 @@ fn eval_fixture(
                 "mock_http_url".to_string(),
                 Value::String(srv.base_url.clone()),
             );
+            extra_vars.insert("mock_http_port".to_string(), Value::Number(srv.port.into()));
         }
 
         let base_opts = RunOptions {
@@ -854,6 +991,7 @@ fn eval_fixture(
             limit: spec.options.limit.clone(),
             tags: spec.options.tags.clone(),
             skip_tags: spec.options.skip_tags.clone(),
+            start_at_task: spec.options.start_at_task.clone(),
             extra_vars: extra_vars.clone(),
             target_root: Some(tmp.path().to_path_buf()),
             base_dir: Some(tmp.path().to_path_buf()),
@@ -1042,7 +1180,7 @@ fn eval_fixture(
                     spec,
                     &inventory_text,
                     pb_yaml,
-                    mock_http.as_ref().map(|s| s.base_url.as_str()),
+                    mock_http.as_ref().map(|s| (s.base_url.as_str(), s.port)),
                     rs_sandbox_snapshot.as_ref(),
                     rs_recap_run1.as_ref(),
                     rs_check_changed,
@@ -1105,7 +1243,7 @@ fn run_live_playbook_oracle(
     spec: &FixtureSpec,
     inventory_text: &str,
     pb_yaml: &str,
-    mock_http_url: Option<&str>,
+    mock_http_info: Option<(&str, u16)>,
     rs_sandbox_snapshot: Option<&BTreeMap<String, TreeEntry>>,
     rs_recap_run1: Option<&BTreeMap<String, HostRecap>>,
     rs_check_changed: Option<usize>,
@@ -1170,8 +1308,9 @@ fn run_live_playbook_oracle(
 
     // Build shared extra-vars JSON file for upstream CLI
     let mut extra_vars = spec.options.extra_vars.clone();
-    if let Some(url) = mock_http_url {
+    if let Some((url, port)) = mock_http_info {
         extra_vars.insert("mock_http_url".to_string(), Value::String(url.to_string()));
+        extra_vars.insert("mock_http_port".to_string(), Value::Number(port.into()));
     }
     let extra_vars_file = if !extra_vars.is_empty() {
         let name = ".oracle_extra_vars.json".to_string();
@@ -1220,6 +1359,9 @@ fn run_live_playbook_oracle(
         if !spec.options.skip_tags.is_empty() {
             cmd.arg("--skip-tags").arg(spec.options.skip_tags.join(","));
         }
+        if let Some(sat) = &spec.options.start_at_task {
+            cmd.arg("--start-at-task").arg(sat);
+        }
         if let Some(vf) = &vault_pw_file {
             cmd.arg("--vault-password-file").arg(vf);
         }
@@ -1240,7 +1382,12 @@ fn run_live_playbook_oracle(
         true,
     )?;
     seed_archives(py_sandbox.path(), &spec.preseed_archives)?;
-    for archive_rel in spec.preseed_archives.keys() {
+    seed_raw_archives(py_sandbox.path(), &spec.preseed_raw_archives)?;
+    for archive_rel in spec
+        .preseed_archives
+        .keys()
+        .chain(spec.preseed_raw_archives.keys())
+    {
         let cleaned = archive_rel.trim_start_matches('/');
         harness_entries.insert(cleaned.to_string());
     }
@@ -1341,7 +1488,11 @@ fn run_live_playbook_oracle(
     if !spec.skip_live_oracle_fs {
         let mut rs_tree_norm = rs_sandbox_snapshot.cloned();
         if let Some(ref mut rt) = rs_tree_norm {
-            for archive_rel in spec.preseed_archives.keys() {
+            for archive_rel in spec
+                .preseed_archives
+                .keys()
+                .chain(spec.preseed_raw_archives.keys())
+            {
                 rt.remove(archive_rel.trim_start_matches('/'));
             }
         }
@@ -1400,6 +1551,8 @@ fn run_live_playbook_oracle(
         )?;
         seed_archives(rs_sandbox.path(), &spec.preseed_archives)?;
         seed_archives(rs_work.path(), &spec.preseed_archives)?;
+        seed_raw_archives(rs_sandbox.path(), &spec.preseed_raw_archives)?;
+        seed_raw_archives(rs_work.path(), &spec.preseed_raw_archives)?;
         let rs_inv_path = rs_work.path().join(format!("inventory.{inv_ext}"));
         fs::write(&rs_inv_path, inventory_text)?;
         for (rel, content) in &spec.inline_files {
@@ -1444,6 +1597,9 @@ fn run_live_playbook_oracle(
             rs_cmd
                 .arg("--skip-tags")
                 .arg(spec.options.skip_tags.join(","));
+        }
+        if let Some(sat) = &spec.options.start_at_task {
+            rs_cmd.arg("--start-at-task").arg(sat);
         }
         if let Some(vf) = &vault_pw_file {
             rs_cmd.arg("--vault-password-file").arg(vf);
@@ -1719,6 +1875,20 @@ fn verify_playbook_report(report: &PlaybookReport, spec: &FixtureSpec, c: &mut C
                 )
             });
         }
+    }
+
+    if !spec.expected_task_order.is_empty() {
+        let actual_order: Vec<[String; 2]> = report
+            .tasks
+            .iter()
+            .map(|t| [t.task.clone(), t.host.clone()])
+            .collect();
+        c.check(actual_order == spec.expected_task_order, || {
+            format!(
+                "task execution order mismatch:\n  expected: {:?}\n  actual:   {:?}",
+                spec.expected_task_order, actual_order
+            )
+        });
     }
 
     if let Some(exp_handlers) = &spec.expected_handlers {
@@ -2134,7 +2304,7 @@ impl EphemeralSshContainer {
 
         let bootstrap = "\
 set -e
-apk add --no-cache -q openssh-server python3 sudo
+apk add --no-cache -q openssh-server python3 sudo tar
 ssh-keygen -A >/dev/null 2>&1
 adduser -D -s /bin/sh deploy
 sed -i 's/^deploy:!/deploy:*/' /etc/shadow
@@ -2325,6 +2495,7 @@ fn eval_live_ssh_fixture(
     // Offline / deterministic CI mode: run full multi-task playbook through MockSshTransport!
     if oracle.is_none() {
         let tmp = TempDir::new()?;
+        seed_archives(tmp.path(), &spec.preseed_archives)?;
         let mock = Arc::new(MockSshTransport::new());
         let mut extra_vars = spec.options.extra_vars.clone();
         extra_vars.insert(
@@ -2447,6 +2618,7 @@ fn eval_live_ssh_fixture(
 
     // 1. Run real `ansible-rs` over live ControlMaster SSH against `/tmp/ssh_rs`
     let rs_local = TempDir::new()?;
+    seed_archives(rs_local.path(), &spec.preseed_archives)?;
     let rs_fetch_dest = rs_local.path().join("fetched_app.conf");
     let mut rs_extra = spec.options.extra_vars.clone();
     rs_extra.insert(
@@ -2490,6 +2662,7 @@ fn eval_live_ssh_fixture(
 
     // 2. Run real upstream `ansible-playbook` over live SSH against `/tmp/ssh_py`
     let py_work = TempDir::new()?;
+    seed_archives(py_work.path(), &spec.preseed_archives)?;
     let py_inv_path = py_work.path().join("inv.ini");
     let py_pb_path = py_work.path().join("playbook.yml");
     let py_fetch_dest = py_work.path().join("fetched_app.conf");
@@ -2573,12 +2746,14 @@ fn eval_live_ssh_fixture(
         )
     });
 
-    // 4. Compare fetched local files pulled over SSH!
-    let rs_fetched = fs::read_to_string(&rs_fetch_dest).unwrap_or_default();
-    let py_fetched = fs::read_to_string(&py_fetch_dest).unwrap_or_default();
-    c.check(!rs_fetched.is_empty() && rs_fetched == py_fetched, || {
-        format!("live SSH fetched file mismatch: oracle={py_fetched:?}, rs={rs_fetched:?}")
-    });
+    // 4. Compare fetched local files pulled over SSH (when playbook uses `fetch_dest`)!
+    if pb_yaml.contains("fetch_dest") {
+        let rs_fetched = fs::read_to_string(&rs_fetch_dest).unwrap_or_default();
+        let py_fetched = fs::read_to_string(&py_fetch_dest).unwrap_or_default();
+        c.check(!rs_fetched.is_empty() && rs_fetched == py_fetched, || {
+            format!("live SSH fetched file mismatch: oracle={py_fetched:?}, rs={rs_fetched:?}")
+        });
+    }
 
     let detail = if c.failures.is_empty() {
         format!(

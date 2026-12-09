@@ -1,0 +1,34 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["opt/safe_dest", "archives"],
+  "preseed_archives": {
+    "archives/valid.zip": {
+      "clean/data.txt": "safe-payload\n"
+    }
+  },
+  "preseed_raw_archives": {
+    "archives/zipslip.zip": {
+      "../../escaped_zip.txt": "pwned-zip\n"
+    },
+    "archives/tarslip.tar.gz": {
+      "../../escaped_tar.txt": "pwned-tar\n"
+    }
+  },
+  "playbook": "- name: Strict zip-slip and tar-slip path traversal rejection in unarchive\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Reject malicious zip-slip archive\n      ansible.builtin.unarchive:\n        src: /archives/zipslip.zip\n        dest: /opt/safe_dest\n        remote_src: true\n      register: zip_slip_res\n      ignore_errors: true\n    - name: Reject malicious tar-slip archive\n      ansible.builtin.unarchive:\n        src: /archives/tarslip.tar.gz\n        dest: /opt/safe_dest\n        remote_src: true\n      register: tar_slip_res\n      ignore_errors: true\n    - name: Extract valid zip cleanly\n      ansible.builtin.unarchive:\n        src: /archives/valid.zip\n        dest: /opt/safe_dest\n        remote_src: true\n    - name: Assert both traversal attacks were blocked\n      assert:\n        that:\n          - zip_slip_res.failed\n          - tar_slip_res.failed\n",
+  "expected_recap": {
+    "localhost": { "ok": 4, "changed": 1, "failed": 0, "ignored": 2 }
+  },
+  "expected_files": {
+    "opt/safe_dest/clean/data.txt": {
+      "exists": true,
+      "content": "safe-payload\n"
+    },
+    "escaped_zip.txt": {
+      "exists": false
+    },
+    "escaped_tar.txt": {
+      "exists": false
+    }
+  },
+  "skip_live_oracle_playbook": true
+}

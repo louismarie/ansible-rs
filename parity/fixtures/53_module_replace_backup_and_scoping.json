@@ -1,0 +1,19 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["etc"],
+  "preseed_files": {
+    "etc/app.ini": "header=old\n# SECTION START\nmode=old\nthreads=4\n# SECTION END\nfooter=old\n"
+  },
+  "playbook": "- name: Test replace module with after/before scoping, backup, check/diff, and idempotency\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Scoped multiline replace with backup\n      ansible.builtin.replace:\n        path: /etc/app.ini\n        after: '# SECTION START'\n        before: '# SECTION END'\n        regexp: '^mode=old$'\n        replace: 'mode=production'\n        backup: true\n      register: rep_res\n    - name: Verify backup file exists when created\n      stat:\n        path: \"{{ rep_res.backup_file }}\"\n      register: bak_stat\n      when: rep_res.backup_file is defined\n    - name: Assert backup file existed and remove ephemeral backup for tree parity\n      assert:\n        that:\n          - bak_stat.stat.exists\n          - bak_stat.stat.isreg\n      when: rep_res.backup_file is defined\n    - name: Clean up timestamped backup file\n      file:\n        path: \"{{ rep_res.backup_file }}\"\n        state: absent\n      when: rep_res.backup_file is defined\n",
+  "expected_recap": {
+    "localhost": { "ok": 4, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/app.ini": {
+      "exists": true,
+      "content": "header=old\n# SECTION START\nmode=production\nthreads=4\n# SECTION END\nfooter=old\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

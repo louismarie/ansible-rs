@@ -1,0 +1,32 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["opt/zip_out", "opt/tar_out", "opt/archives"],
+  "preseed_archives": {
+    "opt/archives/release.zip": {
+      "app/version.txt": "v4.0.0-zip\n",
+      "app/conf/settings.yml": "enabled: true\n"
+    },
+    "files/pkg.tar.gz": {
+      "pkg/marker.txt": "from-tar-gz\n"
+    }
+  },
+  "playbook": "- name: Test unarchive with zip, remote_src, tar.gz, creates guard, and idempotency\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Extract remote_src zip archive\n      ansible.builtin.unarchive:\n        src: /opt/archives/release.zip\n        dest: /opt/zip_out\n        remote_src: true\n    - name: Extract controller tar.gz archive with creates guard\n      ansible.builtin.unarchive:\n        src: pkg.tar.gz\n        dest: /opt/tar_out\n        creates: /opt/tar_out/pkg/marker.txt\n    - name: Re-run tar.gz with creates guard (must skip)\n      ansible.builtin.unarchive:\n        src: pkg.tar.gz\n        dest: /opt/tar_out\n        creates: /opt/tar_out/pkg/marker.txt\n      register: skip_res\n    - name: Assert creates skipped second extraction\n      assert:\n        that:\n          - skip_res.skipped or not skip_res.changed\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 2, "failed": 0, "skipped": 1 }
+  },
+  "expected_files": {
+    "opt/zip_out/app/version.txt": {
+      "exists": true,
+      "content": "v4.0.0-zip\n"
+    },
+    "opt/zip_out/app/conf/settings.yml": {
+      "exists": true,
+      "content": "enabled: true\n"
+    },
+    "opt/tar_out/pkg/marker.txt": {
+      "exists": true,
+      "content": "from-tar-gz\n"
+    }
+  },
+  "verify_idempotent": true
+}

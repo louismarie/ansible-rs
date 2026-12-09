@@ -901,11 +901,19 @@ impl Transport for MockSshTransport {
         let trimmed = cmd.trim();
         let stdout = if let Some((lhs, rhs)) = trimmed.split_once('>') {
             let dest = rhs.trim().trim_matches('\'').trim_matches('"');
-            let body = lhs
-                .trim()
-                .strip_prefix("echo ")
-                .map(|s| format!("{}\n", s.trim().trim_matches('\'').trim_matches('"')))
-                .unwrap_or_default();
+            let body = if lhs.trim() == "whoami" {
+                let u = if use_become {
+                    become_user.unwrap_or("root")
+                } else {
+                    "deploy"
+                };
+                format!("{u}\n")
+            } else {
+                lhs.trim()
+                    .strip_prefix("echo ")
+                    .map(|s| format!("{}\n", s.trim().trim_matches('\'').trim_matches('"')))
+                    .unwrap_or_default()
+            };
             if !dest.is_empty() {
                 let p = PathBuf::from(dest);
                 self.record_ancestors(&p);
@@ -914,6 +922,69 @@ impl Transport for MockSshTransport {
                 }
                 if let Ok(mut modes) = self.modes.lock() {
                     modes.entry(p).or_insert(0o644);
+                }
+            }
+            String::new()
+        } else if trimmed == "whoami" {
+            let u = if use_become {
+                become_user.unwrap_or("root")
+            } else {
+                "deploy"
+            };
+            format!("{u}\n")
+        } else if let Some(rest) = trimmed.strip_prefix("tar -C ") {
+            // Simulate `tar -C '<dest>' -xf '<src>'` against MockSshTransport's in-memory file map.
+            if let Some((dest_raw, src_raw)) = rest.split_once(" -xf ") {
+                let dest = dest_raw.trim().trim_matches('\'').trim_matches('"');
+                let src = src_raw.trim().trim_matches('\'').trim_matches('"');
+                let archive_bytes = self
+                    .files
+                    .lock()
+                    .ok()
+                    .and_then(|f| f.get(&PathBuf::from(src)).cloned());
+                if let Some(bytes) = archive_bytes {
+                    let stage_base = std::env::temp_dir().join(format!(
+                        "ars-mock-tar-{}-{}",
+                        std::process::id(),
+                        dest.len()
+                    ));
+                    let _ = fs::create_dir_all(&stage_base);
+                    let arch_file = stage_base.join("archive.tar.gz");
+                    let extract_dir = stage_base.join("out");
+                    let _ = fs::create_dir_all(&extract_dir);
+                    if fs::write(&arch_file, &bytes).is_ok() {
+                        let _ = Command::new("tar")
+                            .arg("-xf")
+                            .arg(&arch_file)
+                            .arg("-C")
+                            .arg(&extract_dir)
+                            .output();
+                        let mut stack = vec![extract_dir.clone()];
+                        while let Some(dir) = stack.pop() {
+                            if let Ok(rd) = fs::read_dir(&dir) {
+                                for ent in rd.flatten() {
+                                    let ep = ent.path();
+                                    if ep.is_dir() {
+                                        stack.push(ep);
+                                    } else if ep.is_file() {
+                                        if let (Ok(rel), Ok(data)) =
+                                            (ep.strip_prefix(&extract_dir), fs::read(&ep))
+                                        {
+                                            let virt = PathBuf::from(dest).join(rel);
+                                            self.record_ancestors(&virt);
+                                            if let Ok(mut files) = self.files.lock() {
+                                                files.insert(virt.clone(), data);
+                                            }
+                                            if let Ok(mut modes) = self.modes.lock() {
+                                                modes.entry(virt).or_insert(0o644);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = fs::remove_dir_all(&stage_base);
                 }
             }
             String::new()
@@ -952,6 +1023,13 @@ impl Transport for MockSshTransport {
         self.record(wrapped);
         let stdout = if argv.first().map(String::as_str) == Some("echo") {
             format!("{}\n", argv.get(1..).unwrap_or(&[]).join(" "))
+        } else if argv.first().map(String::as_str) == Some("whoami") {
+            let u = if use_become {
+                become_user.unwrap_or("root")
+            } else {
+                "deploy"
+            };
+            format!("{u}\n")
         } else {
             format!("mock-ssh-argv: {}\n", argv.join(" "))
         };

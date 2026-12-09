@@ -1,7 +1,8 @@
 use ansible_rs_core::{
-    expand_host_range, parse_extra_var, parse_ini_inventory, parse_ini_inventory_full,
-    parse_inventory, parse_inventory_file, parse_playbook, parse_yaml_inventory, run_playbook,
-    should_run_tags, RunOptions, TaskStatus, TemplateEngine,
+    compute_serial_batches, expand_host_range, parse_extra_var, parse_ini_inventory,
+    parse_ini_inventory_full, parse_inventory, parse_inventory_file, parse_playbook,
+    parse_yaml_inventory, run_playbook, should_run_tags, validate_archive_entry_path, RunOptions,
+    SerialSpec, TaskStatus, TemplateEngine,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -1957,4 +1958,539 @@ fn block_rescue_failure_recap_and_include_vars_inside_block() {
         fs::read_to_string(tmp.path().join("out/always.txt")).expect("read"),
         "always_ran\n"
     );
+}
+
+#[test]
+fn module_replace_backup_and_scoping_idempotent() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    fs::create_dir_all(tmp.path().join("etc")).expect("mkdir");
+    fs::write(
+        tmp.path().join("etc/service.conf"),
+        "top=old\n# BEGIN\nworker=old\nport=80\n# END\nbottom=old\n",
+    )
+    .expect("seed");
+
+    let pb = parse_playbook(
+        r##"
+- name: Replace with after/before and backup
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Scoped replace with backup
+      ansible.builtin.replace:
+        path: /etc/service.conf
+        after: "# BEGIN"
+        before: "# END"
+        regexp: "^worker=old$"
+        replace: "worker=new"
+        backup: true
+      register: rep_out
+    - name: Verify backup_file returned
+      assert:
+        that:
+          - rep_out.changed
+          - rep_out.backup_file is defined
+          - rep_out.backup_file is search('service\.conf\.\d+\.')
+"##,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        diff_mode: true,
+        ..Default::default()
+    };
+    let rep1 = run_playbook(&inv, &pb, &opts).expect("run1");
+    assert!(rep1.succeeded(), "rep1: {rep1:?}");
+    assert_eq!(rep1.total_changed(), 1);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("etc/service.conf")).expect("read"),
+        "top=old\n# BEGIN\nworker=new\nport=80\n# END\nbottom=old\n"
+    );
+
+    // Run 2 without asserting changed==true: verify idempotency
+    let pb2 = parse_playbook(
+        r##"
+- name: Idempotent replace
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Scoped replace
+      ansible.builtin.replace:
+        path: /etc/service.conf
+        after: "# BEGIN"
+        before: "# END"
+        regexp: "^worker=old$"
+        replace: "worker=new"
+        backup: true
+"##,
+    )
+    .expect("pb2");
+    let rep2 = run_playbook(&inv, &pb2, &opts).expect("run2");
+    assert!(rep2.succeeded());
+    assert_eq!(rep2.total_changed(), 0);
+}
+
+#[test]
+fn module_unarchive_zip_and_strict_zip_slip_rejection() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    fs::create_dir_all(tmp.path().join("archives")).expect("mkdir");
+    fs::create_dir_all(tmp.path().join("opt/safe")).expect("mkdir");
+
+    // Create both a valid .zip and a malicious zip-slip .zip using python3 stdlib zipfile
+    let py_script = r#"
+import sys, zipfile
+root = sys.argv[1]
+with zipfile.ZipFile(root + '/archives/good.zip', 'w') as zf:
+    zf.writestr('sub/hello.txt', 'hello-from-zip\n')
+with zipfile.ZipFile(root + '/archives/evil.zip', 'w') as zf:
+    zf.writestr('../../pwned.txt', 'should-never-be-written\n')
+"#;
+    let st = std::process::Command::new("python3")
+        .args(["-c", py_script])
+        .arg(tmp.path())
+        .status()
+        .expect("python3");
+    assert!(st.success());
+
+    let pb = parse_playbook(
+        r#"
+- name: Unarchive valid zip and reject zip-slip
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Extract valid zip
+      ansible.builtin.unarchive:
+        src: /archives/good.zip
+        dest: /opt/safe
+        remote_src: true
+    - name: Attempt zip-slip extraction
+      ansible.builtin.unarchive:
+        src: /archives/evil.zip
+        dest: /opt/safe
+        remote_src: true
+      register: evil_res
+      ignore_errors: true
+    - name: Verify zip-slip rejected
+      assert:
+        that:
+          - evil_res.failed
+          - evil_res.msg is search('zip-slip|traversal')
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let rep = run_playbook(&inv, &pb, &opts).expect("run");
+    assert!(rep.succeeded(), "rep: {rep:?}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("opt/safe/sub/hello.txt")).expect("read"),
+        "hello-from-zip\n"
+    );
+    assert!(!tmp.path().join("pwned.txt").exists());
+}
+
+#[test]
+fn module_get_url_ssrf_and_path_traversal_guards() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    fs::create_dir_all(tmp.path().join("out")).expect("mkdir");
+
+    let pb = parse_playbook(
+        r#"
+- name: get_url SSRF and scheme guards
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Block cloud metadata SSRF
+      ansible.builtin.get_url:
+        url: "http://169.254.169.254/latest/meta-data/"
+        dest: /out/meta.txt
+      register: ssrf_res
+      ignore_errors: true
+    - name: Block file scheme
+      ansible.builtin.get_url:
+        url: "file:///etc/passwd"
+        dest: /out/passwd.txt
+      register: scheme_res
+      ignore_errors: true
+    - name: Block URL path traversal into dest dir
+      ansible.builtin.get_url:
+        url: "http://127.0.0.1:9/../../etc/evil.txt"
+        dest: /out/
+      register: trav_res
+      ignore_errors: true
+    - name: Assert all rejected
+      assert:
+        that:
+          - ssrf_res.failed
+          - scheme_res.failed
+          - trav_res.failed
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let rep = run_playbook(&inv, &pb, &opts).expect("run");
+    assert!(rep.succeeded(), "rep: {rep:?}");
+    assert!(!tmp.path().join("out/meta.txt").exists());
+    assert!(!tmp.path().join("out/passwd.txt").exists());
+}
+
+#[test]
+fn module_wait_for_tcp_port_and_file_regex_and_timeout() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    fs::create_dir_all(tmp.path().join("var")).expect("mkdir");
+    fs::write(
+        tmp.path().join("var/app.log"),
+        "booting...\nREADY port=8443\n",
+    )
+    .expect("log");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    let pb = parse_playbook(&format!(
+        r#"
+- name: wait_for TCP port, file regex, and bounded timeout
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Wait for open TCP port
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: {port}
+        state: started
+        timeout: 3
+      register: wf_port
+    - name: Wait for file regex match
+      ansible.builtin.wait_for:
+        path: /var/app.log
+        search_regex: 'READY port=(?P<p>\d+)'
+        timeout: 3
+      register: wf_file
+    - name: Wait for missing file times out cleanly
+      ansible.builtin.wait_for:
+        path: /var/never_created.flag
+        timeout: 0.1
+        sleep: 0.02
+      register: wf_timeout
+      ignore_errors: true
+    - name: Assert results
+      assert:
+        that:
+          - not wf_port.changed
+          - not wf_file.changed
+          - wf_file.match_groupdict.p == '8443'
+          - wf_timeout.failed
+"#
+    ))
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let rep = run_playbook(&inv, &pb, &opts).expect("run");
+    drop(listener);
+    assert!(rep.succeeded(), "rep: {rep:?}");
+    assert_eq!(rep.total_changed(), 0);
+}
+
+#[test]
+fn module_cron_managed_block_add_update_disable_absent_idempotent() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+
+    let pb = parse_playbook(
+        r#"
+- name: Cron lifecycle
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Add nightly backup
+      ansible.builtin.cron:
+        name: "nightly backup"
+        minute: "30"
+        hour: "2"
+        user: "deploy"
+        job: "/usr/local/bin/backup.sh"
+        cron_file: /etc/cron.d/app_jobs
+    - name: Add disabled reboot job
+      ansible.builtin.cron:
+        name: "boot init"
+        special_time: "reboot"
+        user: "deploy"
+        job: "/usr/local/bin/init.sh"
+        disabled: true
+        cron_file: /etc/cron.d/app_jobs
+    - name: Remove nonexistent job (no change)
+      ansible.builtin.cron:
+        name: "never_existed"
+        state: absent
+        cron_file: /etc/cron.d/app_jobs
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        diff_mode: true,
+        ..Default::default()
+    };
+    let rep1 = run_playbook(&inv, &pb, &opts).expect("run1");
+    assert!(rep1.succeeded(), "rep1: {rep1:?}");
+    assert_eq!(rep1.total_changed(), 2);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("etc/cron.d/app_jobs")).expect("read"),
+        "#Ansible: nightly backup\n30 2 * * * deploy /usr/local/bin/backup.sh\n#Ansible: boot init\n#@reboot deploy /usr/local/bin/init.sh\n"
+    );
+
+    // Run 2 MUST be 0 changed
+    let rep2 = run_playbook(&inv, &pb, &opts).expect("run2");
+    assert!(rep2.succeeded());
+    assert_eq!(rep2.total_changed(), 0);
+}
+
+#[test]
+fn jinja2_all_21_production_filters_parity() {
+    let engine = TemplateEngine::new();
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "servers".to_string(),
+        json!([
+            {"name": "web1", "state": "active", "port": 80},
+            {"name": "web2", "state": "inactive", "port": 8080},
+            {"name": "api1", "state": "active", "port": 443}
+        ]),
+    );
+    vars.insert("nested".to_string(), json!([1, [2, [3, 4]], 5]));
+    vars.insert("dups".to_string(), json!(["a", "b", "a", "c", "b"]));
+    vars.insert("d1".to_string(), json!({"a": 1, "sub": {"x": 10, "y": 20}}));
+    vars.insert("d2".to_string(), json!({"b": 2, "sub": {"y": 99, "z": 30}}));
+
+    assert_eq!(
+        engine
+            .render_str(
+                r#"{{ 'hello-123' | regex_replace('([0-9]+)', 'num=\\1') }}"#,
+                &vars
+            )
+            .expect("regex_replace"),
+        "hello-num=123"
+    );
+    assert_eq!(
+        engine
+            .render_str(
+                "{{ 'v2.4.1-rc1' | regex_search('[0-9]+\\.[0-9]+\\.[0-9]+') }}",
+                &vars
+            )
+            .expect("regex_search"),
+        "2.4.1"
+    );
+    assert_eq!(
+        engine
+            .render_str(
+                "{{ 'a1 b22 c333' | regex_findall('[0-9]+') | to_json }}",
+                &vars
+            )
+            .expect("regex_findall"),
+        r#"["1","22","333"]"#
+    );
+    assert_eq!(
+        engine
+            .render_str(
+                "{{ d1 | combine(d2, recursive=true) | to_nice_yaml }}",
+                &vars
+            )
+            .expect("to_nice_yaml"),
+        "a: 1\nb: 2\nsub:\n    x: 10\n    y: 99\n    z: 30\n"
+    );
+    assert_eq!(
+        engine
+            .render_str(
+                "{{ servers | selectattr('state', 'equalto', 'active') | map(attribute='name') | list | join(',') }}",
+                &vars
+            )
+            .expect("selectattr+map"),
+        "web1,api1"
+    );
+    assert_eq!(
+        engine
+            .render_str(
+                "{{ servers | rejectattr('state', 'equalto', 'active') | map(attribute='name') | list | join(',') }}",
+                &vars
+            )
+            .expect("rejectattr+map"),
+        "web2"
+    );
+    assert_eq!(
+        engine
+            .render_str("{{ true | ternary('yes_v', 'no_v') }}/{{ false | ternary('yes_v', 'no_v') }}/{{ None | ternary('yes_v', 'no_v', 'none_v') }}", &vars)
+            .expect("ternary"),
+        "yes_v/no_v/none_v"
+    );
+    assert_eq!(
+        engine
+            .render_str(
+                "{{ nested | flatten | to_json }}|{{ nested | flatten(levels=1) | to_json }}",
+                &vars
+            )
+            .expect("flatten"),
+        "[1,2,3,4,5]|[1,2,[3,4],5]"
+    );
+    assert_eq!(
+        engine
+            .render_str("{{ dups | unique | join(',') }}", &vars)
+            .expect("unique"),
+        "a,b,c"
+    );
+    assert_eq!(
+        engine
+            .render_str("{{ 'hello' | hash('sha256') }}", &vars)
+            .expect("hash"),
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    );
+}
+
+#[test]
+fn rolling_serial_batches_and_max_fail_percentage_abort() {
+    let inv = parse_ini_inventory_full("[web]\nh1\nh2\nh3\nh4\n").expect("inv");
+
+    // 1. Rolling serial batch list [1, "50%", 2] -> batches [h1], [h2, h3], [h4]
+    let pb_serial = parse_playbook(
+        r#"
+- name: Rolling deploy
+  hosts: web
+  gather_facts: false
+  serial: [1, "50%", 2]
+  tasks:
+    - name: Record batch
+      set_fact:
+        my_batch: "{{ ansible_play_batch | join(',') }}"
+"#,
+    )
+    .expect("pb_serial");
+
+    let rep = run_playbook(&inv, &pb_serial, &RunOptions::default()).expect("run");
+    assert!(rep.succeeded());
+    assert_eq!(rep.host_facts["h1"]["my_batch"], json!("h1"));
+    assert_eq!(rep.host_facts["h2"]["my_batch"], json!("h2,h3"));
+    assert_eq!(rep.host_facts["h3"]["my_batch"], json!("h2,h3"));
+    assert_eq!(rep.host_facts["h4"]["my_batch"], json!("h4"));
+
+    // 2. max_fail_percentage: 25 with serial: 2 -> 1/2 fails (50% > 25%) aborts batch 1 & skips batch 2!
+    let pb_abort = parse_playbook(
+        r#"
+- name: Abort on max_fail_percentage
+  hosts: web
+  gather_facts: false
+  serial: 2
+  max_fail_percentage: 25
+  tasks:
+    - name: Fail h1
+      fail: { msg: "boom" }
+      when: inventory_hostname == 'h1'
+    - name: Never runs after abort
+      debug: { msg: "after" }
+"#,
+    )
+    .expect("pb_abort");
+
+    let rep_abort = run_playbook(&inv, &pb_abort, &RunOptions::default()).expect("run abort");
+    assert!(!rep_abort.succeeded());
+    assert_eq!(rep_abort.recap["h1"].failed, 1);
+    assert_eq!(rep_abort.recap["h2"].skipped, 1);
+    assert!(!rep_abort.recap.contains_key("h3"));
+    assert!(!rep_abort.recap.contains_key("h4"));
+}
+
+#[test]
+fn start_at_task_exact_and_glob_skip() {
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Multi-task play
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Step 1 init
+      set_fact: { s1: true }
+    - name: Step 2 deploy
+      set_fact: { s2: true }
+    - name: Step 3 verify
+      set_fact: { s3: true }
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        start_at_task: Some("*deploy".to_string()),
+        ..Default::default()
+    };
+    let rep = run_playbook(&inv, &pb, &opts).expect("run");
+    assert!(rep.succeeded());
+    assert_eq!(rep.recap["localhost"].ok, 2);
+    assert_eq!(rep.recap["localhost"].skipped, 0);
+    assert!(!rep.host_facts["localhost"].contains_key("s1"));
+    assert_eq!(rep.host_facts["localhost"]["s2"], json!(true));
+    assert_eq!(rep.host_facts["localhost"]["s3"], json!(true));
+}
+
+proptest! {
+    #[test]
+    fn prop_validate_archive_entry_path_blocks_all_traversal_and_abs(
+        prefix in "[a-z0-9_/-]{0,16}",
+        suffix in "[a-z0-9_.-]{1,12}",
+    ) {
+        // Parent traversal must ALWAYS be rejected
+        let parent_attack = format!("{prefix}/../{suffix}");
+        prop_assert!(validate_archive_entry_path(&parent_attack).is_err());
+
+        // Leading slash absolute path must ALWAYS be rejected
+        let abs_attack = format!("/{suffix}");
+        prop_assert!(validate_archive_entry_path(&abs_attack).is_err());
+
+        // Safe relative path without `..` or leading `/` must be accepted
+        let safe_seg: String = suffix.replace("..", "x");
+        if !safe_seg.starts_with('/') && !safe_seg.starts_with('\\') {
+            let safe_path = format!("dir/{safe_seg}");
+            prop_assert!(validate_archive_entry_path(&safe_path).is_ok());
+        }
+    }
+
+    #[test]
+    fn prop_compute_serial_batches_partitions_all_hosts_preserving_order(
+        host_count in 1usize..40,
+        batch_size in 1usize..15,
+        pct in 1u8..=100,
+    ) {
+        let hosts: Vec<String> = (1..=host_count).map(|i| format!("host{i:02}")).collect();
+
+        // Count-based batching
+        let batches_cnt = compute_serial_batches(&hosts, &[SerialSpec::Count(batch_size)]);
+        let flat_cnt: Vec<String> = batches_cnt.iter().flatten().cloned().collect();
+        prop_assert_eq!(&flat_cnt, &hosts);
+        for b in &batches_cnt {
+            prop_assert!(!b.is_empty());
+            prop_assert!(b.len() <= batch_size);
+        }
+
+        // Percentage-based batching
+        let batches_pct = compute_serial_batches(&hosts, &[SerialSpec::Percent(f64::from(pct))]);
+        let flat_pct: Vec<String> = batches_pct.iter().flatten().cloned().collect();
+        prop_assert_eq!(&flat_pct, &hosts);
+        for b in &batches_pct {
+            prop_assert!(!b.is_empty());
+        }
+    }
 }

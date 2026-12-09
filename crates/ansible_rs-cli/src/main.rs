@@ -67,6 +67,10 @@ struct PlaybookArgs {
     #[arg(long = "skip-tags", value_delimiter = ',')]
     skip_tags: Vec<String>,
 
+    /// Start the playbook at the task matching this name or glob pattern
+    #[arg(long = "start-at-task")]
+    start_at_task: Option<String>,
+
     /// Set extra variables as `key=value` or JSON object (repeatable)
     #[arg(short = 'e', long = "extra-vars")]
     extra_vars: Vec<String>,
@@ -244,6 +248,7 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
         limit: args.limit,
         tags: args.tags,
         skip_tags: args.skip_tags,
+        start_at_task: args.start_at_task,
         extra_vars,
         target_root: args.sandbox,
         base_dir,
@@ -259,7 +264,11 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
 
     let report = run_playbook(&inventory, &playbook, &options)?;
 
-    if args.json {
+    let env_json_callback = std::env::var("ANSIBLE_STDOUT_CALLBACK")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+
+    if args.json || env_json_callback {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print_ansible_output(&report);

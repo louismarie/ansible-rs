@@ -1,0 +1,36 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "mock_http_routes": {
+    "GET /api/items": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"items\":[\"alpha\",\"beta\"],\"count\":2}"
+    },
+    "POST /api/items": {
+      "status": 201,
+      "content_type": "application/json",
+      "echo": true
+    },
+    "PUT /api/items/1": {
+      "status": 200,
+      "content_type": "application/json",
+      "echo": true
+    },
+    "DELETE /api/items/1": {
+      "status": 204,
+      "content_type": "text/plain",
+      "body": ""
+    }
+  },
+  "playbook": "- name: Test uri module GET/POST/PUT/DELETE with body_format json, headers, status_code, return_content, and changed_when\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: GET JSON collection with return_content\n      ansible.builtin.uri:\n        url: \"{{ mock_http_url }}/api/items\"\n        method: GET\n        status_code: 200\n        return_content: true\n      register: get_res\n    - name: POST JSON payload with custom header and changed_when\n      ansible.builtin.uri:\n        url: \"{{ mock_http_url }}/api/items\"\n        method: POST\n        body_format: json\n        body:\n          name: gamma\n          replicas: 3\n        headers:\n          X-Deploy-Token: tok-99\n        status_code: [200, 201]\n        return_content: true\n      register: post_res\n      changed_when: post_res.status == 201\n    - name: PUT JSON update with custom header\n      ansible.builtin.uri:\n        url: \"{{ mock_http_url }}/api/items/1\"\n        method: PUT\n        body_format: json\n        body:\n          state: active\n        headers:\n          X-Update-Id: upd-42\n        status_code: 200\n        return_content: true\n      register: put_res\n      changed_when: false\n    - name: DELETE resource expecting 204\n      ansible.builtin.uri:\n        url: \"{{ mock_http_url }}/api/items/1\"\n        method: DELETE\n        status_code: 204\n      register: del_res\n      changed_when: del_res.status == 204\n    - name: Write verified REST summary\n      copy:\n        content: \"get={{ get_res.json.count }} post={{ post_res.json.method }}/{{ post_res.json.json.name }}/{{ post_res.json.headers['x-deploy-token'] }} put={{ put_res.json.method }}/{{ put_res.json.json.state }} del={{ del_res.status }}\\n\"\n        dest: /out/rest.txt\n    - name: Assert all HTTP semantics\n      assert:\n        that:\n          - get_res.status == 200\n          - \"'alpha' in get_res.content\"\n          - post_res.status == 201\n          - post_res.changed\n          - put_res.status == 200\n          - not put_res.changed\n          - del_res.status == 204\n          - del_res.changed\n",
+  "expected_recap": {
+    "localhost": { "ok": 6, "changed": 3, "failed": 0 }
+  },
+  "expected_files": {
+    "out/rest.txt": {
+      "exists": true,
+      "content": "get=2 post=POST/gamma/tok-99 put=PUT/active del=204\n"
+    }
+  }
+}

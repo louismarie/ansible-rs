@@ -1,0 +1,31 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["opt/downloads"],
+  "mock_http_routes": {
+    "/artifact.txt": {
+      "status": 200,
+      "content_type": "text/plain",
+      "body": "release-payload-v4\n"
+    }
+  },
+  "playbook": "- name: Test get_url checksum, force=false idempotent skip, directory dest, and SSRF/scheme guards\n  hosts: localhost\n  gather_facts: false\n  vars:\n    expected_sha: \"{{ 'release-payload-v4\\n' | hash('sha256') }}\"\n  tasks:\n    - name: Download artifact with sha256 checksum\n      ansible.builtin.get_url:\n        url: \"{{ mock_http_url }}/artifact.txt\"\n        dest: /opt/downloads/pinned.txt\n        checksum: \"sha256:{{ expected_sha }}\"\n        mode: \"0644\"\n      register: dl_first\n    - name: Idempotent skip when force=false and file already exists\n      ansible.builtin.get_url:\n        url: \"{{ mock_http_url }}/artifact.txt\"\n        dest: /opt/downloads/pinned.txt\n        checksum: \"sha256:{{ expected_sha }}\"\n        force: false\n      register: dl_skip\n    - name: Download into directory destination\n      ansible.builtin.get_url:\n        url: \"{{ mock_http_url }}/artifact.txt\"\n        dest: /opt/downloads/\n        mode: \"0644\"\n    - name: Reject checksum mismatch\n      ansible.builtin.get_url:\n        url: \"{{ mock_http_url }}/artifact.txt\"\n        dest: /opt/downloads/bad.txt\n        checksum: \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n      register: bad_sum\n      ignore_errors: true\n    - name: Assert download skip and checksum rejection\n      assert:\n        that:\n          - not dl_skip.changed\n          - bad_sum.failed\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 2, "failed": 0, "ignored": 1 }
+  },
+  "expected_files": {
+    "opt/downloads/pinned.txt": {
+      "exists": true,
+      "content": "release-payload-v4\n",
+      "mode": "0644"
+    },
+    "opt/downloads/artifact.txt": {
+      "exists": true,
+      "content": "release-payload-v4\n",
+      "mode": "0644"
+    },
+    "opt/downloads/bad.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": true
+}

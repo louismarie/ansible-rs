@@ -1,0 +1,18 @@
+{
+  "inventory": "[nodes]\nn1\nn2\nn3\nn4\n",
+  "preseed_dirs": ["out"],
+  "expect_nonzero_exit": true,
+  "playbook": "- name: Continue rolling deploy when batch failure rate equals (not exceeds) max_fail_percentage\n  hosts: nodes\n  gather_facts: false\n  serial: 2\n  max_fail_percentage: 50\n  tasks:\n    - name: Fail n1 only (1/2 = 50%, not > 50%)\n      fail:\n        msg: \"single node failure within tolerance\"\n      when: inventory_hostname == 'n1'\n    - name: Deploy artifact to surviving hosts across both batches\n      copy:\n        content: \"deployed={{ inventory_hostname }}\\n\"\n        dest: \"/out/{{ inventory_hostname }}.txt\"\n",
+  "expected_recap": {
+    "n1": { "ok": 0, "changed": 0, "failed": 1, "skipped": 0 },
+    "n2": { "ok": 1, "changed": 1, "failed": 0, "skipped": 1 },
+    "n3": { "ok": 1, "changed": 1, "failed": 0, "skipped": 1 },
+    "n4": { "ok": 1, "changed": 1, "failed": 0, "skipped": 1 }
+  },
+  "expected_files": {
+    "out/n1.txt": { "exists": false },
+    "out/n2.txt": { "exists": true, "content": "deployed=n2\n" },
+    "out/n3.txt": { "exists": true, "content": "deployed=n3\n" },
+    "out/n4.txt": { "exists": true, "content": "deployed=n4\n" }
+  }
+}

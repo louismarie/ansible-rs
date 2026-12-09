@@ -51,6 +51,62 @@ impl Default for LoopControl {
     }
 }
 
+/// A single rolling-deployment batch size specification for play-level `serial:`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum SerialSpec {
+    /// Fixed number of hosts per batch (e.g. `serial: 2`).
+    Count(usize),
+    /// Percentage of total play hosts per batch (e.g. `serial: "50%"`).
+    Percent(f64),
+}
+
+/// Partition `hosts` into sequential rolling-deployment batches according to Ansible's `serial:` rules.
+///
+/// - Empty `serial` runs all hosts in a single batch.
+/// - Percentages apply to the total play host count (`floor(total * pct / 100)`), minimum 1 host.
+/// - When `serial` is a list (e.g. `[1, 2, "100%"]`), the last entry repeats until all hosts are assigned.
+pub fn compute_serial_batches(hosts: &[String], serial: &[SerialSpec]) -> Vec<Vec<String>> {
+    if hosts.is_empty() {
+        return Vec::new();
+    }
+    if serial.is_empty() {
+        return vec![hosts.to_vec()];
+    }
+    let total = hosts.len();
+    let mut batches = Vec::new();
+    let mut offset = 0usize;
+    let mut spec_idx = 0usize;
+    let default_spec = SerialSpec::Count(total);
+    while offset < total {
+        let spec = serial
+            .get(spec_idx)
+            .or_else(|| serial.last())
+            .unwrap_or(&default_spec);
+        let size = match spec {
+            SerialSpec::Count(0) => total,
+            SerialSpec::Count(n) => *n,
+            SerialSpec::Percent(pct) => {
+                let raw = ((total as f64) * (*pct / 100.0)).floor();
+                if raw < 1.0 {
+                    1
+                } else {
+                    raw as usize
+                }
+            }
+        }
+        .max(1);
+        let end = (offset + size).min(total);
+        if let Some(slice) = hosts.get(offset..end) {
+            batches.push(slice.to_vec());
+        }
+        offset = end;
+        if spec_idx + 1 < serial.len() {
+            spec_idx += 1;
+        }
+    }
+    batches
+}
+
 /// A single Ansible play (or `import_playbook` directive).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Play {
@@ -80,6 +136,10 @@ pub struct Play {
     pub any_errors_fatal: Option<bool>,
     #[serde(default)]
     pub no_log: Option<Value>,
+    #[serde(default)]
+    pub serial: Vec<SerialSpec>,
+    #[serde(default)]
+    pub max_fail_percentage: Option<f64>,
 }
 
 /// Action to perform inside a task (either a module call or a block/rescue/always structure).
@@ -367,6 +427,8 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
             check_mode: None,
             any_errors_fatal: None,
             no_log: None,
+            serial: Vec::new(),
+            max_fail_percentage: None,
         });
     }
 
@@ -432,6 +494,17 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
     let check_mode = map.remove("check_mode").and_then(|v| v.as_bool());
     let any_errors_fatal = map.remove("any_errors_fatal").and_then(|v| v.as_bool());
     let no_log = map.remove("no_log");
+    let serial = parse_serial_spec(map.remove("serial"), &name)?;
+    let max_fail_percentage = match map.remove("max_fail_percentage") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        Some(other) => {
+            return Err(AnsibleError::Playbook(format!(
+                "play '{name}' 'max_fail_percentage' must be numeric, got {other}"
+            )));
+        }
+    };
 
     Ok(Play {
         name,
@@ -454,7 +527,65 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         check_mode,
         any_errors_fatal,
         no_log,
+        serial,
+        max_fail_percentage,
     })
+}
+
+fn parse_single_serial_entry(val: Value, play_name: &str) -> Result<SerialSpec, AnsibleError> {
+    match val {
+        Value::Number(n) => {
+            let count = n
+                .as_u64()
+                .and_then(|u| usize::try_from(u).ok())
+                .ok_or_else(|| {
+                    AnsibleError::Playbook(format!(
+                        "play '{play_name}' 'serial' integer must be non-negative, got {n}"
+                    ))
+                })?;
+            Ok(SerialSpec::Count(count))
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(pct_str) = trimmed.strip_suffix('%') {
+                let pct = pct_str.trim().parse::<f64>().map_err(|e| {
+                    AnsibleError::Playbook(format!(
+                        "play '{play_name}' invalid serial percentage '{trimmed}': {e}"
+                    ))
+                })?;
+                if pct < 0.0 {
+                    return Err(AnsibleError::Playbook(format!(
+                        "play '{play_name}' serial percentage must be non-negative, got '{trimmed}'"
+                    )));
+                }
+                Ok(SerialSpec::Percent(pct))
+            } else {
+                let count = trimmed.parse::<usize>().map_err(|e| {
+                    AnsibleError::Playbook(format!(
+                        "play '{play_name}' invalid serial value '{trimmed}': {e}"
+                    ))
+                })?;
+                Ok(SerialSpec::Count(count))
+            }
+        }
+        other => Err(AnsibleError::Playbook(format!(
+            "play '{play_name}' 'serial' entry must be integer or percentage string, got {other}"
+        ))),
+    }
+}
+
+fn parse_serial_spec(val: Option<Value>, play_name: &str) -> Result<Vec<SerialSpec>, AnsibleError> {
+    match val {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(parse_single_serial_entry(item, play_name)?);
+            }
+            Ok(out)
+        }
+        Some(single) => Ok(vec![parse_single_serial_entry(single, play_name)?]),
+    }
 }
 
 fn parse_vars_files(val: Option<Value>) -> Result<(Vec<String>, Vec<Vec<String>>), AnsibleError> {

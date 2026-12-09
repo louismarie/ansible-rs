@@ -1,0 +1,46 @@
+{
+  "inventory": "[web]\nweb1\nweb2\nweb3\nweb4\n",
+  "preseed_dirs": ["out"],
+  "options": {
+    "forks": 1
+  },
+  "playbook": "- name: Rolling deployment with serial batch list and percentage\n  hosts: web\n  gather_facts: false\n  serial: [1, \"50%\", 2]\n  tasks:\n    - name: Announce batch leader once per batch\n      set_fact:\n        batch_leader: \"{{ inventory_hostname }}\"\n      run_once: true\n    - name: Write host batch report\n      copy:\n        content: \"host={{ inventory_hostname }} leader={{ batch_leader }} batch={{ ansible_play_batch | join(',') }}\\n\"\n        dest: \"/out/{{ inventory_hostname }}.txt\"\n      notify: flush batch handler\n  handlers:\n    - name: flush batch handler\n      copy:\n        content: \"flushed={{ inventory_hostname }}\\n\"\n        dest: \"/out/{{ inventory_hostname }}.flushed\"\n",
+  "expected_recap": {
+    "web1": { "ok": 3, "changed": 2, "failed": 0 },
+    "web2": { "ok": 3, "changed": 2, "failed": 0 },
+    "web3": { "ok": 2, "changed": 2, "failed": 0 },
+    "web4": { "ok": 3, "changed": 2, "failed": 0 }
+  },
+  "expected_task_order": [
+    ["Announce batch leader once per batch", "web1"],
+    ["Write host batch report", "web1"],
+    ["Announce batch leader once per batch", "web2"],
+    ["Write host batch report", "web2"],
+    ["Write host batch report", "web3"],
+    ["Announce batch leader once per batch", "web4"],
+    ["Write host batch report", "web4"]
+  ],
+  "expected_files": {
+    "out/web1.txt": {
+      "exists": true,
+      "content": "host=web1 leader=web1 batch=web1\n"
+    },
+    "out/web2.txt": {
+      "exists": true,
+      "content": "host=web2 leader=web2 batch=web2,web3\n"
+    },
+    "out/web3.txt": {
+      "exists": true,
+      "content": "host=web3 leader=web2 batch=web2,web3\n"
+    },
+    "out/web4.txt": {
+      "exists": true,
+      "content": "host=web4 leader=web4 batch=web4\n"
+    },
+    "out/web4.flushed": {
+      "exists": true,
+      "content": "flushed=web4\n"
+    }
+  },
+  "verify_idempotent": true
+}

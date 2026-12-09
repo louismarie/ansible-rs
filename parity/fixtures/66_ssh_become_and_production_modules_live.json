@@ -1,0 +1,25 @@
+{
+  "live_ssh_container": true,
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_port=2222 ansible_user=deploy\n",
+  "preseed_archives": {
+    "files/ssh_bundle.tar.gz": {
+      "pkg/manifest.txt": "bundle-v4=ok\n"
+    }
+  },
+  "expected_mock_ssh_files": [
+    "/srv/app/service.conf",
+    "/srv/app/app.cron",
+    "/srv/app/root_identity.txt"
+  ],
+  "playbook": "- name: Live SSH become/become_user and production modules (replace, cron, wait_for, unarchive)\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Ensure remote root directory\n      file:\n        path: \"{{ ssh_root }}\"\n        state: directory\n        mode: \"0755\"\n    - name: Ensure remote unarchive target directory\n      file:\n        path: \"{{ ssh_root }}/extracted\"\n        state: directory\n        mode: \"0755\"\n    - name: Seed service config on remote host\n      copy:\n        content: \"# BEGIN\\nport=80\\n# END\\n\"\n        dest: \"{{ ssh_root }}/service.conf\"\n        mode: \"0644\"\n        force: false\n    - name: Scoped replace over SSH\n      ansible.builtin.replace:\n        path: \"{{ ssh_root }}/service.conf\"\n        after: '# BEGIN'\n        before: '# END'\n        regexp: '^port=80$'\n        replace: 'port=8443'\n    - name: Wait for replaced port marker over SSH\n      ansible.builtin.wait_for:\n        path: \"{{ ssh_root }}/service.conf\"\n        search_regex: 'port=8443'\n        timeout: 5\n    - name: Manage cron_file entry over SSH\n      ansible.builtin.cron:\n        name: ssh_health_ping\n        minute: \"*/10\"\n        user: deploy\n        job: /bin/true\n        cron_file: \"{{ ssh_root }}/app.cron\"\n    - name: Extract tar.gz archive over SSH with creates guard\n      ansible.builtin.unarchive:\n        src: ssh_bundle.tar.gz\n        dest: \"{{ ssh_root }}/extracted\"\n        creates: \"{{ ssh_root }}/extracted/pkg/manifest.txt\"\n    - name: Verify become=true with become_user=root via whoami\n      command: whoami\n      become: true\n      become_user: root\n      register: who_root\n      changed_when: false\n    - name: Verify become=true with become_user=deploy via whoami\n      command: whoami\n      become: true\n      become_user: deploy\n      register: who_deploy\n      changed_when: false\n    - name: Write root-escalated identity proof\n      copy:\n        content: \"root={{ who_root.stdout }} deploy={{ who_deploy.stdout }}\\n\"\n        dest: \"{{ ssh_root }}/root_identity.txt\"\n        mode: \"0644\"\n      become: true\n      become_user: root\n    - name: Fetch managed cron_file back to controller\n      fetch:\n        src: \"{{ ssh_root }}/app.cron\"\n        dest: \"{{ fetch_dest }}\"\n        flat: true\n    - name: Assert become identities matched\n      assert:\n        that:\n          - who_root.stdout == 'root'\n          - who_deploy.stdout == 'deploy'\n",
+  "expected_recap": {
+    "sshnode": { "ok": 12, "changed": 8, "failed": 0 }
+  },
+  "expected_files": {
+    "fetched/app.conf": {
+      "exists": true,
+      "content": "#Ansible: ssh_health_ping\n*/10 * * * * deploy /bin/true\n"
+    }
+  },
+  "verify_idempotent": true
+}
