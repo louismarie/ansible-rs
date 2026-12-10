@@ -3379,4 +3379,196 @@ proptest! {
         prop_assert_eq!(r3.total_changed(), 1);
         prop_assert_eq!(fs::read_to_string(tmp.path().join("doc.txt")).expect("read"), before);
     }
+
+    #[test]
+    fn fuzz_sequence_spec_and_xml_escape_never_panic(input in ".*") {
+        let _ = ansible_rs_core::expand_sequence_spec(&input);
+        let escaped = ansible_rs_core::escape_xml(&input);
+        prop_assert!(!escaped.contains('<'));
+        prop_assert!(!escaped.contains('>'));
+        prop_assert!(!escaped.contains('"'));
+        prop_assert!(!escaped.contains('\''));
+        for ch in escaped.chars() {
+            let code = ch as u32;
+            prop_assert!(code >= 0x20 || ch == '\t' || ch == '\n' || ch == '\r');
+        }
+    }
+
+    #[test]
+    fn prop_sysctl_idempotent_present_and_absent(
+        key_suffix in "[a-z][a-z0-9_]{1,12}",
+        val in 0u32..65535u32,
+    ) {
+        let tmp = TempDir::new().expect("tmp");
+        let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+        let opts = RunOptions {
+            target_root: Some(tmp.path().to_path_buf()),
+            base_dir: Some(tmp.path().to_path_buf()),
+            diff_mode: true,
+            ..Default::default()
+        };
+        let key = format!("net.test.{key_suffix}");
+        let pb_set = parse_playbook(&format!(
+            "- hosts: localhost\n  tasks:\n    - ansible.posix.sysctl:\n        name: {key}\n        value: \"{val}\"\n        sysctl_file: /etc/sysctl.d/prop.conf\n        reload: false\n        state: present\n"
+        ))
+        .expect("pb set");
+        let r1 = run_playbook(&inv, &pb_set, &opts).expect("r1");
+        prop_assert!(r1.succeeded());
+        prop_assert_eq!(r1.total_changed(), 1);
+        let r2 = run_playbook(&inv, &pb_set, &opts).expect("r2");
+        prop_assert!(r2.succeeded());
+        prop_assert_eq!(r2.total_changed(), 0);
+
+        let pb_rm = parse_playbook(&format!(
+            "- hosts: localhost\n  tasks:\n    - ansible.posix.sysctl:\n        name: {key}\n        sysctl_file: /etc/sysctl.d/prop.conf\n        reload: false\n        state: absent\n"
+        ))
+        .expect("pb rm");
+        let r3 = run_playbook(&inv, &pb_rm, &opts).expect("r3");
+        prop_assert!(r3.succeeded());
+        prop_assert_eq!(r3.total_changed(), 1);
+        let r4 = run_playbook(&inv, &pb_rm, &opts).expect("r4");
+        prop_assert!(r4.succeeded());
+        prop_assert_eq!(r4.total_changed(), 0);
+    }
+}
+
+#[test]
+fn ssh_control_master_pool_and_raii_drop_lifecycle() {
+    use ansible_rs_core::{SshConfig, SshControlPool, SshTransport};
+
+    let tmp = TempDir::new().expect("tmp");
+    let mut vars = BTreeMap::new();
+    vars.insert("ansible_host".to_string(), json!("127.0.0.1"));
+    vars.insert("ansible_port".to_string(), json!(2222));
+    vars.insert("ansible_user".to_string(), json!("deploy"));
+
+    // Short deterministic ControlPath prevents Unix sun_path 104-byte overflow
+    let cfg = SshConfig::from_host_vars("web01", &vars, tmp.path());
+    assert!(cfg.multiplexing_enabled());
+    assert!(cfg.control_path.file_name().is_some());
+    let name_len = cfg
+        .control_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::len)
+        .unwrap_or(999);
+    assert!(
+        name_len <= 20,
+        "control socket filename too long: {name_len}"
+    );
+
+    let on_args = cfg.build_ssh_args("echo hi");
+    assert!(on_args.contains(&"ControlMaster=auto".to_string()));
+    assert!(on_args.contains(&"ControlPersist=60s".to_string()));
+
+    let off_cfg = cfg.clone().with_control_master(false);
+    assert!(!off_cfg.multiplexing_enabled());
+    let off_args = off_cfg.build_ssh_args("echo hi");
+    assert!(off_args.contains(&"ControlMaster=no".to_string()));
+    assert!(off_args.contains(&"ControlPath=none".to_string()));
+
+    // SshControlPool caches and shares the same ControlMaster guard across calls
+    let pool = SshControlPool::new();
+    let t1 = pool.transport_for_host("web01", &vars).expect("t1");
+    let t2 = pool.transport_for_host("web01", &vars).expect("t2");
+    assert_eq!(pool.active_host_count(), 1);
+    assert_eq!(t1.config.control_path, t2.config.control_path);
+    assert!(!t1.is_master_running());
+    drop(t1);
+    drop(t2);
+    drop(pool);
+
+    // Standalone SshTransport::for_host cleans up its owned temp control directory on Drop
+    let standalone = SshTransport::for_host("web01", &vars);
+    let owned_dir = standalone
+        .config
+        .control_path
+        .parent()
+        .expect("parent")
+        .to_path_buf();
+    fs::create_dir_all(&owned_dir).expect("mkdir");
+    assert!(owned_dir.exists());
+    drop(standalone);
+    assert!(!owned_dir.exists(), "Drop must clean up owned control_dir");
+}
+
+#[test]
+fn complete_with_loops_and_sequence_edge_cases() {
+    assert_eq!(
+        ansible_rs_core::expand_sequence_spec("start=1 end=5 stride=2 format=n%02d").expect("s1"),
+        vec!["n01", "n03", "n05"]
+    );
+    assert_eq!(
+        ansible_rs_core::expand_sequence_spec("start=10 end=4 stride=-3").expect("s2"),
+        vec!["10", "7", "4"]
+    );
+    assert_eq!(
+        ansible_rs_core::expand_sequence_spec("2-6/2:h-%02x").expect("s3"),
+        vec!["h-02", "h-04", "h-06"]
+    );
+    assert_eq!(
+        ansible_rs_core::expand_sequence_spec("count=0").expect("s4"),
+        Vec::<String>::new()
+    );
+    assert!(ansible_rs_core::expand_sequence_spec("start=5 end=1 stride=1").is_err());
+    assert!(ansible_rs_core::expand_sequence_spec("start=1 end=5 count=3").is_err());
+
+    // Multiple loop directives on one task must be rejected cleanly
+    let bad_pb = parse_playbook(
+        "- hosts: localhost\n  tasks:\n    - debug: { msg: x }\n      loop: [1, 2]\n      with_items: [3, 4]\n",
+    );
+    assert!(bad_pb.is_err());
+}
+
+#[test]
+fn plan_playbook_and_junit_xml_unit_checks() {
+    let inv = parse_ini_inventory_full("[web]\nweb1\nweb2\n[db]\ndb1\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Plan & JUnit Play
+  hosts: web
+  gather_facts: false
+  tasks:
+    - name: Write file <a & b>
+      copy:
+        content: "ok\n"
+        dest: /etc/never_touched.txt
+      tags: [deploy]
+    - name: Secret step
+      debug:
+        msg: "SUPER_SECRET_XYZ_123"
+      no_log: true
+      tags: [deploy]
+    - name: Skipped by tag
+      debug:
+        msg: skip
+      tags: [other]
+"#,
+    )
+    .expect("pb");
+
+    let tmp = TempDir::new().expect("tmp");
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        tags: vec!["deploy".to_string()],
+        ..Default::default()
+    };
+
+    // plan_playbook must NOT touch target filesystem
+    let plan = ansible_rs_core::plan_playbook(&inv, &pb, &opts).expect("plan");
+    assert_eq!(plan.total_plays, 1);
+    assert_eq!(plan.total_unique_hosts, 2);
+    assert_eq!(plan.total_tasks, 3);
+    assert_eq!(plan.total_active_tasks, 2);
+    assert_eq!(plan.total_host_task_executions, 4);
+    assert!(!tmp.path().join("etc/never_touched.txt").exists());
+
+    // Execute and verify JUnit XML escaping & no_log redaction
+    let rep = run_playbook(&inv, &pb, &opts).expect("run");
+    let xml = ansible_rs_core::render_junit_xml(&rep);
+    assert!(xml.contains("tests=\"4\" failures=\"0\" errors=\"0\" skipped=\"0\""));
+    assert!(xml.contains("Write file &lt;a &amp; b&gt; [web1]"));
+    assert!(!xml.contains("SUPER_SECRET_XYZ_123"));
+    assert!(xml.contains("no_log: true"));
 }

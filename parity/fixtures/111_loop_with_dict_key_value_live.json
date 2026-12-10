@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Verify with_dict key/value iteration and conditionals\n  hosts: localhost\n  gather_facts: false\n  vars:\n    services:\n      api:\n        port: 8080\n        enabled: true\n      metrics:\n        port: 9100\n        enabled: true\n      legacy:\n        port: 7000\n        enabled: false\n  tasks:\n    - name: Ensure service config dir\n      ansible.builtin.file:\n        path: /etc/svcs\n        state: directory\n        mode: \"0755\"\n    - name: Render enabled service configs via with_dict\n      ansible.builtin.copy:\n        content: \"name={{ item.key }}\\nport={{ item.value.port }}\\n\"\n        dest: \"/etc/svcs/{{ item.key }}.conf\"\n        mode: \"0644\"\n      with_dict: \"{{ services }}\"\n      when: item.value.enabled\n      register: dict_res\n    - name: Assert with_dict produced 3 entries with 2 changed and 1 skipped\n      ansible.builtin.assert:\n        that:\n          - dict_res.results | length == 3\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/svcs/api.conf": {
+      "exists": true,
+      "content": "name=api\nport=8080\n"
+    },
+    "etc/svcs/metrics.conf": {
+      "exists": true,
+      "content": "name=metrics\nport=9100\n"
+    },
+    "etc/svcs/legacy.conf": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": true
+}

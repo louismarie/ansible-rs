@@ -3,9 +3,9 @@
 use ansible_rs_core::{
     check_galaxy_requirements, discover_installed_roles, is_vault_encrypted, lint_playbook_file,
     parse_extra_var, parse_ini_inventory_full, parse_inventory_file_with_keyring,
-    parse_playbook_file_with_keyring, parse_requirements_file, run_adhoc, run_playbook,
-    AdhocReport, GalaxyCheckReport, LintReport, LintSeverity, PlaybookReport, RunOptions,
-    TaskRecord, TaskStatus, VaultKeyring,
+    parse_playbook_file_with_keyring, parse_requirements_file, plan_playbook, run_adhoc,
+    run_playbook, write_junit_xml, AdhocReport, ExecutionPlan, GalaxyCheckReport, LintReport,
+    LintSeverity, PlaybookReport, RunOptions, TaskRecord, TaskStatus, VaultKeyring,
 };
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value};
@@ -42,6 +42,8 @@ enum Command {
     Vault(VaultArgs),
     /// Inspect installed roles, parse `requirements.yml`, and verify role dependency DAGs (`ansible-galaxy` compatible)
     Galaxy(GalaxyArgs),
+    /// Statically resolve plays, inventories, host patterns, role dependencies, tags, and task counts without touching targets
+    Plan(PlanArgs),
     /// Static playbook analyzer detecting syntax errors, duplicate keys, risky modes, shell-vs-command, truthy `when`, and hardcoded secrets
     Lint(LintArgs),
 }
@@ -111,7 +113,53 @@ struct PlaybookArgs {
     #[arg(long = "sandbox")]
     sandbox: Option<PathBuf>,
 
+    /// Write a JUnit XML `<testsuites>` CI report (GitLab CI, GitHub Actions, Jenkins) to this path
+    #[arg(long = "junit-xml")]
+    junit_xml: Option<PathBuf>,
+
     /// Emit machine-readable JSON execution report instead of Ansible text output
+    #[arg(long = "json")]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct PlanArgs {
+    /// Playbook YAML file path
+    playbook: PathBuf,
+
+    /// Inventory file path (INI, YAML, JSON, or executable script)
+    #[arg(short = 'i', long = "inventory")]
+    inventory: PathBuf,
+
+    /// Limit execution plan to hosts matching this Ansible host pattern
+    #[arg(short = 'l', long = "limit")]
+    limit: Option<String>,
+
+    /// Only select plays and tasks tagged with these values (comma-separated or repeatable)
+    #[arg(short = 't', long = "tags", value_delimiter = ',')]
+    tags: Vec<String>,
+
+    /// Skip plays and tasks tagged with these values (comma-separated or repeatable)
+    #[arg(long = "skip-tags", value_delimiter = ',')]
+    skip_tags: Vec<String>,
+
+    /// Start selection at the task matching this name or glob pattern
+    #[arg(long = "start-at-task")]
+    start_at_task: Option<String>,
+
+    /// Set extra variables as `key=value` or JSON object (repeatable)
+    #[arg(short = 'e', long = "extra-vars")]
+    extra_vars: Vec<String>,
+
+    /// Vault password file for decrypting encrypted inventory/playbook/role files
+    #[arg(long = "vault-password-file")]
+    vault_password_file: Option<PathBuf>,
+
+    /// Labeled vault identity (`label@password_file`, repeatable)
+    #[arg(long = "vault-id")]
+    vault_ids: Vec<String>,
+
+    /// Emit machine-readable JSON execution plan
     #[arg(long = "json")]
     json: bool,
 }
@@ -405,6 +453,13 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some(Command::Plan(args)) => match handle_plan(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("ERROR! {err}");
+                ExitCode::from(1)
+            }
+        },
         Some(Command::Lint(args)) => match handle_lint(args) {
             Ok(passed) => {
                 if passed {
@@ -420,7 +475,7 @@ fn main() -> ExitCode {
         },
         None => {
             println!(
-                "ansible-rs v{} — use `ansible-rs playbook ...`, `ansible-rs adhoc ...`, `ansible-rs inventory ...`, `ansible-rs vault ...`, `ansible-rs galaxy ...`, or `ansible-rs lint ...` (see `--help`).",
+                "ansible-rs v{} — use `ansible-rs playbook ...`, `ansible-rs plan ...`, `ansible-rs adhoc ...`, `ansible-rs inventory ...`, `ansible-rs vault ...`, `ansible-rs galaxy ...`, or `ansible-rs lint ...` (see `--help`).",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -493,6 +548,10 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
 
     let report = run_playbook(&inventory, &playbook, &options)?;
 
+    if let Some(junit_path) = &args.junit_xml {
+        write_junit_xml(&report, junit_path)?;
+    }
+
     let env_json_callback = std::env::var("ANSIBLE_STDOUT_CALLBACK")
         .ok()
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
@@ -504,6 +563,120 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
     }
 
     Ok(report.succeeded())
+}
+
+fn handle_plan(args: PlanArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let keyring = build_keyring(args.vault_password_file.as_ref(), &args.vault_ids)?;
+    let kr_opt = if keyring.is_empty() {
+        None
+    } else {
+        Some(&keyring)
+    };
+
+    let inventory = parse_inventory_file_with_keyring(&args.inventory, kr_opt)?;
+    let playbook = parse_playbook_file_with_keyring(&args.playbook, kr_opt)?;
+
+    let mut extra_vars: BTreeMap<String, Value> = BTreeMap::new();
+    for spec in &args.extra_vars {
+        let parsed = parse_extra_var(spec)?;
+        for (k, v) in parsed {
+            extra_vars.insert(k, v);
+        }
+    }
+
+    let base_dir = args.playbook.parent().map(PathBuf::from);
+    let options = RunOptions {
+        limit: args.limit,
+        tags: args.tags,
+        skip_tags: args.skip_tags,
+        start_at_task: args.start_at_task,
+        extra_vars,
+        base_dir,
+        vault_keyring: keyring,
+        ..Default::default()
+    };
+
+    let plan = plan_playbook(&inventory, &playbook, &options)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        print_execution_plan(&plan);
+    }
+    Ok(())
+}
+
+fn print_execution_plan(plan: &ExecutionPlan) {
+    println!(
+        "EXECUTION PLAN: {} play(s), {} unique host(s), {} role(s), {}/{} active task(s), {} host-task exec(s), {} handler(s)",
+        plan.total_plays,
+        plan.total_unique_hosts,
+        plan.total_roles,
+        plan.total_active_tasks,
+        plan.total_tasks,
+        plan.total_host_task_executions,
+        plan.total_handlers
+    );
+    for play in &plan.plays {
+        println!(
+            "\nPlay #{}: {} (hosts: '{}' -> {} matched: [{}], conn={}, gather_facts={})",
+            play.play_index,
+            play.name,
+            play.hosts_pattern,
+            play.host_count,
+            play.matched_hosts.join(", "),
+            play.connection,
+            play.gather_facts
+        );
+        if play.serial_batches.len() > 1 {
+            let batches: Vec<String> = play
+                .serial_batches
+                .iter()
+                .map(|b| format!("[{}]", b.join(",")))
+                .collect();
+            println!("  serial batches: {}", batches.join(" -> "));
+        }
+        if !play.roles.is_empty() {
+            println!("  roles:");
+            for r in &play.roles {
+                let deps = if r.dependencies.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (deps: {})", r.dependencies.join(", "))
+                };
+                println!(
+                    "    - {} ({} task(s), {} handler(s)){}",
+                    r.name, r.task_count, r.handler_count, deps
+                );
+            }
+        }
+        println!(
+            "  tasks ({} active / {} total, {} skipped by tags):",
+            play.active_task_count, play.task_count, play.skipped_by_tags_count
+        );
+        for t in &play.tasks {
+            let mark = if t.selected { "+" } else { "-" };
+            let tags_s = if t.tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [tags: {}]", t.tags.join(","))
+            };
+            let loop_s = t
+                .loop_kind
+                .as_ref()
+                .map(|lk| format!(" ({lk})"))
+                .unwrap_or_default();
+            println!(
+                "    [{mark}] ({}) {} -> {}{}{}",
+                t.section, t.name, t.module, loop_s, tags_s
+            );
+        }
+        if !play.handlers.is_empty() {
+            println!("  handlers ({}):", play.handlers.len());
+            for h in &play.handlers {
+                println!("    [*] ({}) {} -> {}", h.section, h.name, h.module);
+            }
+        }
+    }
 }
 
 fn handle_adhoc(args: AdhocArgs) -> Result<bool, Box<dyn std::error::Error>> {

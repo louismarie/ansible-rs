@@ -1,0 +1,14 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Verify with_indexed_items [index, value] pairs\n  hosts: localhost\n  gather_facts: false\n  vars:\n    tiers:\n      - - edge\n        - ingress\n      - app\n      - db\n  tasks:\n    - name: Create indexed output dir\n      ansible.builtin.file:\n        path: /etc/indexed\n        state: directory\n        mode: \"0755\"\n    - name: Write numbered tier files with with_indexed_items\n      ansible.builtin.copy:\n        content: \"idx={{ item.0 }} tier={{ item.1 }}\\n\"\n        dest: \"/etc/indexed/{{ item.0 }}_{{ item.1 }}.txt\"\n        mode: \"0644\"\n      with_indexed_items: \"{{ tiers }}\"\n      register: idx_res\n    - name: Assert 4 flattened indexed items\n      ansible.builtin.assert:\n        that:\n          - idx_res.results | length == 4\n          - idx_res.results[0].item == [0, 'edge']\n          - idx_res.results[1].item == [1, 'ingress']\n          - idx_res.results[2].item == [2, 'app']\n          - idx_res.results[3].item == [3, 'db']\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/indexed/0_edge.txt": { "exists": true, "content": "idx=0 tier=edge\n" },
+    "etc/indexed/1_ingress.txt": { "exists": true, "content": "idx=1 tier=ingress\n" },
+    "etc/indexed/2_app.txt": { "exists": true, "content": "idx=2 tier=app\n" },
+    "etc/indexed/3_db.txt": { "exists": true, "content": "idx=3 tier=db\n" }
+  },
+  "verify_idempotent": true
+}

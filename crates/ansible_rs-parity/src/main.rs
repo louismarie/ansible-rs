@@ -4,8 +4,9 @@ use ansible_rs_core::{
     check_galaxy_requirements, decrypt_bytes, encrypt_bytes, lint_playbook_str,
     parse_ini_inventory_full, parse_inventory_file_with_keyring, parse_inventory_with_keyring,
     parse_playbook_with_keyring, parse_requirements_yaml, parse_yaml_inventory_with_keyring,
-    run_adhoc, run_playbook, HostRecap, Inventory, MockSshTransport, PlaybookReport, RunOptions,
-    TaskStatus, TemplateEngine, VaultKeyring,
+    plan_playbook, render_junit_xml, run_adhoc, run_playbook, HostRecap, Inventory,
+    MockSshTransport, PlaybookReport, RunOptions, SshConfig, SshTransport, TaskStatus,
+    TemplateEngine, Transport, VaultKeyring,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -251,6 +252,27 @@ struct GalaxyFixtureCheck {
     expected_collection_count: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+struct ExpectedPlanCheck {
+    total_plays: Option<usize>,
+    total_unique_hosts: Option<usize>,
+    total_roles: Option<usize>,
+    total_tasks: Option<usize>,
+    total_active_tasks: Option<usize>,
+    total_host_task_executions: Option<usize>,
+    total_handlers: Option<usize>,
+    #[serde(default)]
+    expected_role_order: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct ExpectedJunitCheck {
+    #[serde(default)]
+    contains: Vec<String>,
+    #[serde(default)]
+    forbidden: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct FixtureSpec {
     #[serde(default)]
@@ -273,6 +295,8 @@ struct FixtureSpec {
     adhoc_checks: Vec<AdhocFixtureCheck>,
     #[serde(default)]
     galaxy_checks: Vec<GalaxyFixtureCheck>,
+    expected_plan: Option<ExpectedPlanCheck>,
+    expected_junit: Option<ExpectedJunitCheck>,
     #[serde(default)]
     expect_playbook_error: bool,
     expected_error_contains: Option<String>,
@@ -1668,7 +1692,10 @@ fn eval_fixture(
             c.check(check_report.total_changed() > 0, || {
                 "check-mode run predicted 0 changes on un-converged sandbox".to_string()
             });
-            let any_diff = check_report.tasks.iter().any(|t| t.diff.is_some());
+            let any_diff = check_report
+                .tasks
+                .iter()
+                .any(|t| t.diff.is_some() || t.item_results.iter().any(|ir| ir.diff.is_some()));
             if spec.forbidden_in_report_and_stdout.is_empty() {
                 c.check(any_diff, || {
                     "check+diff mode produced no unified diff".to_string()
@@ -1744,6 +1771,96 @@ fn eval_fixture(
             summary_parts.push(format!("{} tasks", report.tasks.len()));
             if !report.handlers_executed.is_empty() {
                 summary_parts.push(format!("{} handlers", report.handlers_executed.len()));
+            }
+
+            // Optional static execution plan verification (`plan_playbook`)
+            if let Some(exp_plan) = &spec.expected_plan {
+                let plan = plan_playbook(&inv, &playbook, &base_opts)?;
+                if let Some(ep) = exp_plan.total_plays {
+                    c.check(plan.total_plays == ep, || {
+                        format!("plan total_plays: expected {ep}, got {}", plan.total_plays)
+                    });
+                }
+                if let Some(eh) = exp_plan.total_unique_hosts {
+                    c.check(plan.total_unique_hosts == eh, || {
+                        format!(
+                            "plan total_unique_hosts: expected {eh}, got {}",
+                            plan.total_unique_hosts
+                        )
+                    });
+                }
+                if let Some(er) = exp_plan.total_roles {
+                    c.check(plan.total_roles == er, || {
+                        format!("plan total_roles: expected {er}, got {}", plan.total_roles)
+                    });
+                }
+                if let Some(et) = exp_plan.total_tasks {
+                    c.check(plan.total_tasks == et, || {
+                        format!("plan total_tasks: expected {et}, got {}", plan.total_tasks)
+                    });
+                }
+                if let Some(ea) = exp_plan.total_active_tasks {
+                    c.check(plan.total_active_tasks == ea, || {
+                        format!(
+                            "plan total_active_tasks: expected {ea}, got {}",
+                            plan.total_active_tasks
+                        )
+                    });
+                }
+                if let Some(ex) = exp_plan.total_host_task_executions {
+                    c.check(plan.total_host_task_executions == ex, || {
+                        format!(
+                            "plan total_host_task_executions: expected {ex}, got {}",
+                            plan.total_host_task_executions
+                        )
+                    });
+                }
+                if let Some(ehand) = exp_plan.total_handlers {
+                    c.check(plan.total_handlers == ehand, || {
+                        format!(
+                            "plan total_handlers: expected {ehand}, got {}",
+                            plan.total_handlers
+                        )
+                    });
+                }
+                if !exp_plan.expected_role_order.is_empty() {
+                    let actual_roles: Vec<String> = plan
+                        .plays
+                        .iter()
+                        .flat_map(|p| p.roles.iter().map(|r| r.name.clone()))
+                        .collect();
+                    c.check(actual_roles == exp_plan.expected_role_order, || {
+                        format!(
+                            "plan role order mismatch: expected {:?}, got {:?}",
+                            exp_plan.expected_role_order, actual_roles
+                        )
+                    });
+                }
+                summary_parts.push("plan OK".to_string());
+            }
+
+            // Optional JUnit XML CI report verification (`render_junit_xml`)
+            if let Some(exp_junit) = &spec.expected_junit {
+                let xml = render_junit_xml(&report);
+                c.check(
+                    xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"),
+                    || "JUnit XML missing XML declaration".to_string(),
+                );
+                c.check(
+                    xml.contains("<testsuites ") && xml.contains("</testsuites>"),
+                    || "JUnit XML missing <testsuites> envelope".to_string(),
+                );
+                for needle in &exp_junit.contains {
+                    c.check(xml.contains(needle), || {
+                        format!("JUnit XML missing expected snippet '{needle}'\nXML:\n{xml}")
+                    });
+                }
+                for forbidden in &exp_junit.forbidden {
+                    c.check(!xml.contains(forbidden), || {
+                        format!("JUnit XML LEAKED forbidden string '{forbidden}'")
+                    });
+                }
+                summary_parts.push("junit-xml OK".to_string());
             }
 
             // Idempotency invariant verification: run 2 MUST have changed == 0 and 0 handlers!
@@ -2128,6 +2245,12 @@ fn run_live_playbook_oracle(
     };
 
     // Helper closure to build an `ansible-playbook -c local` command
+    let collections_dir = PathBuf::from("oracle/.venv/collections");
+    let collections_path_opt = if collections_dir.is_dir() {
+        collections_dir.canonicalize().ok()
+    } else {
+        None
+    };
     let build_py_cmd = |check_mode: bool, diff_mode: bool| -> Command {
         let mut cmd = Command::new(playbook_bin);
         cmd.arg("-i")
@@ -2143,6 +2266,9 @@ fn run_live_playbook_oracle(
             .env("ANSIBLE_FORCE_COLOR", "False")
             .env("ANSIBLE_DEPRECATION_WARNINGS", "False")
             .env("ANSIBLE_ROLES_PATH", work_dir.join("roles"));
+        if let Some(ref cdir) = collections_path_opt {
+            cmd.env("ANSIBLE_COLLECTIONS_PATH", cdir);
+        }
         for (k, v) in &spec.env_vars {
             cmd.env(k, v);
         }
@@ -3565,6 +3691,12 @@ fn eval_live_ssh_fixture(
     let py_extra_path = py_work.path().join("extra.json");
     fs::write(&py_extra_path, serde_json::to_string(&py_extra)?)?;
 
+    let ssh_collections_dir = PathBuf::from("oracle/.venv/collections");
+    let ssh_collections_opt = if ssh_collections_dir.is_dir() {
+        ssh_collections_dir.canonicalize().ok()
+    } else {
+        None
+    };
     let build_py_ssh = || -> Command {
         let mut cmd = Command::new(playbook_bin);
         cmd.arg("-i")
@@ -3578,6 +3710,9 @@ fn eval_live_ssh_fixture(
             .env("ANSIBLE_NOCOLOR", "True")
             .env("ANSIBLE_FORCE_COLOR", "False")
             .env("ANSIBLE_DEPRECATION_WARNINGS", "False");
+        if let Some(ref cdir) = ssh_collections_opt {
+            cmd.env("ANSIBLE_COLLECTIONS_PATH", cdir);
+        }
         cmd
     };
 
@@ -3779,6 +3914,63 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+    }
+
+    // Head-to-head Live Docker OpenSSH ControlMaster benchmark (multiplexing OFF vs ON)
+    if let Ok(container) = EphemeralSshContainer::start() {
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "ansible_host".to_string(),
+            Value::String("127.0.0.1".to_string()),
+        );
+        vars.insert(
+            "ansible_port".to_string(),
+            Value::Number(container.port.into()),
+        );
+        vars.insert(
+            "ansible_user".to_string(),
+            Value::String("deploy".to_string()),
+        );
+        vars.insert(
+            "ansible_ssh_private_key_file".to_string(),
+            Value::String(container.key_path.display().to_string()),
+        );
+        vars.insert(
+            "ansible_ssh_common_args".to_string(),
+            Value::String(
+                "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null".to_string(),
+            ),
+        );
+
+        let cmd_count = 20usize;
+        let no_mux_dir = TempDir::new()?;
+        let no_mux_cfg = SshConfig::from_host_vars("sshnode", &vars, no_mux_dir.path())
+            .with_control_master(false);
+        let no_mux = SshTransport::new(no_mux_cfg);
+        let t_off = Instant::now();
+        for i in 0..cmd_count {
+            let _ = no_mux.exec_command(&format!("echo step-{i}"), None, false, None)?;
+        }
+        let off_ms = t_off.elapsed().as_secs_f64() * 1000.0;
+
+        let mux = SshTransport::for_host("sshnode", &vars);
+        let t_on = Instant::now();
+        for i in 0..cmd_count {
+            let _ = mux.exec_command(&format!("echo step-{i}"), None, false, None)?;
+        }
+        let on_ms = t_on.elapsed().as_secs_f64() * 1000.0;
+        let reuses = mux.mux_reuses();
+        let master_alive = mux.is_master_running();
+        let sock_path = mux.config.control_path.clone();
+        drop(mux);
+        let cleaned = !sock_path.exists();
+        println!(
+            "Live Docker OpenSSH ControlMaster benchmark ({cmd_count} sequential SSH cmds): OFF = {:.2} ms vs ON = {:.2} ms ({:.2}x speedup, mux_reuses={reuses}/{}, master_alive_before_drop={master_alive}, clean_drop_exit={cleaned})",
+            off_ms,
+            on_ms,
+            off_ms / on_ms.max(0.1),
+            cmd_count - 1
+        );
     }
 
     Ok(())

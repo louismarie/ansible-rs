@@ -1,0 +1,13 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Verify with_sequence key=value, count, negative stride, and shortcut formats\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Ensure seq dir\n      ansible.builtin.file:\n        path: /etc/seq\n        state: directory\n        mode: \"0755\"\n    - name: Sequence with start, end, stride, format\n      ansible.builtin.copy:\n        content: \"node={{ item }}\\n\"\n        dest: \"/etc/seq/{{ item }}.txt\"\n        mode: \"0644\"\n      with_sequence: start=1 end=5 stride=2 format=node-%02d\n      register: seq1\n    - name: Sequence with count and hex format\n      ansible.builtin.debug:\n        msg: \"{{ item }}\"\n      with_sequence: start=0 count=4 format=w%02x\n      register: seq2\n    - name: Sequence with negative stride\n      ansible.builtin.debug:\n        msg: \"{{ item }}\"\n      with_sequence: start=6 end=2 stride=-2\n      register: seq3\n    - name: Sequence with shortcut syntax\n      ansible.builtin.debug:\n        msg: \"{{ item }}\"\n      with_sequence: 2-6/2:srv-%02d\n      register: seq4\n    - name: Assert all sequence outputs\n      ansible.builtin.assert:\n        that:\n          - seq1.results | map(attribute='item') | list == ['node-01', 'node-03', 'node-05']\n          - seq2.results | map(attribute='item') | list == ['w00', 'w01', 'w02', 'w03']\n          - seq3.results | map(attribute='item') | list == ['6', '4', '2']\n          - seq4.results | map(attribute='item') | list == ['srv-02', 'srv-04', 'srv-06']\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 6, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/seq/node-01.txt": { "exists": true, "content": "node=node-01\n" },
+    "etc/seq/node-03.txt": { "exists": true, "content": "node=node-03\n" },
+    "etc/seq/node-05.txt": { "exists": true, "content": "node=node-05\n" }
+  },
+  "verify_idempotent": true
+}

@@ -1,0 +1,36 @@
+{
+  "inventory": "[edge]\nedge1\nedge2\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_dirs": ["etc/ssh", "etc/sysctl.d", "etc/edge"],
+  "playbook": "- name: Full-stack Pass 7 integration with with_* loops, authorized_key, known_hosts, sysctl, plan, and JUnit XML\n  hosts: edge\n  gather_facts: false\n  vars:\n    target_user: \"{{ lookup('env', 'USER') | default('root', true) }}\"\n    sysctls:\n      net.core.somaxconn: \"8192\"\n      vm.swappiness: \"5\"\n  tasks:\n    - name: Provision edge node slots via with_sequence\n      ansible.builtin.copy:\n        content: \"host={{ inventory_hostname }} slot={{ item }}\\n\"\n        dest: \"/etc/edge/{{ inventory_hostname }}_{{ item }}.txt\"\n        mode: \"0644\"\n      with_sequence: start=1 end=2 format=slot%02d\n    - name: Configure authorized_key per host\n      ansible.posix.authorized_key:\n        user: \"{{ target_user }}\"\n        path: \"/etc/ssh/{{ inventory_hostname }}_authorized_keys\"\n        key: \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl edge@ops\"\n        key_options: 'no-port-forwarding'\n        state: present\n    - name: Configure known_hosts per host\n      ansible.builtin.known_hosts:\n        path: \"/etc/ssh/{{ inventory_hostname }}_known_hosts\"\n        name: registry.example.com\n        key: \"registry.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\"\n        state: present\n    - name: Configure sysctl parameters via with_dict\n      ansible.posix.sysctl:\n        name: \"{{ item.key }}\"\n        value: \"{{ item.value }}\"\n        sysctl_file: \"/etc/sysctl.d/90-{{ inventory_hostname }}.conf\"\n        reload: false\n        state: present\n      with_dict: \"{{ sysctls }}\"\n",
+  "expected_plan": {
+    "total_plays": 1,
+    "total_unique_hosts": 2,
+    "total_roles": 0,
+    "total_tasks": 4,
+    "total_active_tasks": 4,
+    "total_host_task_executions": 8,
+    "total_handlers": 0
+  },
+  "expected_junit": {
+    "contains": [
+      "tests=\"8\" failures=\"0\" errors=\"0\" skipped=\"0\"",
+      "Configure authorized_key per host [edge1]",
+      "Configure sysctl parameters via with_dict [edge2]"
+    ]
+  },
+  "expected_recap": {
+    "edge1": { "ok": 4, "changed": 4, "failed": 0 },
+    "edge2": { "ok": 4, "changed": 4, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/edge/edge1_slot01.txt": { "exists": true, "content": "host=edge1 slot=slot01\n" },
+    "etc/edge/edge2_slot02.txt": { "exists": true, "content": "host=edge2 slot=slot02\n" },
+    "etc/sysctl.d/90-edge1.conf": { "exists": true, "content": "net.core.somaxconn=8192\nvm.swappiness=5\n" },
+    "etc/sysctl.d/90-edge2.conf": { "exists": true, "content": "net.core.somaxconn=8192\nvm.swappiness=5\n" }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

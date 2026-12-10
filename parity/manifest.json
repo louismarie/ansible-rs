@@ -656,6 +656,144 @@
       "category": "modules",
       "description": "Check-mode semantics for raw (skipped), ping (ok), and quiet assert with ansible_check_mode live against ansible-core",
       "fixture": "fixtures/109_raw_ping_assert_check_mode_live.json"
+    },
+    {
+      "id": "110_loop_with_items_flatten_vs_with_list_live",
+      "category": "playbook",
+      "description": "with_items exact 1-level flattening contrasted with with_list and modern loop no-flattening live against ansible-core",
+      "fixture": "fixtures/110_loop_with_items_flatten_vs_with_list_live.json"
+    },
+    {
+      "id": "111_loop_with_dict_key_value_live",
+      "category": "playbook",
+      "description": "with_dict key/value mapping iteration with conditionals and idempotent file rendering live against ansible-core",
+      "fixture": "fixtures/111_loop_with_dict_key_value_live.json"
+    },
+    {
+      "id": "112_loop_with_indexed_items_live",
+      "category": "playbook",
+      "description": "with_indexed_items 1-level flattening producing [index, value] pairs live against ansible-core",
+      "fixture": "fixtures/112_loop_with_indexed_items_live.json"
+    },
+    {
+      "id": "113_loop_with_together_unbalanced_live",
+      "category": "playbook",
+      "description": "with_together zip_longest across unbalanced lists with null/None fill parity live against ansible-core",
+      "fixture": "fixtures/113_loop_with_together_unbalanced_live.json"
+    },
+    {
+      "id": "114_loop_with_subelements_nested_skip_missing_live",
+      "category": "playbook",
+      "description": "with_subelements nested dotted subkey traversal with skip_missing=true live against ansible-core",
+      "fixture": "fixtures/114_loop_with_subelements_nested_skip_missing_live.json"
+    },
+    {
+      "id": "115_loop_with_fileglob_controller_files_live",
+      "category": "playbook",
+      "description": "with_fileglob controller glob matching regular non-hidden files live against ansible-core",
+      "fixture": "fixtures/115_loop_with_fileglob_controller_files_live.json"
+    },
+    {
+      "id": "116_loop_with_sequence_kv_and_shortcuts_live",
+      "category": "playbook",
+      "description": "with_sequence start/end/stride/count/format key=value, negative stride, and shortcut forms live against ansible-core",
+      "fixture": "fixtures/116_loop_with_sequence_kv_and_shortcuts_live.json"
+    },
+    {
+      "id": "117_loop_with_all_combined_and_loop_control_live",
+      "category": "playbook",
+      "description": "Combined with_items/with_sequence with loop_control (loop_var, index_var, label) and include_tasks live against ansible-core",
+      "fixture": "fixtures/117_loop_with_all_combined_and_loop_control_live.json"
+    },
+    {
+      "id": "118_module_authorized_key_present_absent_options_live",
+      "category": "modules",
+      "description": "ansible.posix.authorized_key present/absent lifecycle, quoted key_options, mode 0600, check/diff, and idempotency live against ansible-core + ansible.posix",
+      "fixture": "fixtures/118_module_authorized_key_present_absent_options_live.json"
+    },
+    {
+      "id": "119_module_authorized_key_exclusive_multi_key_live",
+      "category": "modules",
+      "description": "ansible.posix.authorized_key exclusive=true purging stale keys with multi-line keys and key_options live against ansible-core + ansible.posix",
+      "fixture": "fixtures/119_module_authorized_key_exclusive_multi_key_live.json"
+    },
+    {
+      "id": "120_module_known_hosts_present_absent_multitype_live",
+      "category": "modules",
+      "description": "ansible.builtin.known_hosts multi-key-type entries, custom [host]:port, removal, check/diff, and idempotency live against ansible-core",
+      "fixture": "fixtures/120_module_known_hosts_present_absent_multitype_live.json"
+    },
+    {
+      "id": "121_module_known_hosts_hash_host_and_errors_live",
+      "category": "modules",
+      "description": "ansible.builtin.known_hosts hash_host HMAC-SHA1 hashing, idempotent re-run matching, removal, and host mismatch rescue live against ansible-core",
+      "fixture": "fixtures/121_module_known_hosts_hash_host_and_errors_live.json"
+    },
+    {
+      "id": "122_module_sysctl_present_absent_dedup_live",
+      "category": "modules",
+      "description": "ansible.posix.sysctl present/absent persistence, boolean value coercion, duplicate key deduplication, check/diff, and idempotency live against ansible-core + ansible.posix",
+      "fixture": "fixtures/122_module_sysctl_present_absent_dedup_live.json"
+    },
+    {
+      "id": "123_module_sysctl_multi_params_with_dict_live",
+      "category": "modules",
+      "description": "ansible.posix.sysctl combined with with_dict across multiple kernel parameters live against ansible-core + ansible.posix",
+      "fixture": "fixtures/123_module_sysctl_multi_params_with_dict_live.json"
+    },
+    {
+      "id": "124_plan_static_multi_play_roles_tags_live",
+      "category": "plan",
+      "description": "Static execution plan resolution (plays, hosts, role meta DAG order, tags, task counts, serial) plus live execution against ansible-core",
+      "fixture": "fixtures/124_plan_static_multi_play_roles_tags_live.json"
+    },
+    {
+      "id": "125_junit_xml_ok_changed_skipped_rescue_live",
+      "category": "junit",
+      "description": "JUnit XML CI reporter with XML entity escaping, handlers, skipped tasks, and rescued failures plus live execution against ansible-core",
+      "fixture": "fixtures/125_junit_xml_ok_changed_skipped_rescue_live.json"
+    },
+    {
+      "id": "126_junit_xml_no_log_secret_redaction_live",
+      "category": "junit",
+      "description": "JUnit XML CI reporter strict no_log secret redaction ensuring zero secret leakage plus live execution against ansible-core",
+      "fixture": "fixtures/126_junit_xml_no_log_secret_redaction_live.json"
+    },
+    {
+      "id": "127_ssh_live_controlmaster_multitask_with_loops",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH ControlMaster multiplexed multi-task run exercising with_items, with_sequence, with_dict, with_together, with_indexed_items, stat, and assert",
+      "fixture": "fixtures/127_ssh_live_controlmaster_multitask_with_loops.json"
+    },
+    {
+      "id": "128_ssh_live_authorized_key_and_known_hosts",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH container parity for ansible.posix.authorized_key (options, exclusive, 0600) and ansible.builtin.known_hosts",
+      "fixture": "fixtures/128_ssh_live_authorized_key_and_known_hosts.json"
+    },
+    {
+      "id": "129_ssh_live_sysctl_and_hardening_stack",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH hardening stack combining gather_facts, sysctl via with_dict, authorized_key, known_hosts, slurp, and assert",
+      "fixture": "fixtures/129_ssh_live_sysctl_and_hardening_stack.json"
+    },
+    {
+      "id": "130_loop_with_sequence_hex_octal_negative_live",
+      "category": "playbook",
+      "description": "with_sequence adversarial hex, octal, zero-count empty loop, and negative countdown parity live against ansible-core",
+      "fixture": "fixtures/130_loop_with_sequence_hex_octal_negative_live.json"
+    },
+    {
+      "id": "131_loop_with_subelements_dict_source_and_error_live",
+      "category": "playbook",
+      "description": "with_subelements over dictionary-of-dictionaries source live against ansible-core",
+      "fixture": "fixtures/131_loop_with_subelements_dict_source_and_error_live.json"
+    },
+    {
+      "id": "132_fullstack_with_loops_system_modules_plan_junit_live",
+      "category": "playbook",
+      "description": "Full-stack Pass 7 integration exercising with_sequence, with_dict, authorized_key, known_hosts, sysctl, execution plan, and JUnit XML live against ansible-core",
+      "fixture": "fixtures/132_fullstack_with_loops_system_modules_plan_junit_live.json"
     }
   ]
 }

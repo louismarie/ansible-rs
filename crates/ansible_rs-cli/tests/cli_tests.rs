@@ -831,3 +831,99 @@ fn cli_galaxy_list_and_check_requirements_and_cycle_detection() {
     assert_eq!(fail_json["passed"], false);
     assert!(!fail_json["cycles"].as_array().expect("cycles").is_empty());
 }
+
+#[test]
+fn cli_plan_json_and_text_and_playbook_junit_xml_reporter() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = tmp.path().join("hosts.ini");
+    let pb = tmp.path().join("site.yml");
+    let sandbox = tmp.path().join("sandbox");
+    let junit_path = tmp.path().join("reports/junit.xml");
+    fs::create_dir_all(&sandbox).expect("mkdir");
+    fs::create_dir_all(tmp.path().join("roles/base/tasks")).expect("mkdir");
+    fs::create_dir_all(tmp.path().join("roles/app/meta")).expect("mkdir");
+    fs::create_dir_all(tmp.path().join("roles/app/tasks")).expect("mkdir");
+
+    fs::write(&inv, "[web]\nweb1\nweb2\n[db]\ndb1\n").expect("inv");
+    fs::write(
+        tmp.path().join("roles/base/tasks/main.yml"),
+        "- name: Base task\n  debug:\n    msg: base\n  tags: [deploy]\n",
+    )
+    .expect("base");
+    fs::write(
+        tmp.path().join("roles/app/meta/main.yml"),
+        "dependencies:\n  - role: base\n",
+    )
+    .expect("meta");
+    fs::write(
+        tmp.path().join("roles/app/tasks/main.yml"),
+        "- name: App write <cfg>\n  copy:\n    content: \"v=1\\n\"\n    dest: /etc/app.txt\n  tags: [deploy]\n- name: Secret token task\n  debug:\n    msg: \"CLI_SECRET_VALUE_42\"\n  no_log: true\n  tags: [deploy]\n- name: Maintenance only\n  debug:\n    msg: maint\n  tags: [maint]\n",
+    )
+    .expect("app");
+    fs::write(
+        &pb,
+        "- name: Deploy Play\n  hosts: web\n  gather_facts: false\n  roles:\n    - app\n",
+    )
+    .expect("pb");
+
+    // 1. `ansible-rs plan --json` resolves DAG & tags without touching sandbox!
+    let plan_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["plan"])
+        .arg(&pb)
+        .args(["-i"])
+        .arg(&inv)
+        .args(["--tags", "deploy", "--limit", "web1", "--json"])
+        .output()
+        .expect("plan json");
+    assert!(
+        plan_out.status.success(),
+        "plan stderr: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan_json: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
+    assert_eq!(plan_json["total_plays"], 1);
+    assert_eq!(plan_json["total_unique_hosts"], 1);
+    assert_eq!(plan_json["total_roles"], 2);
+    assert_eq!(plan_json["total_tasks"], 4);
+    assert_eq!(plan_json["total_active_tasks"], 3);
+    assert_eq!(plan_json["plays"][0]["roles"][0]["name"], "base");
+    assert_eq!(plan_json["plays"][0]["roles"][1]["name"], "app");
+    assert!(!sandbox.join("etc/app.txt").exists());
+
+    // 2. `ansible-rs plan` human-readable output
+    let plan_txt = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["plan"])
+        .arg(&pb)
+        .args(["-i"])
+        .arg(&inv)
+        .output()
+        .expect("plan text");
+    assert!(plan_txt.status.success());
+    let txt = String::from_utf8_lossy(&plan_txt.stdout);
+    assert!(txt.contains("EXECUTION PLAN:"));
+    assert!(txt.contains("Deploy Play"));
+
+    // 3. `ansible-rs playbook --junit-xml` writes valid escaped & no_log-redacted JUnit XML
+    let pb_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["playbook", "-i"])
+        .arg(&inv)
+        .arg(&pb)
+        .args(["--tags", "deploy", "--sandbox"])
+        .arg(&sandbox)
+        .args(["--junit-xml"])
+        .arg(&junit_path)
+        .output()
+        .expect("playbook junit");
+    assert!(
+        pb_out.status.success(),
+        "playbook stderr: {}",
+        String::from_utf8_lossy(&pb_out.stderr)
+    );
+    assert!(junit_path.exists());
+    let xml = fs::read_to_string(&junit_path).expect("read junit");
+    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(xml.contains("tests=\"6\" failures=\"0\" errors=\"0\" skipped=\"0\""));
+    assert!(xml.contains("App write &lt;cfg&gt; [web1]"));
+    assert!(!xml.contains("CLI_SECRET_VALUE_42"));
+    assert!(xml.contains("no_log: true"));
+}

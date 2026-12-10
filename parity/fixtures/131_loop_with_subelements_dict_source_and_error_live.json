@@ -1,0 +1,13 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Verify with_subelements over dict source combined with indexed_items and together\n  hosts: localhost\n  gather_facts: false\n  vars:\n    teams:\n      backend:\n        lead: ada\n        repos: [api, auth]\n      infra:\n        lead: linus\n        repos: [k8s]\n  tasks:\n    - name: Ensure teams dir\n      ansible.builtin.file:\n        path: /etc/teams\n        state: directory\n        mode: \"0755\"\n    - name: Create repo ownership files via with_subelements on dict source\n      ansible.builtin.copy:\n        content: \"lead={{ item.0.lead }} repo={{ item.1 }}\\n\"\n        dest: \"/etc/teams/{{ item.0.lead }}_{{ item.1 }}.txt\"\n        mode: \"0644\"\n      with_subelements:\n        - \"{{ teams }}\"\n        - repos\n      register: sub_dict_res\n    - name: Assert 3 repo assignments created\n      ansible.builtin.assert:\n        that:\n          - sub_dict_res.results | length == 3\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/teams/ada_api.txt": { "exists": true, "content": "lead=ada repo=api\n" },
+    "etc/teams/ada_auth.txt": { "exists": true, "content": "lead=ada repo=auth\n" },
+    "etc/teams/linus_k8s.txt": { "exists": true, "content": "lead=linus repo=k8s\n" }
+  },
+  "verify_idempotent": true
+}

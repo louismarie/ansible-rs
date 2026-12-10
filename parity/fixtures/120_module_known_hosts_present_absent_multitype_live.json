@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/ssh/known_hosts": "temp.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\n"
+  },
+  "playbook": "- name: Manage known_hosts multi-type entries, custom port, and removal idempotently\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Add ed25519 host key for git.example.com\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/known_hosts\n        name: git.example.com\n        key: \"git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n        state: present\n    - name: Add ecdsa key for same host (multiple key types allowed)\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/known_hosts\n        name: git.example.com\n        key: \"git.example.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=\"\n        state: present\n    - name: Add custom port host key\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/known_hosts\n        name: \"[bastion.example.com]:2222\"\n        key: \"[bastion.example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\"\n        state: present\n    - name: Remove preseeded temporary host completely\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/known_hosts\n        name: temp.example.com\n        state: absent\n",
+  "expected_recap": {
+    "localhost": { "ok": 4, "changed": 4, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/ssh/known_hosts": {
+      "exists": true,
+      "contains": [
+        "git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+        "git.example.com ecdsa-sha2-nistp256 ",
+        "[bastion.example.com]:2222 ssh-ed25519 "
+      ]
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

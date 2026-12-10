@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/sysctl.d/99-app.conf": "# Kernel tuning\nvm.swappiness = 60\nkernel.panic = 10\nvm.swappiness = 30\n"
+  },
+  "playbook": "- name: Manage sysctl_file present, update, boolean coercion, dedup, and absent\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Enable IPv4 forwarding via boolean value\n      ansible.posix.sysctl:\n        name: net.ipv4.ip_forward\n        value: \"true\"\n        sysctl_file: /etc/sysctl.d/99-app.conf\n        reload: false\n        state: present\n    - name: Update vm.swappiness and deduplicate entries\n      ansible.posix.sysctl:\n        name: vm.swappiness\n        value: \"10\"\n        sysctl_file: /etc/sysctl.d/99-app.conf\n        reload: false\n        state: present\n    - name: Remove kernel.panic setting\n      ansible.posix.sysctl:\n        name: kernel.panic\n        sysctl_file: /etc/sysctl.d/99-app.conf\n        reload: false\n        state: absent\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 3, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/sysctl.d/99-app.conf": {
+      "exists": true,
+      "content": "# Kernel tuning\nvm.swappiness=10\nnet.ipv4.ip_forward=1\n"
+    }
+  },
+  "verify_check_diff": false,
+  "verify_idempotent": true
+}

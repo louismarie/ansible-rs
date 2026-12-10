@@ -222,6 +222,18 @@ pub fn execute_module(
             let args = normalize_args_map(raw_args);
             mod_assemble(&args, ctx)
         }
+        "authorized_key" => {
+            let args = normalize_args_map(raw_args);
+            mod_authorized_key(&args, ctx)
+        }
+        "known_hosts" => {
+            let args = normalize_args_map(raw_args);
+            mod_known_hosts(&args, ctx)
+        }
+        "sysctl" => {
+            let args = normalize_args_map(raw_args);
+            mod_sysctl(&args, ctx)
+        }
         other => Ok(ModuleOutput::failed(format!(
             "unsupported module '{other}'"
         ))),
@@ -5787,4 +5799,1260 @@ fn find_hunk_position(
         }
     }
     None
+}
+
+// =========================================================================
+// System Modules: authorized_key, known_hosts, sysctl
+// =========================================================================
+
+const VALID_SSH2_KEY_TYPES: &[&str] = &[
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "webauthn-sk-ecdsa-sha2-nistp256@openssh.com",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp521",
+    "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ssh-ed25519-cert-v01@openssh.com",
+    "ssh-ed25519",
+    "ssh-ed25519-cert-v01@openssh.com",
+    "ssh-dss",
+    "ssh-rsa",
+    "ssh-xmss@openssh.com",
+    "ssh-xmss-cert-v01@openssh.com",
+    "rsa-sha2-256",
+    "rsa-sha2-512",
+    "ssh-rsa-cert-v01@openssh.com",
+    "rsa-sha2-256-cert-v01@openssh.com",
+    "rsa-sha2-512-cert-v01@openssh.com",
+    "ssh-dss-cert-v01@openssh.com",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuthKeyEntry {
+    Skipped {
+        raw: String,
+        rank: usize,
+    },
+    Key {
+        key_blob: String,
+        key_type: String,
+        options: Vec<(String, Option<String>)>,
+        comment: String,
+        rank: usize,
+    },
+}
+
+impl AuthKeyEntry {
+    fn rank(&self) -> usize {
+        match self {
+            Self::Skipped { rank, .. } => *rank,
+            Self::Key { rank, .. } => *rank,
+        }
+    }
+
+    fn key_id(&self) -> &str {
+        match self {
+            Self::Skipped { raw, .. } => raw.as_str(),
+            Self::Key { key_blob, .. } => key_blob.as_str(),
+        }
+    }
+}
+
+fn parse_key_options_str(options: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let trimmed = options.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote == Some('"') {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            cur.push(ch);
+            quote = Some(ch);
+        } else if ch == ',' {
+            let part = cur.trim();
+            if !part.is_empty() {
+                if let Some((k, v)) = part.split_once('=') {
+                    out.push((k.to_string(), Some(v.to_string())));
+                } else {
+                    out.push((part.to_string(), None));
+                }
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let part = cur.trim();
+    if !part.is_empty() {
+        if let Some((k, v)) = part.split_once('=') {
+            out.push((k.to_string(), Some(v.to_string())));
+        } else {
+            out.push((part.to_string(), None));
+        }
+    }
+    out
+}
+
+fn format_key_options(options: &[(String, Option<String>)]) -> String {
+    if options.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = options
+        .iter()
+        .map(|(k, v)| match v {
+            Some(val) => format!("{k}={val}"),
+            None => k.clone(),
+        })
+        .collect();
+    format!("{} ", parts.join(","))
+}
+
+/// Split an authorized_keys line on whitespace while respecting double-quoted SSH option values.
+fn split_ssh_key_parts(line: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+            continue;
+        }
+        if ch.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn parse_authorized_key_line(raw_line: &str, rank: usize) -> Option<AuthKeyEntry> {
+    let unescaped = raw_line.replace("\\#", "#");
+    let parts = split_ssh_key_parts(&unescaped);
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.first().is_some_and(|p| p.starts_with('#')) {
+        return Some(AuthKeyEntry::Skipped {
+            raw: raw_line.to_string(),
+            rank,
+        });
+    }
+    let type_idx = parts
+        .iter()
+        .position(|p| VALID_SSH2_KEY_TYPES.contains(&p.as_str()))?;
+    let key_type = parts.get(type_idx)?.clone();
+    let key_blob = parts.get(type_idx + 1)?.clone();
+    let options = if type_idx > 0 {
+        let opt_str = parts.get(..type_idx).unwrap_or(&[]).join(" ");
+        parse_key_options_str(&opt_str)
+    } else {
+        Vec::new()
+    };
+    let comment = if parts.len() > type_idx + 2 {
+        parts.get(type_idx + 2..).unwrap_or(&[]).join(" ")
+    } else {
+        String::new()
+    };
+    Some(AuthKeyEntry::Key {
+        key_blob,
+        key_type,
+        options,
+        comment,
+        rank,
+    })
+}
+
+fn serialize_authorized_keys(entries: &BTreeMap<String, AuthKeyEntry>) -> String {
+    let mut ordered: Vec<&AuthKeyEntry> = entries.values().collect();
+    ordered.sort_by_key(|e| e.rank());
+    let mut out = String::new();
+    for entry in ordered {
+        match entry {
+            AuthKeyEntry::Skipped { raw, .. } => {
+                out.push_str(raw);
+                if !raw.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            AuthKeyEntry::Key {
+                key_blob,
+                key_type,
+                options,
+                comment,
+                ..
+            } => {
+                let opt_str = format_key_options(options);
+                // Matches upstream `ansible.posix.authorized_key` serialize(): "%s%s %s %s\n"
+                out.push_str(&format!("{opt_str}{key_type} {key_blob} {comment}\n"));
+            }
+        }
+    }
+    out
+}
+
+fn lookup_local_user_home(user: &str) -> Option<String> {
+    if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let mut fields = line.split(':');
+            if fields.next() == Some(user) {
+                if let Some(home) = fields.nth(4) {
+                    if !home.is_empty() {
+                        return Some(home.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_authorized_keys_path(
+    user: &str,
+    explicit_path: Option<&str>,
+    ctx: &ModuleContext<'_>,
+) -> Result<(String, PathBuf), AnsibleError> {
+    if let Some(raw_p) = explicit_path.filter(|s| !s.trim().is_empty()) {
+        let expanded = expand_tilde_path(raw_p, ctx);
+        if ctx.transport.is_some() {
+            return Ok((expanded.clone(), PathBuf::from(&expanded)));
+        }
+        let resolved = resolve_target_path(&expanded, ctx.target_root, ctx.base_dir)?;
+        return Ok((expanded, resolved));
+    }
+
+    if let Some(transport) = ctx.transport {
+        let cmd = format!(
+            "getent passwd {} 2>/dev/null | cut -d: -f6",
+            shell_escape(user)
+        );
+        let default_home = if user == "root" {
+            "/root".to_string()
+        } else {
+            format!("/home/{user}")
+        };
+        let home = match transport.exec_command(&cmd, None, ctx.use_become, ctx.become_user) {
+            Ok(res) if res.rc == 0 => {
+                let trimmed = res.stdout.trim();
+                if trimmed.starts_with('/') {
+                    trimmed.to_string()
+                } else {
+                    default_home
+                }
+            }
+            _ => default_home,
+        };
+        let full = format!("{}/.ssh/authorized_keys", home.trim_end_matches('/'));
+        return Ok((full.clone(), PathBuf::from(&full)));
+    }
+
+    let home = if ctx.target_root.is_some() {
+        if user == "root" {
+            "/root".to_string()
+        } else {
+            format!("/home/{user}")
+        }
+    } else {
+        lookup_local_user_home(user).ok_or_else(|| {
+            AnsibleError::module("authorized_key", format!("Failed to lookup user {user}"))
+        })?
+    };
+    let raw = format!("{}/.ssh/authorized_keys", home.trim_end_matches('/'));
+    let resolved = resolve_target_path(&raw, ctx.target_root, ctx.base_dir)?;
+    Ok((raw, resolved))
+}
+
+fn expand_tilde_path(raw: &str, ctx: &ModuleContext<'_>) -> String {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if ctx.target_root.is_some() {
+            return format!("/root/{rest}");
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return format!("{}/{rest}", home.trim_end_matches('/'));
+        }
+    }
+    raw.to_string()
+}
+
+/// `ansible.posix.authorized_key`: idempotently manage SSH authorized keys for a user
+/// (`state: present|absent`, `key_options`, `exclusive`, `comment`, `manage_dir`, `--check`, `--diff`).
+fn mod_authorized_key(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let user = args
+        .get("user")
+        .map(value_to_string)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AnsibleError::module("authorized_key", "missing required 'user'"))?;
+    let mut key_raw = args
+        .get("key")
+        .map(value_to_string)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AnsibleError::module("authorized_key", "missing required 'key'"))?;
+    let state = args
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("present");
+    if state != "present" && state != "absent" {
+        return Ok(ModuleOutput::failed(format!(
+            "authorized_key: invalid state '{state}' (expected 'present' or 'absent')"
+        )));
+    }
+    let explicit_path = args.get("path").and_then(|v| v.as_str());
+    let manage_dir = args.get("manage_dir").map(to_ansible_bool).unwrap_or(true);
+    let key_options = args.get("key_options").and_then(|v| v.as_str());
+    let exclusive = args.get("exclusive").map(to_ansible_bool).unwrap_or(false);
+    let comment_override = args.get("comment").and_then(|v| v.as_str());
+
+    // Support `file:///path/to/key.pub` source matching upstream.
+    if let Some(file_path) = key_raw.strip_prefix("file://") {
+        let content = fs::read_to_string(file_path).map_err(|e| {
+            AnsibleError::module(
+                "authorized_key",
+                format!("Failed to read key file {file_path}: {e}"),
+            )
+        })?;
+        key_raw = content;
+    }
+
+    let (raw_keyfile, resolved_keyfile) = resolve_authorized_keys_path(&user, explicit_path, ctx)?;
+
+    let existing_content = if let Some(transport) = ctx.transport {
+        match transport.read_file(&resolved_keyfile, ctx.use_become, ctx.become_user)? {
+            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            None => String::new(),
+        }
+    } else if resolved_keyfile.exists() {
+        fs::read_to_string(&resolved_keyfile)
+            .map_err(|e| AnsibleError::io(resolved_keyfile.display().to_string(), e))?
+    } else {
+        String::new()
+    };
+
+    // Parse existing authorized_keys lines preserving original line ordering via `rank`.
+    let mut existing_keys: BTreeMap<String, AuthKeyEntry> = BTreeMap::new();
+    for (rank_idx, line) in existing_content.split_inclusive('\n').enumerate() {
+        let entry = match parse_authorized_key_line(line, rank_idx) {
+            Some(e) => e,
+            None => AuthKeyEntry::Skipped {
+                raw: line.to_string(),
+                rank: rank_idx,
+            },
+        };
+        existing_keys.insert(entry.key_id().to_string(), entry);
+    }
+
+    let new_key_lines: Vec<&str> = key_raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+
+    let max_rank = existing_keys.len();
+    let mut keys_to_exist: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut do_write = false;
+
+    for (idx, raw_line) in new_key_lines.iter().enumerate() {
+        let Some(AuthKeyEntry::Key {
+            key_blob,
+            key_type,
+            mut options,
+            mut comment,
+            ..
+        }) = parse_authorized_key_line(raw_line, idx)
+        else {
+            return Ok(ModuleOutput::failed(format!(
+                "invalid key specified: {raw_line}"
+            )));
+        };
+
+        if let Some(ko) = key_options {
+            options = parse_key_options_str(ko);
+        }
+        if let Some(cm) = comment_override {
+            comment = cm.to_string();
+        }
+
+        let exact_match = match existing_keys.get(&key_blob) {
+            Some(AuthKeyEntry::Key {
+                key_type: et,
+                options: eo,
+                comment: ec,
+                ..
+            }) => {
+                if state == "present" {
+                    et == &key_type && eo == &options && ec == &comment
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        };
+
+        if state == "present" {
+            keys_to_exist.insert(key_blob.clone());
+            if !exact_match {
+                let total_rank = max_rank + idx;
+                existing_keys.insert(
+                    key_blob.clone(),
+                    AuthKeyEntry::Key {
+                        key_blob,
+                        key_type,
+                        options,
+                        comment,
+                        rank: total_rank,
+                    },
+                );
+                do_write = true;
+            }
+        } else if exact_match {
+            existing_keys.remove(&key_blob);
+            do_write = true;
+        }
+    }
+
+    if state == "present" && exclusive {
+        let to_remove: Vec<String> = existing_keys
+            .keys()
+            .filter(|k| !keys_to_exist.contains(*k))
+            .cloned()
+            .collect();
+        for k in to_remove {
+            existing_keys.remove(&k);
+            do_write = true;
+        }
+    }
+
+    let mut out = ModuleOutput::ok();
+    out.data
+        .insert("user".to_string(), Value::String(user.clone()));
+    out.data
+        .insert("key".to_string(), Value::String(key_raw.clone()));
+    out.data
+        .insert("keyfile".to_string(), Value::String(raw_keyfile.clone()));
+    out.data
+        .insert("state".to_string(), Value::String(state.to_string()));
+    out.data
+        .insert("exclusive".to_string(), Value::Bool(exclusive));
+    out.data
+        .insert("manage_dir".to_string(), Value::Bool(manage_dir));
+    if let Some(ko) = key_options {
+        out.data
+            .insert("key_options".to_string(), Value::String(ko.to_string()));
+    }
+
+    if do_write {
+        let new_content = serialize_authorized_keys(&existing_keys);
+        out.changed = true;
+        if ctx.diff_mode {
+            out.diff = Some(compute_unified_diff(
+                &format!("before: {raw_keyfile}"),
+                &existing_content,
+                &format!("after: {raw_keyfile}"),
+                &new_content,
+            ));
+        }
+        if !ctx.check_mode {
+            if let Some(transport) = ctx.transport {
+                if manage_dir {
+                    if let Some(parent) = resolved_keyfile.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            transport.mkdir_all(
+                                parent,
+                                Some(0o700),
+                                ctx.use_become,
+                                ctx.become_user,
+                            )?;
+                            transport.set_mode(parent, 0o700, ctx.use_become, ctx.become_user)?;
+                        }
+                    }
+                }
+                transport.write_file(
+                    &resolved_keyfile,
+                    new_content.as_bytes(),
+                    Some(0o600),
+                    ctx.use_become,
+                    ctx.become_user,
+                )?;
+            } else {
+                if manage_dir {
+                    if let Some(parent) = resolved_keyfile.parent() {
+                        if !parent.exists() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
+                        }
+                        #[cfg(unix)]
+                        {
+                            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                        }
+                    }
+                }
+                fs::write(&resolved_keyfile, new_content.as_bytes())
+                    .map_err(|e| AnsibleError::io(resolved_keyfile.display().to_string(), e))?;
+                #[cfg(unix)]
+                {
+                    let _ =
+                        fs::set_permissions(&resolved_keyfile, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+// =========================================================================
+// Pure-Rust RFC 3174 SHA-1 + HMAC-SHA1 for OpenSSH known_hosts host hashing
+// =========================================================================
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (chunks, _) = msg.as_chunks::<64>();
+    for chunk in chunks {
+        let mut w = [0u32; 80];
+        let (words, _) = chunk.as_chunks::<4>();
+        for (i, word_bytes) in words.iter().enumerate() {
+            if let Some(slot) = w.get_mut(i) {
+                *slot = u32::from_be_bytes(*word_bytes);
+            }
+        }
+        for i in 16..80 {
+            let v = w.get(i - 3).copied().unwrap_or(0)
+                ^ w.get(i - 8).copied().unwrap_or(0)
+                ^ w.get(i - 14).copied().unwrap_or(0)
+                ^ w.get(i - 16).copied().unwrap_or(0);
+            if let Some(slot) = w.get_mut(i) {
+                *slot = v.rotate_left(1);
+            }
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (idx, word) in [h0, h1, h2, h3, h4].iter().enumerate() {
+        let bytes = word.to_be_bytes();
+        if let Some(slice) = out.get_mut(idx * 4..idx * 4 + 4) {
+            slice.copy_from_slice(&bytes);
+        }
+    }
+    out
+}
+
+fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_digest(key);
+        if let Some(dst) = block.get_mut(..20) {
+            dst.copy_from_slice(&hashed);
+        }
+    } else if let Some(dst) = block.get_mut(..key.len()) {
+        dst.copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5Cu8; 64];
+    for i in 0..64 {
+        if let (Some(ip), Some(op), Some(&kb)) = (ipad.get_mut(i), opad.get_mut(i), block.get(i)) {
+            *ip ^= kb;
+            *op ^= kb;
+        }
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(msg);
+    let inner_hash = sha1_digest(&inner);
+
+    let mut outer = Vec::with_capacity(64 + 20);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    sha1_digest(&outer)
+}
+
+fn hash_openssh_host(host: &str) -> Result<String, AnsibleError> {
+    let mut salt = [0u8; 20];
+    getrandom::getrandom(&mut salt)
+        .map_err(|e| AnsibleError::module("known_hosts", format!("getrandom failed: {e}")))?;
+    let digest = hmac_sha1(&salt, host.as_bytes());
+    Ok(format!(
+        "|1|{}|{}",
+        BASE64_STD.encode(salt),
+        BASE64_STD.encode(digest)
+    ))
+}
+
+fn known_host_field_matches(host_field: &str, target_host_lower: &str) -> bool {
+    if let Some(rest) = host_field.strip_prefix("|1|") {
+        let Some((salt_b64, hash_b64)) = rest.split_once('|') else {
+            return false;
+        };
+        let Ok(salt) = BASE64_STD.decode(salt_b64.as_bytes()) else {
+            return false;
+        };
+        let Ok(expected_hash) = BASE64_STD.decode(hash_b64.as_bytes()) else {
+            return false;
+        };
+        let actual = hmac_sha1(&salt, target_host_lower.as_bytes());
+        return actual.as_slice() == expected_hash.as_slice();
+    }
+    host_field
+        .split(',')
+        .any(|h| h.trim().eq_ignore_ascii_case(target_host_lower))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedKnownHostKey {
+    marker: Option<String>,
+    host_field: String,
+    key_type: String,
+    pubkey: String,
+}
+
+fn parse_known_hosts_line(line: &str) -> Option<ParsedKnownHostKey> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.first().is_some_and(|p| p.starts_with('@')) {
+        if parts.len() < 4 {
+            return None;
+        }
+        Some(ParsedKnownHostKey {
+            marker: Some((*parts.first()?).to_string()),
+            host_field: (*parts.get(1)?).to_string(),
+            key_type: (*parts.get(2)?).to_string(),
+            pubkey: (*parts.get(3)?).to_string(),
+        })
+    } else {
+        if parts.len() < 3 {
+            return None;
+        }
+        Some(ParsedKnownHostKey {
+            marker: None,
+            host_field: (*parts.first()?).to_string(),
+            key_type: (*parts.get(1)?).to_string(),
+            pubkey: (*parts.get(2)?).to_string(),
+        })
+    }
+}
+
+fn apply_hash_host_to_key(host: &str, key_line: &str) -> Result<String, AnsibleError> {
+    let mut parts: Vec<String> = key_line.split_whitespace().map(String::from).collect();
+    let idx = if parts.first().is_some_and(|p| p.starts_with('@')) {
+        1
+    } else {
+        0
+    };
+    let hashed = hash_openssh_host(host)?;
+    if let Some(slot) = parts.get_mut(idx) {
+        *slot = hashed;
+    }
+    Ok(parts.join(" "))
+}
+
+/// `ansible.builtin.known_hosts`: idempotently add or remove SSH host keys with optional
+/// OpenSSH HMAC-SHA1 hostname hashing (`hash_host`), `--check`, and `--diff`.
+fn mod_known_hosts(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let raw_name = args
+        .get("name")
+        .or_else(|| args.get("host"))
+        .map(value_to_string)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AnsibleError::module("known_hosts", "missing required 'name'"))?;
+    let host = raw_name.trim().to_ascii_lowercase();
+    let state = args
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("present");
+    if state != "present" && state != "absent" {
+        return Ok(ModuleOutput::failed(format!(
+            "known_hosts: invalid state '{state}' (expected 'present' or 'absent')"
+        )));
+    }
+    let hash_host = args.get("hash_host").map(to_ansible_bool).unwrap_or(false);
+    let raw_path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("~/.ssh/known_hosts");
+    let expanded_path = expand_tilde_path(raw_path, ctx);
+    let resolved_path = if ctx.transport.is_some() {
+        PathBuf::from(&expanded_path)
+    } else {
+        resolve_target_path(&expanded_path, ctx.target_root, ctx.base_dir)?
+    };
+
+    let mut key_opt = args
+        .get("key")
+        .filter(|v| !v.is_null())
+        .map(value_to_string)
+        .filter(|s| !s.trim().is_empty());
+
+    if key_opt.is_none() && state != "absent" {
+        return Ok(ModuleOutput::failed(
+            "No key specified when adding a host".to_string(),
+        ));
+    }
+
+    if host.contains(',') {
+        return Ok(ModuleOutput::failed(
+            "Comma separated list of names is not supported. Please pass a single name to lookup in the known_hosts file.".to_string(),
+        ));
+    }
+
+    // Validate supplied key matches `name` BEFORE hashing (or via existing hash).
+    if let Some(ref raw_key) = key_opt {
+        let Some(parsed) = parse_known_hosts_line(raw_key) else {
+            return Ok(ModuleOutput::failed(format!(
+                "Invalid known_hosts key format: '{raw_key}'"
+            )));
+        };
+        if !known_host_field_matches(&parsed.host_field, &host) {
+            return Ok(ModuleOutput::failed(
+                "Host parameter does not match hashed host field in supplied key".to_string(),
+            ));
+        }
+    }
+
+    if hash_host {
+        if let Some(ref k) = key_opt {
+            // Only hash if not already hashed.
+            let already_hashed =
+                parse_known_hosts_line(k).is_some_and(|p| p.host_field.starts_with("|1|"));
+            if !already_hashed {
+                key_opt = Some(apply_hash_host_to_key(&host, k)?);
+            }
+        }
+    }
+
+    let key_with_nl = key_opt.map(|mut k| {
+        if !k.ends_with('\n') {
+            k.push('\n');
+        }
+        k
+    });
+
+    let existing_content = if let Some(transport) = ctx.transport {
+        match transport.read_file(&resolved_path, ctx.use_become, ctx.become_user)? {
+            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            None => String::new(),
+        }
+    } else if resolved_path.exists() {
+        fs::read_to_string(&resolved_path)
+            .map_err(|e| AnsibleError::io(resolved_path.display().to_string(), e))?
+    } else {
+        String::new()
+    };
+
+    let existing_lines: Vec<String> = existing_content
+        .split_inclusive('\n')
+        .map(String::from)
+        .collect();
+
+    let mut out = ModuleOutput::ok();
+    out.data.insert("name".to_string(), Value::String(raw_name));
+    out.data
+        .insert("path".to_string(), Value::String(expanded_path.clone()));
+    out.data
+        .insert("state".to_string(), Value::String(state.to_string()));
+    out.data
+        .insert("hash_host".to_string(), Value::Bool(hash_host));
+    if let Some(ref k) = key_with_nl {
+        out.data.insert("key".to_string(), Value::String(k.clone()));
+    }
+
+    let mut new_lines = existing_lines.clone();
+    let mut changed = false;
+
+    if state == "present" {
+        let Some(ref new_key_line) = key_with_nl else {
+            return Ok(ModuleOutput::failed(
+                "No key specified when adding a host".to_string(),
+            ));
+        };
+        let Some(new_parsed) = parse_known_hosts_line(new_key_line) else {
+            return Ok(ModuleOutput::failed(format!(
+                "Invalid known_hosts key format: '{new_key_line}'"
+            )));
+        };
+
+        let mut exact_found = false;
+        let mut replace_idx: Option<usize> = None;
+
+        for (idx, line) in existing_lines.iter().enumerate() {
+            let Some(found) = parse_known_hosts_line(line) else {
+                continue;
+            };
+            if !known_host_field_matches(&found.host_field, &host) {
+                continue;
+            }
+            let same_host_style = if new_parsed.host_field.starts_with("|1|")
+                && found.host_field.starts_with("|1|")
+            {
+                true
+            } else {
+                new_parsed
+                    .host_field
+                    .eq_ignore_ascii_case(&found.host_field)
+            };
+            if found.marker == new_parsed.marker
+                && same_host_style
+                && found.key_type == new_parsed.key_type
+                && found.pubkey == new_parsed.pubkey
+            {
+                exact_found = true;
+                break;
+            }
+            if found.marker == new_parsed.marker && found.key_type == new_parsed.key_type {
+                replace_idx = Some(idx);
+                break;
+            }
+        }
+
+        if !exact_found {
+            if let Some(ridx) = replace_idx {
+                new_lines.remove(ridx);
+            }
+            if let Some(last) = new_lines.last_mut() {
+                if !last.ends_with('\n') {
+                    last.push('\n');
+                }
+            }
+            new_lines.push(new_key_line.clone());
+            changed = true;
+        }
+    } else {
+        // state == "absent"
+        if let Some(ref target_key_line) = key_with_nl {
+            let Some(target_parsed) = parse_known_hosts_line(target_key_line) else {
+                return Ok(ModuleOutput::failed(format!(
+                    "Invalid known_hosts key format: '{target_key_line}'"
+                )));
+            };
+            let mut idx_to_remove: Option<usize> = None;
+            for (idx, line) in existing_lines.iter().enumerate() {
+                let Some(found) = parse_known_hosts_line(line) else {
+                    continue;
+                };
+                if !known_host_field_matches(&found.host_field, &host) {
+                    continue;
+                }
+                if found.marker == target_parsed.marker
+                    && found.key_type == target_parsed.key_type
+                    && found.pubkey == target_parsed.pubkey
+                {
+                    idx_to_remove = Some(idx);
+                    break;
+                }
+            }
+            if let Some(ridx) = idx_to_remove {
+                new_lines.remove(ridx);
+                changed = true;
+            }
+        } else {
+            // Remove all keys for `host`.
+            let before_len = new_lines.len();
+            new_lines.retain(|line| {
+                let Some(found) = parse_known_hosts_line(line) else {
+                    return true;
+                };
+                !known_host_field_matches(&found.host_field, &host)
+            });
+            if new_lines.len() != before_len {
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        let new_content = new_lines.concat();
+        out.changed = true;
+        if ctx.diff_mode {
+            out.diff = Some(compute_unified_diff(
+                &format!("before: {expanded_path}"),
+                &existing_content,
+                &format!("after: {expanded_path}"),
+                &new_content,
+            ));
+        }
+        if !ctx.check_mode {
+            // When removing all keys for a host without specifying `key`, upstream invokes
+            // `ssh-keygen -R <host> -f <path>`, which preserves the prior file at `<path>.old`.
+            let write_old_backup = state == "absent" && key_with_nl.is_none();
+            let old_path = PathBuf::from(format!("{}.old", resolved_path.display()));
+            if let Some(transport) = ctx.transport {
+                if write_old_backup {
+                    transport.write_file(
+                        &old_path,
+                        existing_content.as_bytes(),
+                        Some(0o644),
+                        ctx.use_become,
+                        ctx.become_user,
+                    )?;
+                }
+                transport.write_file(
+                    &resolved_path,
+                    new_content.as_bytes(),
+                    Some(0o644),
+                    ctx.use_become,
+                    ctx.become_user,
+                )?;
+            } else {
+                if let Some(parent) = resolved_path.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.exists() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
+                    }
+                }
+                if write_old_backup {
+                    fs::write(&old_path, existing_content.as_bytes())
+                        .map_err(|e| AnsibleError::io(old_path.display().to_string(), e))?;
+                }
+                fs::write(&resolved_path, new_content.as_bytes())
+                    .map_err(|e| AnsibleError::io(resolved_path.display().to_string(), e))?;
+                #[cfg(unix)]
+                if write_old_backup {
+                    let _ = fs::set_permissions(&resolved_path, fs::Permissions::from_mode(0o644));
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn normalize_sysctl_value(val: &Value) -> String {
+    match val {
+        Value::Bool(true) => "1".to_string(),
+        Value::Bool(false) => "0".to_string(),
+        Value::String(s) => {
+            let lower = s.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "yes" | "on" | "true" => "1".to_string(),
+                "no" | "off" | "false" => "0".to_string(),
+                _ => s.trim().to_string(),
+            }
+        }
+        other => value_to_string(other).trim().to_string(),
+    }
+}
+
+/// `ansible.posix.sysctl` / `ansible.builtin.sysctl`: idempotent `key=value` persistence
+/// in `sysctl_file` with optional kernel reload (`reload`, `sysctl_set`), `--check`, and `--diff`.
+fn mod_sysctl(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let name = args
+        .get("name")
+        .or_else(|| args.get("key"))
+        .map(value_to_string)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AnsibleError::module("sysctl", "name cannot be blank"))?;
+    let state = args
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("present");
+    if state != "present" && state != "absent" {
+        return Ok(ModuleOutput::failed(format!(
+            "sysctl: invalid state '{state}' (expected 'present' or 'absent')"
+        )));
+    }
+    let value_opt = args
+        .get("value")
+        .or_else(|| args.get("val"))
+        .filter(|v| !v.is_null())
+        .map(normalize_sysctl_value)
+        .filter(|s| !s.is_empty());
+
+    if state == "present" && value_opt.is_none() {
+        return Ok(ModuleOutput::failed(
+            "value cannot be blank when state=present".to_string(),
+        ));
+    }
+
+    let raw_sysctl_file = args
+        .get("sysctl_file")
+        .and_then(|v| v.as_str())
+        .unwrap_or("/etc/sysctl.conf");
+    let reload = args.get("reload").map(to_ansible_bool).unwrap_or(true);
+    let sysctl_set = args.get("sysctl_set").map(to_ansible_bool).unwrap_or(false);
+    let ignoreerrors = args
+        .get("ignoreerrors")
+        .map(to_ansible_bool)
+        .unwrap_or(false);
+
+    let resolved_path = if ctx.transport.is_some() {
+        PathBuf::from(raw_sysctl_file)
+    } else {
+        resolve_target_path(raw_sysctl_file, ctx.target_root, ctx.base_dir)?
+    };
+
+    let existing_content = if let Some(transport) = ctx.transport {
+        match transport.read_file(&resolved_path, ctx.use_become, ctx.become_user)? {
+            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            None => String::new(),
+        }
+    } else if resolved_path.exists() {
+        fs::read_to_string(&resolved_path)
+            .map_err(|e| AnsibleError::io(resolved_path.display().to_string(), e))?
+    } else {
+        String::new()
+    };
+
+    // Parse existing sysctl file matching upstream `read_sysctl_file()`.
+    let mut file_values: BTreeMap<String, String> = BTreeMap::new();
+    let file_lines: Vec<String> = existing_content
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect();
+    for line in &file_lines {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            file_values.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+
+    let write_file = if state == "absent" {
+        file_values.contains_key(&name)
+    } else {
+        let desired = value_opt.as_deref().unwrap_or("");
+        file_values.get(&name).map(String::as_str) != Some(desired)
+    };
+
+    // Rebuild sysctl file matching upstream `fix_lines()` (dedup keys, canonical `key=value\n`).
+    let new_content = if write_file {
+        let mut checked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut fixed_lines: Vec<String> = Vec::new();
+        for line in &file_lines {
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with(';')
+                || !line.contains('=')
+            {
+                fixed_lines.push(format!("{line}\n"));
+                continue;
+            }
+            if let Some((rk, rv)) = line.split_once('=') {
+                let k = rk.trim();
+                let v = rv.trim();
+                if checked.insert(k.to_string()) {
+                    if k == name {
+                        if state == "present" {
+                            let desired = value_opt.as_deref().unwrap_or("");
+                            fixed_lines.push(format!("{k}={desired}\n"));
+                        }
+                    } else {
+                        fixed_lines.push(format!("{k}={v}\n"));
+                    }
+                }
+            }
+        }
+        if !checked.contains(&name) && state == "present" {
+            let desired = value_opt.as_deref().unwrap_or("");
+            fixed_lines.push(format!("{name}={desired}\n"));
+        }
+        fixed_lines.concat()
+    } else {
+        existing_content.clone()
+    };
+
+    let mut out = ModuleOutput::ok();
+    out.data
+        .insert("name".to_string(), Value::String(name.clone()));
+    if let Some(ref v) = value_opt {
+        out.data
+            .insert("value".to_string(), Value::String(v.clone()));
+    }
+    out.data
+        .insert("state".to_string(), Value::String(state.to_string()));
+    out.data.insert(
+        "sysctl_file".to_string(),
+        Value::String(raw_sysctl_file.to_string()),
+    );
+    out.data.insert("reload".to_string(), Value::Bool(reload));
+    out.data
+        .insert("sysctl_set".to_string(), Value::Bool(sysctl_set));
+
+    if write_file {
+        out.changed = true;
+        if ctx.diff_mode {
+            out.diff = Some(compute_unified_diff(
+                &format!("before: {raw_sysctl_file}"),
+                &existing_content,
+                &format!("after: {raw_sysctl_file}"),
+                &new_content,
+            ));
+        }
+        if !ctx.check_mode {
+            if let Some(transport) = ctx.transport {
+                transport.write_file(
+                    &resolved_path,
+                    new_content.as_bytes(),
+                    None,
+                    ctx.use_become,
+                    ctx.become_user,
+                )?;
+            } else {
+                if let Some(parent) = resolved_path.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.exists() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
+                    }
+                }
+                fs::write(&resolved_path, new_content.as_bytes())
+                    .map_err(|e| AnsibleError::io(resolved_path.display().to_string(), e))?;
+            }
+        }
+    }
+
+    // Live kernel sysctl application / reload ONLY when running against a real host (not sandboxed)
+    // and not in check_mode.
+    if ctx.target_root.is_none() && !ctx.check_mode {
+        if sysctl_set && state == "present" {
+            if let Some(ref desired) = value_opt {
+                let mut cmd_parts = vec!["sysctl".to_string()];
+                if ignoreerrors {
+                    cmd_parts.push("-e".to_string());
+                }
+                cmd_parts.push("-w".to_string());
+                cmd_parts.push(format!("{name}={desired}"));
+                let res = if let Some(transport) = ctx.transport {
+                    transport.exec_argv(&cmd_parts, None, ctx.use_become, ctx.become_user)?
+                } else {
+                    let o = Command::new("sysctl")
+                        .args(cmd_parts.get(1..).unwrap_or(&[]))
+                        .output()
+                        .map_err(|e| {
+                            AnsibleError::module("sysctl", format!("sysctl -w failed: {e}"))
+                        })?;
+                    crate::ssh::CommandResult {
+                        rc: o.status.code().unwrap_or(-1),
+                        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+                    }
+                };
+                if res.rc != 0 {
+                    return Ok(ModuleOutput::failed(format!(
+                        "setting {name} failed: {}{}",
+                        res.stdout, res.stderr
+                    )));
+                }
+                out.changed = true;
+            }
+        }
+        if out.changed && reload {
+            let mut cmd_parts = vec!["sysctl".to_string()];
+            if ignoreerrors {
+                cmd_parts.push("-e".to_string());
+            }
+            cmd_parts.push("-p".to_string());
+            cmd_parts.push(resolved_path.display().to_string());
+            let res = if let Some(transport) = ctx.transport {
+                transport.exec_argv(&cmd_parts, None, ctx.use_become, ctx.become_user)?
+            } else {
+                let o = Command::new("sysctl")
+                    .args(cmd_parts.get(1..).unwrap_or(&[]))
+                    .output()
+                    .map_err(|e| {
+                        AnsibleError::module("sysctl", format!("sysctl -p failed: {e}"))
+                    })?;
+                crate::ssh::CommandResult {
+                    rc: o.status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+                }
+            };
+            if res.rc != 0 {
+                return Ok(ModuleOutput::failed(format!(
+                    "Failed to reload sysctl: {}{}",
+                    res.stdout, res.stderr
+                )));
+            }
+        }
+    }
+
+    Ok(out)
 }

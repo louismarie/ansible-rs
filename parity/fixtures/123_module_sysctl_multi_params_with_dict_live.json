@@ -1,0 +1,19 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_dirs": ["etc/sysctl.d"],
+  "playbook": "- name: Apply multiple sysctl parameters via with_dict\n  hosts: localhost\n  gather_facts: false\n  vars:\n    kernel_tuning:\n      fs.file-max: \"2097152\"\n      net.core.somaxconn: \"4096\"\n      net.ipv4.tcp_syncookies: \"1\"\n      vm.dirty_ratio: \"15\"\n  tasks:\n    - name: Persist kernel tuning parameters\n      ansible.posix.sysctl:\n        name: \"{{ item.key }}\"\n        value: \"{{ item.value }}\"\n        sysctl_file: /etc/sysctl.d/50-tuning.conf\n        reload: false\n        state: present\n      with_dict: \"{{ kernel_tuning }}\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 1, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/sysctl.d/50-tuning.conf": {
+      "exists": true,
+      "content": "fs.file-max=2097152\nnet.core.somaxconn=4096\nnet.ipv4.tcp_syncookies=1\nvm.dirty_ratio=15\n"
+    }
+  },
+  "verify_check_diff": false,
+  "verify_idempotent": true
+}

@@ -1,0 +1,28 @@
+{
+  "inventory": "[app]\napp1\napp2\n",
+  "preseed_dirs": ["etc"],
+  "options": {
+    "diff_mode": true
+  },
+  "playbook": "- name: CI Play <prod & \"alpha\">\n  hosts: app\n  gather_facts: false\n  handlers:\n    - name: Restart <svc> handler\n      ansible.builtin.debug:\n        msg: \"restarted & ok\"\n  tasks:\n    - name: Write XML-escaped config for {{ inventory_hostname }}\n      ansible.builtin.copy:\n        content: \"host={{ inventory_hostname }} & tag=<ok>\\n\"\n        dest: \"/etc/junit_{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n      notify: Restart <svc> handler\n    - name: Skipped conditional task\n      ansible.builtin.debug:\n        msg: skip-me\n      when: false\n    - name: Block with rescued failure\n      block:\n        - name: Intentional failure <boom & 'err'>\n          ansible.builtin.fail:\n            msg: \"boom <1> & '2'\"\n      rescue:\n        - name: Recover gracefully\n          ansible.builtin.debug:\n            msg: recovered\n",
+  "expected_recap": {
+    "app1": { "ok": 3, "changed": 1, "failed": 0, "skipped": 1, "rescued": 1 },
+    "app2": { "ok": 3, "changed": 1, "failed": 0, "skipped": 1, "rescued": 1 }
+  },
+  "expected_junit": {
+    "contains": [
+      "name=\"CI Play &lt;prod &amp; &quot;alpha&quot;&gt;\"",
+      "<skipped ",
+      "<failure type=\"TaskFailed\" message=\"boom &lt;1&gt; &amp; &apos;2&apos;\">",
+      "[handler] Restart &lt;svc&gt; handler [app1]"
+    ],
+    "forbidden": [
+      "<boom",
+      "CI Play <prod"
+    ]
+  },
+  "expected_files": {
+    "etc/junit_app1.txt": { "exists": true, "content": "host=app1 & tag=<ok>\n" },
+    "etc/junit_app2.txt": { "exists": true, "content": "host=app2 & tag=<ok>\n" }
+  }
+}

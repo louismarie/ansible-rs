@@ -1,0 +1,33 @@
+{
+  "inventory": "[web]\nweb1\nweb2\n\n[db]\ndb1\n",
+  "preseed_dirs": ["etc"],
+  "options": {
+    "tags": ["deploy"]
+  },
+  "inline_files": {
+    "roles/common/tasks/main.yml": "- name: Common base prep\n  ansible.builtin.debug:\n    msg: common\n  tags: [deploy]\n",
+    "roles/common/handlers/main.yml": "- name: Reload common\n  ansible.builtin.debug:\n    msg: reload-common\n",
+    "roles/frontend/meta/main.yml": "dependencies:\n  - role: common\n",
+    "roles/frontend/tasks/main.yml": "- name: Deploy frontend assets\n  ansible.builtin.copy:\n    content: \"host={{ inventory_hostname }}\\n\"\n    dest: \"/etc/plan_{{ inventory_hostname }}.txt\"\n    mode: \"0644\"\n  tags: [deploy]\n- name: Untag skipped debug\n  ansible.builtin.debug:\n    msg: skipped\n  tags: [maintenance]\n"
+  },
+  "playbook": "- name: Web tier deployment\n  hosts: web\n  gather_facts: false\n  serial: 1\n  roles:\n    - frontend\n  tasks:\n    - name: Verify web rollout\n      ansible.builtin.debug:\n        msg: \"verified {{ inventory_hostname }}\"\n      tags: [deploy]\n- name: Database maintenance play\n  hosts: db\n  gather_facts: false\n  tasks:\n    - name: DB maintenance task\n      ansible.builtin.debug:\n        msg: db-maint\n      tags: [maintenance]\n",
+  "expected_plan": {
+    "total_plays": 2,
+    "total_unique_hosts": 3,
+    "total_roles": 2,
+    "total_tasks": 5,
+    "total_active_tasks": 3,
+    "total_host_task_executions": 6,
+    "total_handlers": 1,
+    "expected_role_order": ["common", "frontend"]
+  },
+  "expected_recap": {
+    "web1": { "ok": 3, "changed": 1, "failed": 0 },
+    "web2": { "ok": 3, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/plan_web1.txt": { "exists": true, "content": "host=web1\n" },
+    "etc/plan_web2.txt": { "exists": true, "content": "host=web2\n" }
+  },
+  "verify_idempotent": true
+}

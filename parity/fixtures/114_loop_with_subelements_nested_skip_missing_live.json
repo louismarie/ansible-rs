@@ -1,0 +1,13 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Verify with_subelements nested dotted subkeys and skip_missing\n  hosts: localhost\n  gather_facts: false\n  vars:\n    accounts:\n      - name: alice\n        db:\n          grants: [select, insert]\n      - name: bob\n        db:\n          grants: [select]\n      - name: charlie\n  tasks:\n    - name: Ensure grants dir\n      ansible.builtin.file:\n        path: /etc/grants\n        state: directory\n        mode: \"0755\"\n    - name: Emit grant files via nested with_subelements with skip_missing\n      ansible.builtin.copy:\n        content: \"user={{ item.0.name }} grant={{ item.1 }}\\n\"\n        dest: \"/etc/grants/{{ item.0.name }}_{{ item.1 }}.txt\"\n        mode: \"0644\"\n      with_subelements:\n        - \"{{ accounts }}\"\n        - db.grants\n        - skip_missing: true\n      register: sub_res\n    - name: Assert exact 3 subelement pairs emitted\n      ansible.builtin.assert:\n        that:\n          - sub_res.results | length == 3\n          - sub_res.results[0].item[0].name == 'alice'\n          - sub_res.results[0].item[1] == 'select'\n          - sub_res.results[1].item[1] == 'insert'\n          - sub_res.results[2].item[0].name == 'bob'\n          - sub_res.results[2].item[1] == 'select'\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/grants/alice_select.txt": { "exists": true, "content": "user=alice grant=select\n" },
+    "etc/grants/alice_insert.txt": { "exists": true, "content": "user=alice grant=insert\n" },
+    "etc/grants/bob_select.txt": { "exists": true, "content": "user=bob grant=select\n" }
+  },
+  "verify_idempotent": true
+}

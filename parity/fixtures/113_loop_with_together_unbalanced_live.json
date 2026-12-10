@@ -1,0 +1,13 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Verify with_together synchronized & unbalanced zip_longest iteration\n  hosts: localhost\n  gather_facts: false\n  vars:\n    hosts_list: [web1, web2, web3]\n    ports_list: [8081, 8082]\n  tasks:\n    - name: Ensure together dir\n      ansible.builtin.file:\n        path: /etc/together\n        state: directory\n        mode: \"0755\"\n    - name: Write paired host-port files with null fallback for unbalanced entry\n      ansible.builtin.copy:\n        content: \"host={{ item.0 }} port={{ item.1 | default('unassigned', true) }}\\n\"\n        dest: \"/etc/together/{{ item.0 }}.txt\"\n        mode: \"0644\"\n      with_together:\n        - \"{{ hosts_list }}\"\n        - \"{{ ports_list }}\"\n      register: tog_res\n    - name: Assert with_together produced 3 rows with null fill\n      ansible.builtin.assert:\n        that:\n          - tog_res.results | length == 3\n          - tog_res.results[0].item == ['web1', 8081]\n          - tog_res.results[1].item == ['web2', 8082]\n          - tog_res.results[2].item[0] == 'web3'\n          - tog_res.results[2].item[1] is none\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/together/web1.txt": { "exists": true, "content": "host=web1 port=8081\n" },
+    "etc/together/web2.txt": { "exists": true, "content": "host=web2 port=8082\n" },
+    "etc/together/web3.txt": { "exists": true, "content": "host=web3 port=unassigned\n" }
+  },
+  "verify_idempotent": true
+}

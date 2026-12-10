@@ -29,6 +29,47 @@ pub struct RoleMeta {
     pub dependencies: Vec<RoleRef>,
 }
 
+/// Which Ansible loop directive was used on a task (`loop`, `with_items`, `with_dict`, etc.).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopKind {
+    /// Modern `loop:` directive (no implicit flattening).
+    #[default]
+    Loop,
+    /// Legacy `with_items:` (1-level flattening, matching `ansible.builtin.items`).
+    WithItems,
+    /// Legacy `with_list:` (no flattening, matching `ansible.builtin.list`).
+    WithList,
+    /// Legacy `with_dict:` (converts mapping(s) into `[{"key": k, "value": v}, ...]`).
+    WithDict,
+    /// Legacy `with_indexed_items:` (1-level flattening + `[index, value]` pairs).
+    WithIndexedItems,
+    /// Legacy `with_together:` (zip_longest across lists, padding missing slots with `null`).
+    WithTogether,
+    /// Legacy `with_subelements:` (traverses nested dotted subkey list, emitting `[parent, child]`).
+    WithSubelements,
+    /// Legacy `with_fileglob:` (controller-side file glob matching regular files).
+    WithFileglob,
+    /// Legacy `with_sequence:` (`start=1 end=5 stride=2 format=...` or `[start-]end[/stride][:format]`).
+    WithSequence,
+}
+
+impl LoopKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Loop => "loop",
+            Self::WithItems => "with_items",
+            Self::WithList => "with_list",
+            Self::WithDict => "with_dict",
+            Self::WithIndexedItems => "with_indexed_items",
+            Self::WithTogether => "with_together",
+            Self::WithSubelements => "with_subelements",
+            Self::WithFileglob => "with_fileglob",
+            Self::WithSequence => "with_sequence",
+        }
+    }
+}
+
 /// Parsed `loop_control:` options on a task.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LoopControl {
@@ -165,6 +206,8 @@ pub struct TaskSpec {
     pub action: TaskAction,
     pub when: Vec<Value>,
     pub loop_items: Option<Value>,
+    #[serde(default)]
+    pub loop_kind: LoopKind,
     pub loop_var: String,
     pub loop_control: LoopControl,
     pub register: Option<String>,
@@ -196,6 +239,13 @@ const TASK_KEYWORDS: &[&str] = &[
     "when",
     "loop",
     "with_items",
+    "with_list",
+    "with_dict",
+    "with_indexed_items",
+    "with_together",
+    "with_subelements",
+    "with_fileglob",
+    "with_sequence",
     "loop_control",
     "register",
     "changed_when",
@@ -840,7 +890,31 @@ fn parse_task(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let loop_items = map.remove("loop").or_else(|| map.remove("with_items"));
+    let loop_directives: [(&str, LoopKind); 9] = [
+        ("loop", LoopKind::Loop),
+        ("with_items", LoopKind::WithItems),
+        ("with_list", LoopKind::WithList),
+        ("with_dict", LoopKind::WithDict),
+        ("with_indexed_items", LoopKind::WithIndexedItems),
+        ("with_together", LoopKind::WithTogether),
+        ("with_subelements", LoopKind::WithSubelements),
+        ("with_fileglob", LoopKind::WithFileglob),
+        ("with_sequence", LoopKind::WithSequence),
+    ];
+    let mut loop_items: Option<Value> = None;
+    let mut loop_kind = LoopKind::Loop;
+    for (kw, kind) in loop_directives {
+        if let Some(val) = map.remove(kw) {
+            if loop_items.is_some() {
+                return Err(AnsibleError::Playbook(format!(
+                    "play '{play_name}' {section}[{idx}] cannot specify multiple loop directives ('{}' and '{kw}')",
+                    loop_kind.as_str()
+                )));
+            }
+            loop_items = Some(val);
+            loop_kind = kind;
+        }
+    }
     let loop_control = parse_loop_control(map.remove("loop_control"));
     let loop_var = loop_control.loop_var.clone();
 
@@ -889,6 +963,7 @@ fn parse_task(
             },
             when,
             loop_items,
+            loop_kind,
             loop_var,
             loop_control,
             register,
@@ -945,6 +1020,7 @@ fn parse_task(
         },
         when,
         loop_items,
+        loop_kind,
         loop_var,
         loop_control,
         register,

@@ -1,0 +1,22 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/ssh_keys/authorized_keys": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alpha@example\n"
+  },
+  "playbook": "- name: Manage authorized_key present, key_options, and absent with check/diff and idempotency\n  hosts: localhost\n  gather_facts: false\n  vars:\n    target_user: \"{{ lookup('env', 'USER') | default('root', true) }}\"\n    key_alpha: \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alpha@example\"\n    key_beta: \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF beta@example\"\n  tasks:\n    - name: Add beta key with quoted command and restrictions\n      ansible.posix.authorized_key:\n        user: \"{{ target_user }}\"\n        path: /etc/ssh_keys/authorized_keys\n        key: \"{{ key_beta }}\"\n        key_options: 'command=\"/usr/bin/echo ok\",no-port-forwarding,no-pty'\n        state: present\n    - name: Remove preseeded alpha key cleanly\n      ansible.posix.authorized_key:\n        user: \"{{ target_user }}\"\n        path: /etc/ssh_keys/authorized_keys\n        key: \"{{ key_alpha }}\"\n        state: absent\n",
+  "expected_recap": {
+    "localhost": { "ok": 2, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/ssh_keys/authorized_keys": {
+      "exists": true,
+      "mode": "0600",
+      "contains": ["command=\"/usr/bin/echo ok\",no-port-forwarding,no-pty ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF beta@example"]
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

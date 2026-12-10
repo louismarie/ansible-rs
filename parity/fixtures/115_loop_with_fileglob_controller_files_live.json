@@ -1,0 +1,20 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "inline_files": {
+    "files/configs/01_http.conf": "listen=80\n",
+    "files/configs/02_tls.conf": "listen=443\n",
+    "files/configs/.hidden.conf": "secret=1\n",
+    "files/configs/readme.txt": "ignore me\n"
+  },
+  "playbook": "- name: Verify with_fileglob controller glob matching\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Ensure dest dir\n      ansible.builtin.file:\n        path: /etc/app_cfgs\n        state: directory\n        mode: \"0755\"\n    - name: Copy matched *.conf files via with_fileglob\n      ansible.builtin.copy:\n        src: \"{{ item }}\"\n        dest: \"/etc/app_cfgs/{{ item | basename }}\"\n        mode: \"0644\"\n      with_fileglob:\n        - \"configs/*.conf\"\n      register: glob_res\n    - name: Assert exactly 2 non-hidden .conf files matched\n      ansible.builtin.assert:\n        that:\n          - glob_res.results | length == 2\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/app_cfgs/01_http.conf": { "exists": true, "content": "listen=80\n" },
+    "etc/app_cfgs/02_tls.conf": { "exists": true, "content": "listen=443\n" },
+    "etc/app_cfgs/.hidden.conf": { "exists": false },
+    "etc/app_cfgs/readme.txt": { "exists": false }
+  },
+  "verify_idempotent": true
+}

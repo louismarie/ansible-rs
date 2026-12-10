@@ -1,0 +1,15 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["etc"],
+  "playbook": "- name: Verify with_items 1-level flattening vs with_list and loop no-flattening\n  hosts: localhost\n  gather_facts: false\n  vars:\n    nested_src:\n      - - alpha\n        - beta\n      - - gamma\n        - - delta\n          - epsilon\n      - zeta\n  tasks:\n    - name: Collect with_items 1-level flattened entries\n      ansible.builtin.debug:\n        msg: \"{{ item }}\"\n      with_items: \"{{ nested_src }}\"\n      register: wi_res\n    - name: Collect with_list unflattened entries\n      ansible.builtin.debug:\n        msg: \"{{ item }}\"\n      with_list: \"{{ nested_src }}\"\n      register: wl_res\n    - name: Collect modern loop unflattened entries\n      ansible.builtin.debug:\n        msg: \"{{ item }}\"\n      loop: \"{{ nested_src }}\"\n      register: lp_res\n    - name: Assert exact flattening parity\n      ansible.builtin.assert:\n        that:\n          - wi_res.results | length == 5\n          - wi_res.results[0].item == 'alpha'\n          - wi_res.results[1].item == 'beta'\n          - wi_res.results[2].item == 'gamma'\n          - wi_res.results[3].item == ['delta', 'epsilon']\n          - wi_res.results[4].item == 'zeta'\n          - wl_res.results | length == 3\n          - wl_res.results[0].item == ['alpha', 'beta']\n          - wl_res.results[2].item == 'zeta'\n          - lp_res.results | length == 3\n          - lp_res.results[0].item == ['alpha', 'beta']\n        quiet: true\n    - name: Write summary file\n      ansible.builtin.copy:\n        content: \"wi={{ wi_res.results | length }} wl={{ wl_res.results | length }} lp={{ lp_res.results | length }}\\n\"\n        dest: /etc/loop_flatten.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/loop_flatten.txt": {
+      "exists": true,
+      "content": "wi=5 wl=3 lp=3\n"
+    }
+  },
+  "verify_idempotent": true
+}

@@ -10,6 +10,32 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+static SSH_CONTROL_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn default_true() -> bool {
+    true
+}
+
+fn short_control_hash(host: &str, port: u16, user: Option<&str>) -> String {
+    let raw = format!("{}@{}:{}", user.unwrap_or(""), host, port);
+    let hex = sha256_hex(raw.as_bytes());
+    hex.chars().take(12).collect()
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), AnsibleError> {
+    if !dir.exists() {
+        fs::create_dir_all(dir).map_err(|e| AnsibleError::io(dir.display().to_string(), e))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
 
 /// Result of executing a command over a transport (local, SSH, or mock).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -525,6 +551,8 @@ pub struct SshConfig {
     pub user: Option<String>,
     pub private_key: Option<PathBuf>,
     pub control_path: PathBuf,
+    #[serde(default = "default_true")]
+    pub control_master: bool,
     pub control_persist_secs: u64,
     pub connect_timeout_secs: u64,
     pub strict_host_key_checking: String,
@@ -584,17 +612,45 @@ impl SshConfig {
             }
         }
 
+        let explicit_disable = extra_args.iter().any(|a| {
+            let lower = a.to_ascii_lowercase();
+            lower == "controlmaster=no" || lower == "controlpath=none"
+        });
+        let sock_name = format!("cm-{}", short_control_hash(&host, port, user.as_deref()));
+
         Self {
             host,
             port,
             user,
             private_key,
-            control_path: control_dir.join("cp-%C"),
+            control_path: control_dir.join(sock_name),
+            control_master: !explicit_disable,
             control_persist_secs: 60,
             connect_timeout_secs: 10,
             strict_host_key_checking: "accept-new".to_string(),
             extra_args,
         }
+    }
+
+    /// Return a copy of this configuration with ControlMaster multiplexing explicitly enabled or disabled.
+    pub fn with_control_master(mut self, enabled: bool) -> Self {
+        self.control_master = enabled;
+        self
+    }
+
+    /// Format the `[user@]host` target string for OpenSSH invocations.
+    pub fn target(&self) -> String {
+        match &self.user {
+            Some(u) => format!("{u}@{}", self.host),
+            None => self.host.clone(),
+        }
+    }
+
+    /// Whether ControlMaster socket multiplexing is active for this configuration.
+    pub fn multiplexing_enabled(&self) -> bool {
+        self.control_master
+            && self.control_persist_secs > 0
+            && !self.control_path.as_os_str().is_empty()
     }
 
     /// Build deterministic OpenSSH CLI arguments for ControlMaster multiplexed execution.
@@ -611,27 +667,49 @@ impl SshConfig {
             format!("ConnectTimeout={}", self.connect_timeout_secs),
             "-o".to_string(),
             format!("StrictHostKeyChecking={}", self.strict_host_key_checking),
-            "-o".to_string(),
-            "ControlMaster=auto".to_string(),
-            "-o".to_string(),
-            format!("ControlPersist={}s", self.control_persist_secs),
-            "-o".to_string(),
-            format!("ControlPath={}", self.control_path.display()),
-            "-p".to_string(),
-            self.port.to_string(),
         ]);
+        if self.multiplexing_enabled() {
+            args.extend([
+                "-o".to_string(),
+                "ControlMaster=auto".to_string(),
+                "-o".to_string(),
+                format!("ControlPersist={}s", self.control_persist_secs),
+                "-o".to_string(),
+                format!("ControlPath={}", self.control_path.display()),
+            ]);
+        } else {
+            args.extend([
+                "-o".to_string(),
+                "ControlMaster=no".to_string(),
+                "-o".to_string(),
+                "ControlPersist=no".to_string(),
+                "-o".to_string(),
+                "ControlPath=none".to_string(),
+            ]);
+        }
+        args.extend(["-p".to_string(), self.port.to_string()]);
         if let Some(key) = &self.private_key {
             args.push("-i".to_string());
             args.push(key.display().to_string());
         }
-        let target = match &self.user {
-            Some(u) => format!("{u}@{}", self.host),
-            None => self.host.clone(),
-        };
         args.push("--".to_string());
-        args.push(target);
+        args.push(self.target());
         args.push(remote_cmd.to_string());
         args
+    }
+
+    /// Build OpenSSH control-socket management arguments (`-O check`, `-O exit`, etc.).
+    pub fn build_control_args(&self, control_cmd: &str) -> Vec<String> {
+        vec![
+            "-O".to_string(),
+            control_cmd.to_string(),
+            "-o".to_string(),
+            format!("ControlPath={}", self.control_path.display()),
+            "-p".to_string(),
+            self.port.to_string(),
+            "--".to_string(),
+            self.target(),
+        ]
     }
 
     /// Build SFTP batch arguments using the same ControlMaster socket.
@@ -640,41 +718,179 @@ impl SshConfig {
         for extra in &self.extra_args {
             args.push(extra.clone());
         }
-        args.extend([
-            "-o".to_string(),
-            "BatchMode=yes".to_string(),
-            "-o".to_string(),
-            format!("ControlPath={}", self.control_path.display()),
-            "-P".to_string(),
-            self.port.to_string(),
-        ]);
+        args.extend(["-o".to_string(), "BatchMode=yes".to_string()]);
+        if self.multiplexing_enabled() {
+            args.extend([
+                "-o".to_string(),
+                format!("ControlPath={}", self.control_path.display()),
+            ]);
+        }
+        args.extend(["-P".to_string(), self.port.to_string()]);
         if let Some(key) = &self.private_key {
             args.push("-i".to_string());
             args.push(key.display().to_string());
         }
-        let target = match &self.user {
-            Some(u) => format!("{u}@{}", self.host),
-            None => self.host.clone(),
-        };
         args.push("--".to_string());
-        args.push(target);
+        args.push(self.target());
         args
     }
 }
 
-/// Real OpenSSH ControlMaster multiplexed transport with `become`/`sudo` and atomic stdin-piped base64 transfer.
+/// Shared RAII guard owning an OpenSSH ControlMaster socket's lifecycle and telemetry.
+/// When the last `SshTransport` clone drops, cleanly executes `ssh -O exit` and removes
+/// any auto-created temporary control directory.
+#[derive(Debug)]
+struct ControlMasterGuard {
+    config: SshConfig,
+    ssh_binary: String,
+    owned_control_dir: Option<PathBuf>,
+    dir_ready: AtomicBool,
+    master_active: AtomicBool,
+    commands_executed: AtomicU64,
+    mux_reuses: AtomicU64,
+}
+
+impl ControlMasterGuard {
+    fn ensure_control_dir(&self) -> Result<(), AnsibleError> {
+        if !self.config.multiplexing_enabled() {
+            return Ok(());
+        }
+        if !self.dir_ready.load(Ordering::Acquire) {
+            if let Some(parent) = self.config.control_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    create_private_dir(parent)?;
+                }
+            }
+            self.dir_ready.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn close_master_once(&self) {
+        if !self.config.multiplexing_enabled() {
+            return;
+        }
+        let was_active = self.master_active.swap(false, Ordering::SeqCst);
+        let socket_exists = self.config.control_path.exists();
+        if was_active || socket_exists {
+            let args = self.config.build_control_args("exit");
+            let _ = Command::new(&self.ssh_binary)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if self.config.control_path.exists() {
+                let _ = fs::remove_file(&self.config.control_path);
+            }
+        }
+    }
+}
+
+impl Drop for ControlMasterGuard {
+    fn drop(&mut self) {
+        self.close_master_once();
+        if let Some(ref dir) = self.owned_control_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Real OpenSSH ControlMaster multiplexed transport with RAII `Drop` teardown,
+/// `become`/`sudo` escalation, and atomic stdin-piped base64 file transfer.
 #[derive(Debug, Clone)]
 pub struct SshTransport {
     pub config: SshConfig,
     pub ssh_binary: String,
+    master: Arc<ControlMasterGuard>,
 }
 
 impl SshTransport {
+    /// Create a new `SshTransport` managing its ControlMaster socket automatically with RAII `Drop`.
     pub fn new(config: SshConfig) -> Self {
+        let ssh_binary = "ssh".to_string();
+        let master = Arc::new(ControlMasterGuard {
+            config: config.clone(),
+            ssh_binary: ssh_binary.clone(),
+            owned_control_dir: None,
+            dir_ready: AtomicBool::new(false),
+            master_active: AtomicBool::new(false),
+            commands_executed: AtomicU64::new(0),
+            mux_reuses: AtomicU64::new(0),
+        });
         Self {
             config,
-            ssh_binary: "ssh".to_string(),
+            ssh_binary,
+            master,
         }
+    }
+
+    /// Create a standalone `SshTransport` with an automatically allocated private ControlMaster
+    /// directory that is cleanly torn down (`ssh -O exit` + directory removal) on `Drop`.
+    pub fn for_host(inventory_hostname: &str, vars: &BTreeMap<String, Value>) -> Self {
+        let seq = SSH_CONTROL_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ars-cm-{}-{seq}", std::process::id()));
+        let config = SshConfig::from_host_vars(inventory_hostname, vars, &dir);
+        let ssh_binary = "ssh".to_string();
+        let master = Arc::new(ControlMasterGuard {
+            config: config.clone(),
+            ssh_binary: ssh_binary.clone(),
+            owned_control_dir: Some(dir),
+            dir_ready: AtomicBool::new(false),
+            master_active: AtomicBool::new(false),
+            commands_executed: AtomicU64::new(0),
+            mux_reuses: AtomicU64::new(0),
+        });
+        Self {
+            config,
+            ssh_binary,
+            master,
+        }
+    }
+
+    /// Return a new `SshTransport` using a custom SSH binary path (useful for tests).
+    pub fn with_ssh_binary(self, ssh_binary: impl Into<String>) -> Self {
+        let bin = ssh_binary.into();
+        let owned = self.master.owned_control_dir.clone();
+        let master = Arc::new(ControlMasterGuard {
+            config: self.config.clone(),
+            ssh_binary: bin.clone(),
+            owned_control_dir: owned,
+            dir_ready: AtomicBool::new(false),
+            master_active: AtomicBool::new(false),
+            commands_executed: AtomicU64::new(0),
+            mux_reuses: AtomicU64::new(0),
+        });
+        Self {
+            config: self.config,
+            ssh_binary: bin,
+            master,
+        }
+    }
+
+    /// Check whether the persistent ControlMaster socket for this host is currently alive (`ssh -O check`).
+    pub fn is_master_running(&self) -> bool {
+        if !self.config.multiplexing_enabled() || !self.config.control_path.exists() {
+            return false;
+        }
+        let args = self.config.build_control_args("check");
+        Command::new(&self.ssh_binary)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Total SSH commands executed through this transport (and its clones).
+    pub fn commands_executed(&self) -> u64 {
+        self.master.commands_executed.load(Ordering::Relaxed)
+    }
+
+    /// Total SSH commands that reused an existing live ControlMaster socket.
+    pub fn mux_reuses(&self) -> u64 {
+        self.master.mux_reuses.load(Ordering::Relaxed)
     }
 
     /// Wrap a shell command with optional `chdir` and `sudo -n` privilege escalation.
@@ -765,6 +981,8 @@ impl SshTransport {
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<CommandResult, AnsibleError> {
+        self.master.ensure_control_dir()?;
+        let had_socket = self.config.multiplexing_enabled() && self.config.control_path.exists();
         let wrapped = Self::wrap_remote_command(cmd, chdir, use_become, become_user);
         let args = self.config.build_ssh_args(&wrapped);
         let mut child = Command::new(&self.ssh_binary)
@@ -779,6 +997,9 @@ impl SshTransport {
                     self.ssh_binary, self.config.host
                 ))
             })?;
+        if self.config.multiplexing_enabled() {
+            self.master.master_active.store(true, Ordering::SeqCst);
+        }
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(stdin_bytes).map_err(|e| {
                 AnsibleError::Ssh(format!(
@@ -793,6 +1014,12 @@ impl SshTransport {
                 self.ssh_binary, self.config.host
             ))
         })?;
+        self.master
+            .commands_executed
+            .fetch_add(1, Ordering::Relaxed);
+        if had_socket {
+            self.master.mux_reuses.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(CommandResult {
             rc: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -800,26 +1027,98 @@ impl SshTransport {
         })
     }
 
-    /// Close an active ControlMaster socket cleanly (best-effort).
+    /// Close an active ControlMaster socket cleanly (idempotent, best-effort).
     pub fn close_master(&self) {
-        let target = match &self.config.user {
-            Some(u) => format!("{u}@{}", self.config.host),
-            None => self.config.host.clone(),
-        };
-        let _ = Command::new(&self.ssh_binary)
-            .args([
-                "-O",
-                "exit",
-                "-o",
-                &format!("ControlPath={}", self.config.control_path.display()),
-                "-p",
-                &self.config.port.to_string(),
-                "--",
-                &target,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        self.master.close_master_once();
+    }
+}
+
+type SshPoolKey = (String, u16, Option<String>, Option<PathBuf>, bool);
+
+/// Per-run SSH ControlMaster connection pool that reuses a single persistent ControlMaster
+/// socket per target host across all tasks, handlers, and facts, and guarantees clean
+/// RAII `ssh -O exit` teardown + socket directory cleanup on `Drop`.
+#[derive(Debug)]
+pub struct SshControlPool {
+    control_dir: PathBuf,
+    created: AtomicBool,
+    transports: Mutex<BTreeMap<SshPoolKey, SshTransport>>,
+}
+
+impl Default for SshControlPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SshControlPool {
+    pub fn new() -> Self {
+        let seq = SSH_CONTROL_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ars-{}-{seq}", std::process::id()));
+        Self {
+            control_dir: dir,
+            created: AtomicBool::new(false),
+            transports: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Obtain (or reuse) a ControlMaster-backed `SshTransport` for `host`.
+    pub fn transport_for_host(
+        &self,
+        host: &str,
+        vars: &BTreeMap<String, Value>,
+    ) -> Result<SshTransport, AnsibleError> {
+        if !self.created.swap(true, Ordering::SeqCst) {
+            create_private_dir(&self.control_dir)?;
+        }
+        let cfg = SshConfig::from_host_vars(host, vars, &self.control_dir);
+        let key = (
+            cfg.host.clone(),
+            cfg.port,
+            cfg.user.clone(),
+            cfg.private_key.clone(),
+            cfg.control_master,
+        );
+        if let Ok(mut map) = self.transports.lock() {
+            let transport = map.entry(key).or_insert_with(|| SshTransport::new(cfg));
+            return Ok(transport.clone());
+        }
+        Ok(SshTransport::new(cfg))
+    }
+
+    /// Number of distinct target hosts managed by this pool.
+    pub fn active_host_count(&self) -> usize {
+        self.transports.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Total SSH commands executed across all pooled hosts.
+    pub fn total_commands(&self) -> u64 {
+        self.transports
+            .lock()
+            .map(|m| m.values().map(SshTransport::commands_executed).sum())
+            .unwrap_or(0)
+    }
+
+    /// Total SSH commands that reused an existing ControlMaster socket across all pooled hosts.
+    pub fn total_mux_reuses(&self) -> u64 {
+        self.transports
+            .lock()
+            .map(|m| m.values().map(SshTransport::mux_reuses).sum())
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for SshControlPool {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.transports.lock() {
+            for transport in map.values() {
+                transport.close_master();
+            }
+            map.clear();
+        }
+        if self.created.load(Ordering::SeqCst) {
+            let _ = fs::remove_dir_all(&self.control_dir);
+        }
     }
 }
 
@@ -831,6 +1130,8 @@ impl Transport for SshTransport {
         use_become: bool,
         become_user: Option<&str>,
     ) -> Result<CommandResult, AnsibleError> {
+        self.master.ensure_control_dir()?;
+        let had_socket = self.config.multiplexing_enabled() && self.config.control_path.exists();
         let wrapped = Self::wrap_remote_command(cmd, chdir, use_become, become_user);
         let args = self.config.build_ssh_args(&wrapped);
         let out = Command::new(&self.ssh_binary)
@@ -843,6 +1144,15 @@ impl Transport for SshTransport {
                     self.ssh_binary, self.config.host
                 ))
             })?;
+        if self.config.multiplexing_enabled() {
+            self.master.master_active.store(true, Ordering::SeqCst);
+        }
+        self.master
+            .commands_executed
+            .fetch_add(1, Ordering::Relaxed);
+        if had_socket {
+            self.master.mux_reuses.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(CommandResult {
             rc: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),

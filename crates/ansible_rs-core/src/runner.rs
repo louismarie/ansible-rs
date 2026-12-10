@@ -5,9 +5,9 @@ use crate::modules::{execute_module, ModuleContext, ModuleOutput};
 use crate::playbook::{
     compute_serial_batches, normalize_module_name, parse_free_form_kv, parse_playbook_with_keyring,
     parse_role_meta_yaml_with_keyring, parse_tasks_yaml_with_keyring, parse_vars_yaml_with_keyring,
-    LoopControl, Play, Playbook, RoleRef, TaskAction, TaskSpec,
+    LoopControl, LoopKind, Play, Playbook, RoleRef, TaskAction, TaskSpec,
 };
-use crate::ssh::{MockSshTransport, SshConfig, SshTransport, Transport};
+use crate::ssh::{MockSshTransport, SshControlPool, Transport};
 use crate::template::{LookupContext, LookupGuard, TemplateEngine};
 use crate::value::{split_tokens, to_ansible_bool, value_to_string};
 use crate::vault::VaultKeyring;
@@ -16,11 +16,8 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-
-static SSH_POOL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const NO_LOG_CENSORED_MSG: &str =
     "the output has been hidden due to the fact that 'no_log: true' was specified for this result";
@@ -178,57 +175,6 @@ impl PlaybookReport {
     /// Total number of `changed` counts across all hosts in the recap.
     pub fn total_changed(&self) -> usize {
         self.recap.values().map(|r| r.changed).sum()
-    }
-}
-
-type SshHostKey = (String, u16, Option<String>);
-
-/// Per-run SSH ControlMaster directory and active connection tracker (closes sockets on Drop).
-struct SshControlPool {
-    control_dir: PathBuf,
-    created: AtomicBool,
-    configs: Mutex<BTreeMap<SshHostKey, SshConfig>>,
-}
-
-impl SshControlPool {
-    fn new() -> Self {
-        let seq = SSH_POOL_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("ars-{}-{seq}", std::process::id()));
-        Self {
-            control_dir: dir,
-            created: AtomicBool::new(false),
-            configs: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    fn transport_for_host(
-        &self,
-        host: &str,
-        vars: &BTreeMap<String, Value>,
-    ) -> Result<SshTransport, AnsibleError> {
-        if !self.created.swap(true, Ordering::SeqCst) {
-            fs::create_dir_all(&self.control_dir)
-                .map_err(|e| AnsibleError::io(self.control_dir.display().to_string(), e))?;
-        }
-        let cfg = SshConfig::from_host_vars(host, vars, &self.control_dir);
-        let key = (cfg.host.clone(), cfg.port, cfg.user.clone());
-        if let Ok(mut map) = self.configs.lock() {
-            map.entry(key).or_insert_with(|| cfg.clone());
-        }
-        Ok(SshTransport::new(cfg))
-    }
-}
-
-impl Drop for SshControlPool {
-    fn drop(&mut self) {
-        if let Ok(map) = self.configs.lock() {
-            for cfg in map.values() {
-                SshTransport::new(cfg.clone()).close_master();
-            }
-        }
-        if self.created.load(Ordering::SeqCst) {
-            let _ = fs::remove_dir_all(&self.control_dir);
-        }
     }
 }
 
@@ -441,7 +387,6 @@ pub fn run_playbook(
             }
 
             for h in batch_hosts {
-                recap.entry(h.clone()).or_default();
                 let gathered_map = gathered_facts.entry(h.clone()).or_default();
                 gathered_map.insert(
                     "ansible_check_mode".to_string(),
@@ -502,9 +447,7 @@ pub fn run_playbook(
                         )
                     };
                     facts::inject_facts(gathered, gathered_map);
-                    if let Some(rec) = recap.get_mut(h) {
-                        rec.ok += 1;
-                    }
+                    recap.entry(h.clone()).or_default().ok += 1;
                     tasks_log.push(TaskRecord {
                         play: play.name.clone(),
                         task: "Gathering Facts".to_string(),
@@ -1455,14 +1398,9 @@ impl PlayState<'_> {
             let base_vars = self.resolve_host_vars(&host, merged_vars, inherited_overrides);
 
             if let Some(loop_spec) = &task.loop_items {
-                let evaluated_loop = {
+                let items = {
                     let _lg = self.enter_lookup_guard(&base_vars);
-                    self.engine.render_value(loop_spec, &base_vars)?
-                };
-                let items: Vec<Value> = match evaluated_loop {
-                    Value::Array(arr) => arr,
-                    Value::Null => Vec::new(),
-                    other => vec![other],
+                    self.expand_loop_items(task.loop_kind, loop_spec, &base_vars)?
                 };
                 for (idx, item) in items.iter().enumerate() {
                     let mut iter_overrides = inherited_overrides.clone();
@@ -2000,14 +1938,9 @@ impl PlayState<'_> {
                         let base_vars =
                             self.resolve_host_vars(host, &merged_vars, inherited_overrides);
                         if let Some(loop_spec) = &task.loop_items {
-                            let evaluated_loop = {
+                            let items = {
                                 let _lg = self.enter_lookup_guard(&base_vars);
-                                self.engine.render_value(loop_spec, &base_vars)?
-                            };
-                            let items: Vec<Value> = match evaluated_loop {
-                                Value::Array(arr) => arr,
-                                Value::Null => Vec::new(),
-                                other => vec![other],
+                                self.expand_loop_items(task.loop_kind, loop_spec, &base_vars)?
                             };
                             for (idx, item) in items.iter().enumerate() {
                                 let mut iter_overrides = inherited_overrides.clone();
@@ -2363,14 +2296,9 @@ impl PlayState<'_> {
 
         let mut collected_facts: BTreeMap<String, Value> = BTreeMap::new();
 
-        // Handle loop / with_items
+        // Handle loop / with_* directives
         if let Some(loop_spec) = &task.loop_items {
-            let evaluated_loop = self.engine.render_value(loop_spec, &base_vars)?;
-            let items: Vec<Value> = match evaluated_loop {
-                Value::Array(arr) => arr,
-                Value::Null => Vec::new(),
-                other => vec![other],
-            };
+            let items = self.expand_loop_items(task.loop_kind, loop_spec, &base_vars)?;
 
             let all_items_val = Value::Array(items.clone());
             let total_items = items.len();
@@ -2806,6 +2734,41 @@ impl PlayState<'_> {
         }
 
         Ok(out)
+    }
+
+    fn expand_loop_items(
+        &self,
+        loop_kind: LoopKind,
+        loop_spec: &Value,
+        vars: &BTreeMap<String, Value>,
+    ) -> Result<Vec<Value>, AnsibleError> {
+        let evaluated = self.engine.render_value(loop_spec, vars)?;
+        match loop_kind {
+            LoopKind::Loop | LoopKind::WithList => Ok(match evaluated {
+                Value::Array(arr) => arr,
+                Value::Null => Vec::new(),
+                other => vec![other],
+            }),
+            LoopKind::WithItems => Ok(flatten_one_level(evaluated)),
+            LoopKind::WithIndexedItems => {
+                let flattened = flatten_one_level(evaluated);
+                Ok(flattened
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| Value::Array(vec![Value::Number(i.into()), v]))
+                    .collect())
+            }
+            LoopKind::WithDict => expand_with_dict(evaluated),
+            LoopKind::WithTogether => expand_with_together(evaluated),
+            LoopKind::WithSubelements => expand_with_subelements(evaluated),
+            LoopKind::WithFileglob => expand_with_fileglob(
+                evaluated,
+                self.options.base_dir.as_deref(),
+                self.current_role.as_deref(),
+                &self.options.inline_files,
+            ),
+            LoopKind::WithSequence => expand_with_sequence(evaluated),
+        }
     }
 
     fn resolve_host_vars(
@@ -3406,6 +3369,7 @@ pub fn run_adhoc(
         },
         when: Vec::new(),
         loop_items: None,
+        loop_kind: LoopKind::Loop,
         loop_var: "item".to_string(),
         loop_control: LoopControl::default(),
         register: None,
@@ -3486,4 +3450,813 @@ pub fn run_adhoc(
         recap: report.recap,
         succeeded,
     })
+}
+
+/// Flatten a JSON value by exactly one level (matching upstream `with_items` / `ansible.builtin.items`).
+fn flatten_one_level(val: Value) -> Vec<Value> {
+    match val {
+        Value::Null => Vec::new(),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr {
+                match elem {
+                    Value::Array(inner) => out.extend(inner),
+                    other => out.push(other),
+                }
+            }
+            out
+        }
+        other => vec![other],
+    }
+}
+
+/// Expand `with_dict` into `[{"key": k, "value": v}, ...]` deterministically.
+fn expand_with_dict(val: Value) -> Result<Vec<Value>, AnsibleError> {
+    let mut out = Vec::new();
+    let dicts = match val {
+        Value::Null => return Ok(out),
+        Value::Object(m) => vec![Value::Object(m)],
+        Value::Array(arr) => arr,
+        other => {
+            return Err(AnsibleError::Playbook(format!(
+                "with_dict expects a dictionary, got '{other}'"
+            )));
+        }
+    };
+    for d in dicts {
+        match d {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    let mut entry = Map::new();
+                    entry.insert("key".to_string(), Value::String(k));
+                    entry.insert("value".to_string(), v);
+                    out.push(Value::Object(entry));
+                }
+            }
+            other => {
+                return Err(AnsibleError::Playbook(format!(
+                    "with_dict expects a dictionary, got '{other}'"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Expand `with_together` (`zip_longest` filling missing entries with `null`).
+fn expand_with_together(val: Value) -> Result<Vec<Value>, AnsibleError> {
+    let lists_raw = match val {
+        Value::Array(arr) if !arr.is_empty() => arr,
+        _ => {
+            return Err(AnsibleError::Playbook(
+                "with_together requires at least one element in each list".to_string(),
+            ));
+        }
+    };
+    let lists: Vec<Vec<Value>> = lists_raw
+        .into_iter()
+        .map(|item| match item {
+            Value::Array(a) => a,
+            other => vec![other],
+        })
+        .collect();
+    let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = Vec::with_capacity(max_len);
+    for idx in 0..max_len {
+        let mut row = Vec::with_capacity(lists.len());
+        for list in &lists {
+            let elem = list.get(idx).cloned().unwrap_or(Value::Null);
+            match elem {
+                Value::Array(inner) => row.extend(inner),
+                other => row.push(other),
+            }
+        }
+        out.push(Value::Array(row));
+    }
+    Ok(out)
+}
+
+/// Expand `with_subelements` (`[list_or_dict, "dot.key", {"skip_missing": bool}]`).
+fn expand_with_subelements(val: Value) -> Result<Vec<Value>, AnsibleError> {
+    let Value::Array(mut terms) = val else {
+        return Err(AnsibleError::Playbook(
+            "with_subelements expects a list of two or three items".to_string(),
+        ));
+    };
+    if !(2..=3).contains(&terms.len()) {
+        return Err(AnsibleError::Playbook(
+            "with_subelements expects a list of two or three items".to_string(),
+        ));
+    }
+
+    let flags = if terms.len() == 3 { terms.pop() } else { None };
+    let subkey_val = terms.pop().ok_or_else(|| {
+        AnsibleError::Playbook("with_subelements missing subkey argument".to_string())
+    })?;
+    let first_term = terms.pop().ok_or_else(|| {
+        AnsibleError::Playbook("with_subelements missing source collection".to_string())
+    })?;
+
+    let Value::String(subkey_path) = subkey_val else {
+        return Err(AnsibleError::Playbook(
+            "with_subelements second argument must be a subkey string".to_string(),
+        ));
+    };
+    let skip_missing = match flags {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(ref fm)) => {
+            for k in fm.keys() {
+                if k != "skip_missing" {
+                    return Err(AnsibleError::Playbook(format!(
+                        "with_subelements unrecognized flag '{k}'"
+                    )));
+                }
+            }
+            fm.get("skip_missing").map(to_ansible_bool).unwrap_or(false)
+        }
+        Some(other) => {
+            return Err(AnsibleError::Playbook(format!(
+                "with_subelements optional third argument must be a dict, got {other}"
+            )));
+        }
+    };
+
+    let element_list: Vec<Value> = match first_term {
+        Value::Array(arr) => arr,
+        Value::Object(m) => {
+            if m.get("skipped").is_some_and(to_ansible_bool) {
+                return Ok(Vec::new());
+            }
+            m.into_values().collect()
+        }
+        other => {
+            return Err(AnsibleError::Playbook(format!(
+                "with_subelements first argument must be a list or dict, got {other}"
+            )));
+        }
+    };
+
+    let subkeys: Vec<&str> = subkey_path.split('.').collect();
+    let mut out = Vec::new();
+    for item0 in element_list {
+        let Value::Object(mut parent_map) = item0 else {
+            return Err(AnsibleError::Playbook(format!(
+                "with_subelements expects a dictionary item, got '{item0}'"
+            )));
+        };
+        if parent_map.get("skipped").is_some_and(to_ansible_bool) {
+            continue;
+        }
+
+        // Navigate dotted subkeys and pop the final list (matching upstream subelements.py).
+        let sublist = extract_subelement_list(&mut parent_map, &subkeys, skip_missing)?;
+        let Some(sublist) = sublist else {
+            continue;
+        };
+        let parent_val = Value::Object(parent_map);
+        for sub_item in sublist {
+            out.push(Value::Array(vec![parent_val.clone(), sub_item]));
+        }
+    }
+    Ok(out)
+}
+
+fn extract_subelement_list(
+    root: &mut Map<String, Value>,
+    subkeys: &[&str],
+    skip_missing: bool,
+) -> Result<Option<Vec<Value>>, AnsibleError> {
+    let Some((&last_key, prefix)) = subkeys.split_last() else {
+        return Ok(None);
+    };
+    let mut current = root;
+    for &key in prefix {
+        match current.get_mut(key) {
+            Some(Value::Object(next)) => {
+                current = next;
+            }
+            Some(other) => {
+                if skip_missing {
+                    return Ok(None);
+                }
+                return Err(AnsibleError::Playbook(format!(
+                    "with_subelements key '{key}' should point to a dictionary, got '{other}'"
+                )));
+            }
+            None => {
+                if skip_missing {
+                    return Ok(None);
+                }
+                return Err(AnsibleError::Playbook(format!(
+                    "with_subelements could not find '{key}' key in iterated item"
+                )));
+            }
+        }
+    }
+    match current.remove(last_key) {
+        Some(Value::Array(arr)) => Ok(Some(arr)),
+        Some(other) => Err(AnsibleError::Playbook(format!(
+            "with_subelements key '{last_key}' should point to a list, got '{other}'"
+        ))),
+        None => {
+            if skip_missing {
+                Ok(None)
+            } else {
+                Err(AnsibleError::Playbook(format!(
+                    "with_subelements could not find '{last_key}' key in iterated item"
+                )))
+            }
+        }
+    }
+}
+
+/// Expand `with_fileglob` against controller filesystem (and virtual inline_files).
+fn expand_with_fileglob(
+    val: Value,
+    base_dir: Option<&Path>,
+    role_name: Option<&str>,
+    inline_files: &BTreeMap<String, String>,
+) -> Result<Vec<Value>, AnsibleError> {
+    let terms: Vec<String> = match val {
+        Value::Null => Vec::new(),
+        Value::String(s) => vec![s],
+        Value::Array(arr) => arr.iter().map(value_to_string).collect(),
+        other => vec![value_to_string(&other)],
+    };
+
+    let mut results: Vec<Value> = Vec::new();
+    for term in terms {
+        let term_path = Path::new(&term);
+        let Some(file_pat) = term_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let parent_part = term_path.parent().filter(|p| !p.as_os_str().is_empty());
+
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(dir_part) = parent_part {
+            if dir_part.is_absolute() {
+                search_dirs.push(dir_part.to_path_buf());
+            } else if let Some(base) = base_dir {
+                if let Some(role) = role_name {
+                    search_dirs.push(base.join("roles").join(role).join("files").join(dir_part));
+                }
+                search_dirs.push(base.join("files").join(dir_part));
+                search_dirs.push(base.join(dir_part));
+            } else {
+                search_dirs.push(dir_part.to_path_buf());
+            }
+        } else if let Some(base) = base_dir {
+            if let Some(role) = role_name {
+                search_dirs.push(base.join("roles").join(role).join("files"));
+                search_dirs.push(base.join("roles").join(role));
+            }
+            search_dirs.push(base.join("files"));
+            search_dirs.push(base.to_path_buf());
+        }
+
+        let mut matched_paths: Vec<String> = Vec::new();
+        for dir in &search_dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(dir) else {
+                continue;
+            };
+            let mut local_matches: Vec<String> = Vec::new();
+            for entry in rd.flatten() {
+                let ep = entry.path();
+                if !ep.is_file() {
+                    continue;
+                }
+                let Some(fname) = ep.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if glob_pattern_matches(file_pat, fname) {
+                    local_matches.push(ep.display().to_string());
+                }
+            }
+            if !local_matches.is_empty() {
+                local_matches.sort();
+                matched_paths = local_matches;
+                break;
+            }
+        }
+
+        // Fallback to virtual `inline_files` when no real disk files matched.
+        if matched_paths.is_empty() && !inline_files.is_empty() {
+            let mut inline_prefixes: Vec<String> = Vec::new();
+            if let Some(dir_part) = parent_part {
+                let dp = dir_part.display().to_string();
+                let dp_trim = dp.trim_start_matches('/').trim_end_matches('/');
+                if let Some(role) = role_name {
+                    inline_prefixes.push(format!("roles/{role}/files/{dp_trim}"));
+                }
+                inline_prefixes.push(format!("files/{dp_trim}"));
+                inline_prefixes.push(dp_trim.to_string());
+            } else {
+                if let Some(role) = role_name {
+                    inline_prefixes.push(format!("roles/{role}/files"));
+                }
+                inline_prefixes.push("files".to_string());
+                inline_prefixes.push(String::new());
+            }
+
+            for prefix in inline_prefixes {
+                let mut local_matches: Vec<String> = Vec::new();
+                for key in inline_files.keys() {
+                    let norm_key = key.trim_start_matches('/');
+                    let rel_name = if prefix.is_empty() {
+                        if norm_key.contains('/') {
+                            None
+                        } else {
+                            Some(norm_key)
+                        }
+                    } else {
+                        norm_key
+                            .strip_prefix(&format!("{prefix}/"))
+                            .filter(|rest| !rest.contains('/'))
+                    };
+                    if let Some(fname) = rel_name {
+                        if glob_pattern_matches(file_pat, fname) {
+                            local_matches.push(key.clone());
+                        }
+                    }
+                }
+                if !local_matches.is_empty() {
+                    local_matches.sort();
+                    matched_paths = local_matches;
+                    break;
+                }
+            }
+        }
+
+        for p in matched_paths {
+            results.push(Value::String(p));
+        }
+    }
+    Ok(results)
+}
+
+/// Match a POSIX/Python filename glob (`*`, `?`, `[abc]`, `[!abc]`).
+/// Leading `.` in `text` is only matched if `pattern` explicitly starts with `.` (matching Python `glob`).
+fn glob_pattern_matches(pattern: &str, text: &str) -> bool {
+    if text.starts_with('.') && !pattern.starts_with('.') {
+        return false;
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    glob_match_slice(&p, &t)
+}
+
+fn glob_match_slice(pat: &[char], text: &[char]) -> bool {
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while let Some(&tc) = text.get(ti) {
+        if let Some(&pc) = pat.get(pi) {
+            if pc == '*' {
+                star_pi = Some(pi);
+                star_ti = ti;
+                pi += 1;
+                continue;
+            }
+            if pc == '?' {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            if pc == '[' {
+                if let Some((matched, next_pi)) = match_char_class(pat, pi, tc) {
+                    if matched {
+                        pi = next_pi;
+                        ti += 1;
+                        continue;
+                    }
+                }
+            }
+            if pc == tc {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+
+    while pat.get(pi) == Some(&'*') {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn match_char_class(pat: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    let negate = matches!(pat.get(i), Some('!') | Some('^'));
+    if negate {
+        i += 1;
+    }
+    let mut found = false;
+    let mut first = true;
+    while i < pat.len() {
+        let c = *pat.get(i)?;
+        if c == ']' && !first {
+            return Some((if negate { !found } else { found }, i + 1));
+        }
+        first = false;
+        if pat.get(i + 1) == Some(&'-') {
+            if let Some(&end_c) = pat.get(i + 2) {
+                if end_c != ']' {
+                    if ch >= c && ch <= end_c {
+                        found = true;
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if c == ch {
+            found = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Expand `with_sequence` terms (single string or list of sequence expressions).
+fn expand_with_sequence(val: Value) -> Result<Vec<Value>, AnsibleError> {
+    let terms: Vec<String> = match val {
+        Value::Null => Vec::new(),
+        Value::String(s) => vec![s],
+        Value::Number(n) => vec![n.to_string()],
+        Value::Array(arr) => arr.iter().map(value_to_string).collect(),
+        other => {
+            return Err(AnsibleError::Playbook(format!(
+                "with_sequence expects string or list of sequence expressions, got {other}"
+            )));
+        }
+    };
+    let mut out = Vec::new();
+    for term in terms {
+        for item in expand_sequence_spec(&term)? {
+            out.push(Value::String(item));
+        }
+    }
+    Ok(out)
+}
+
+/// Expand a single Ansible `with_sequence` expression into formatted string items.
+///
+/// Supports both shortcut form (`[start-]end[/stride][:format]`, e.g. `4:host%02d`, `2-10/2`)
+/// and key=value form (`start=1 end=5 stride=2 format=node-%02d`, `count=4`),
+/// including decimal, `0x` hexadecimal, leading-`0` octal, and negative strides.
+pub fn expand_sequence_spec(spec: &str) -> Result<Vec<String>, AnsibleError> {
+    const MAX_SEQUENCE_LEN: usize = 100_000;
+    let trimmed = spec.trim();
+
+    let mut start: i64 = 1;
+    let mut end: Option<i64> = None;
+    let mut count: Option<i64> = None;
+    let mut stride: i64 = 1;
+    let mut format = "%d".to_string();
+
+    if let Some((s_opt, e_val, st_opt, fmt_opt)) = parse_sequence_shortcut(trimmed) {
+        if let Some(sv) = s_opt {
+            start = sv;
+        }
+        end = Some(e_val);
+        if let Some(stv) = st_opt {
+            stride = stv;
+        }
+        if let Some(fv) = fmt_opt {
+            format = fv;
+        }
+    } else {
+        for tok in split_tokens(trimmed) {
+            let Some((raw_k, raw_v)) = tok.split_once('=') else {
+                return Err(AnsibleError::Playbook(format!(
+                    "unrecognized argument to with_sequence: '{tok}'"
+                )));
+            };
+            let k = raw_k.trim();
+            let v = raw_v.trim().trim_matches('\'').trim_matches('"');
+            match k {
+                "start" => start = parse_sequence_int(v, "start")?,
+                "end" => end = Some(parse_sequence_int(v, "end")?),
+                "count" => count = Some(parse_sequence_int(v, "count")?),
+                "stride" => stride = parse_sequence_int(v, "stride")?,
+                "format" => format = v.to_string(),
+                other => {
+                    return Err(AnsibleError::Playbook(format!(
+                        "unrecognized arguments to with_sequence: ['{other}']"
+                    )));
+                }
+            }
+        }
+    }
+
+    if count.is_none() && end.is_none() {
+        return Err(AnsibleError::Playbook(
+            "must specify count or end in with_sequence".to_string(),
+        ));
+    }
+    if count.is_some() && end.is_some() {
+        return Err(AnsibleError::Playbook(
+            "can't specify both count and end in with_sequence".to_string(),
+        ));
+    }
+
+    if stride == 0 {
+        return Ok(Vec::new());
+    }
+
+    let resolved_end = if let Some(cnt) = count {
+        if cnt == 0 {
+            return Ok(Vec::new());
+        }
+        if cnt < 0 {
+            return Err(AnsibleError::Playbook(format!(
+                "count must be non-negative in with_sequence, got {cnt}"
+            )));
+        }
+        start
+            .checked_add(
+                (cnt - 1)
+                    .checked_mul(stride)
+                    .ok_or_else(|| AnsibleError::Playbook("with_sequence overflow".to_string()))?,
+            )
+            .ok_or_else(|| AnsibleError::Playbook("with_sequence overflow".to_string()))?
+    } else {
+        end.ok_or_else(|| {
+            AnsibleError::Playbook("must specify count or end in with_sequence".to_string())
+        })?
+    };
+
+    if stride > 0 && resolved_end < start {
+        return Err(AnsibleError::Playbook(
+            "to count backwards make stride negative".to_string(),
+        ));
+    }
+    if stride < 0 && resolved_end > start {
+        return Err(AnsibleError::Playbook(
+            "to count forward don't make stride negative".to_string(),
+        ));
+    }
+
+    // Validate format string once before generating items.
+    let _ = format_printf_int(&format, start)?;
+
+    let mut out = Vec::new();
+    let mut cur = start;
+    loop {
+        if (stride > 0 && cur > resolved_end) || (stride < 0 && cur < resolved_end) {
+            break;
+        }
+        if out.len() >= MAX_SEQUENCE_LEN {
+            return Err(AnsibleError::Playbook(format!(
+                "with_sequence exceeded maximum length of {MAX_SEQUENCE_LEN} items"
+            )));
+        }
+        out.push(format_printf_int(&format, cur)?);
+        let Some(next) = cur.checked_add(stride) else {
+            break;
+        };
+        cur = next;
+    }
+    Ok(out)
+}
+
+fn parse_sequence_int(raw: &str, field: &str) -> Result<i64, AnsibleError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(AnsibleError::Playbook(format!(
+            "with_sequence '{field}' integer cannot be empty"
+        )));
+    }
+    let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+    let parsed = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16)
+    } else if body.len() > 1
+        && body.starts_with('0')
+        && body.chars().all(|c| ('0'..='7').contains(&c))
+    {
+        i64::from_str_radix(body, 8)
+    } else {
+        body.parse::<i64>()
+    }
+    .map_err(|e| {
+        AnsibleError::Playbook(format!(
+            "with_sequence invalid integer '{raw}' for '{field}': {e}"
+        ))
+    })?;
+    Ok(if neg { -parsed } else { parsed })
+}
+
+type SequenceShortcut = (Option<i64>, i64, Option<i64>, Option<String>);
+
+fn parse_sequence_shortcut(term: &str) -> Option<SequenceShortcut> {
+    if term.is_empty() || term.contains('=') || term.contains(' ') {
+        return None;
+    }
+    // Split optional `:format` suffix first (first colon).
+    let (num_part, fmt_opt) = match term.split_once(':') {
+        Some((lhs, rhs)) if !rhs.is_empty() => (lhs, Some(rhs.to_string())),
+        Some(_) => return None,
+        None => (term, None),
+    };
+    // Split optional `/stride` suffix.
+    let (range_part, stride_opt) = match num_part.split_once('/') {
+        Some((lhs, rhs)) => {
+            let st = parse_sequence_int(rhs, "stride").ok()?;
+            (lhs, Some(st))
+        }
+        None => (num_part, None),
+    };
+    // Split optional `start-end`.
+    let (start_opt, end_val) = match range_part.split_once('-') {
+        Some((lhs, rhs)) => {
+            let s = parse_sequence_int(lhs, "start").ok()?;
+            let e = parse_sequence_int(rhs, "end").ok()?;
+            (Some(s), e)
+        }
+        None => {
+            let e = parse_sequence_int(range_part, "end").ok()?;
+            (None, e)
+        }
+    };
+    Some((start_opt, end_val, stride_opt, fmt_opt))
+}
+
+/// Format an integer with a single printf-style format specifier (`%d`, `%02d`, `%02x`, `%X`, `%o`, `%s`).
+fn format_printf_int(fmt: &str, val: i64) -> Result<String, AnsibleError> {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::with_capacity(fmt.len() + 8);
+    let mut i = 0usize;
+    let mut spec_count = 0usize;
+
+    while let Some(&ch) = chars.get(i) {
+        if ch != '%' {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if chars.get(i + 1) == Some(&'%') {
+            out.push('%');
+            i += 2;
+            continue;
+        }
+        spec_count += 1;
+        if spec_count > 1 {
+            return Err(AnsibleError::Playbook(format!(
+                "bad formatting string: {fmt}"
+            )));
+        }
+        i += 1;
+        let mut left_align = false;
+        let mut plus_sign = false;
+        let mut space_sign = false;
+        let mut zero_pad = false;
+        let mut alt_form = false;
+        while let Some(&flag) = chars.get(i) {
+            match flag {
+                '-' => left_align = true,
+                '+' => plus_sign = true,
+                ' ' => space_sign = true,
+                '0' => zero_pad = true,
+                '#' => alt_form = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        let mut width: usize = 0;
+        while let Some(&d) = chars.get(i) {
+            if let Some(dig) = d.to_digit(10) {
+                width = width.saturating_mul(10).saturating_add(dig as usize);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        // Skip optional precision `.N`
+        if chars.get(i) == Some(&'.') {
+            i += 1;
+            while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+            }
+        }
+        let Some(&conv) = chars.get(i) else {
+            return Err(AnsibleError::Playbook(format!(
+                "bad formatting string: {fmt}"
+            )));
+        };
+        i += 1;
+
+        let negative = val < 0;
+        let abs_val: u128 = val.unsigned_abs() as u128;
+        let (prefix, digits) = match conv {
+            'd' | 'i' | 'u' | 's' => {
+                let sign = if negative {
+                    "-"
+                } else if plus_sign {
+                    "+"
+                } else if space_sign {
+                    " "
+                } else {
+                    ""
+                };
+                (sign.to_string(), format!("{abs_val}"))
+            }
+            'x' => {
+                let mut p = if negative {
+                    "-".to_string()
+                } else if plus_sign {
+                    "+".to_string()
+                } else {
+                    String::new()
+                };
+                if alt_form && val != 0 {
+                    p.push_str("0x");
+                }
+                (p, format!("{abs_val:x}"))
+            }
+            'X' => {
+                let mut p = if negative {
+                    "-".to_string()
+                } else if plus_sign {
+                    "+".to_string()
+                } else {
+                    String::new()
+                };
+                if alt_form && val != 0 {
+                    p.push_str("0X");
+                }
+                (p, format!("{abs_val:X}"))
+            }
+            'o' => {
+                let mut p = if negative {
+                    "-".to_string()
+                } else if plus_sign {
+                    "+".to_string()
+                } else {
+                    String::new()
+                };
+                if alt_form && val != 0 {
+                    p.push_str("0o");
+                }
+                (p, format!("{abs_val:o}"))
+            }
+            _ => {
+                return Err(AnsibleError::Playbook(format!(
+                    "bad formatting string: {fmt}"
+                )));
+            }
+        };
+
+        let raw_len = prefix.len() + digits.len();
+        if width > raw_len {
+            let pad_len = width - raw_len;
+            if left_align {
+                out.push_str(&prefix);
+                out.push_str(&digits);
+                for _ in 0..pad_len {
+                    out.push(' ');
+                }
+            } else if zero_pad {
+                out.push_str(&prefix);
+                for _ in 0..pad_len {
+                    out.push('0');
+                }
+                out.push_str(&digits);
+            } else {
+                for _ in 0..pad_len {
+                    out.push(' ');
+                }
+                out.push_str(&prefix);
+                out.push_str(&digits);
+            }
+        } else {
+            out.push_str(&prefix);
+            out.push_str(&digits);
+        }
+    }
+
+    if spec_count != 1 {
+        return Err(AnsibleError::Playbook(format!(
+            "bad formatting string: {fmt}"
+        )));
+    }
+    Ok(out)
 }

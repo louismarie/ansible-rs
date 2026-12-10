@@ -1,0 +1,12 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["etc"],
+  "playbook": "- name: Verify with_sequence hex format, octal format, zero-count, and negative countdown\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Hex formatted sequence with stride=2\n      ansible.builtin.debug:\n        msg: \"{{ item }}\"\n      with_sequence: start=10 end=16 stride=2 format=0x%02x\n      register: hex_seq\n    - name: Octal formatted sequence with count=3\n      ansible.builtin.debug:\n        msg: \"{{ item }}\"\n      with_sequence: start=8 count=3 format=%03o\n      register: oct_seq\n    - name: Zero count produces empty skipped loop\n      ansible.builtin.debug:\n        msg: \"{{ item }}\"\n      with_sequence: count=0\n      register: zero_seq\n    - name: Negative countdown\n      ansible.builtin.debug:\n        msg: \"{{ item }}\"\n      with_sequence: start=5 end=1 stride=-2 format=t-%d\n      register: neg_seq\n    - name: Assert hex, octal, empty, and countdown sequences\n      ansible.builtin.assert:\n        that:\n          - hex_seq.results | map(attribute='item') | list == ['0x0a', '0x0c', '0x0e', '0x10']\n          - oct_seq.results | map(attribute='item') | list == ['010', '011', '012']\n          - zero_seq.results | length == 0\n          - neg_seq.results | map(attribute='item') | list == ['t-5', 't-3', 't-1']\n        quiet: true\n    - name: Write marker\n      ansible.builtin.copy:\n        content: \"hex={{ hex_seq.results | length }} oct={{ oct_seq.results | length }} neg={{ neg_seq.results | length }}\\n\"\n        dest: /etc/seq_edge.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 1, "failed": 0, "skipped": 1 }
+  },
+  "expected_files": {
+    "etc/seq_edge.txt": { "exists": true, "content": "hex=4 oct=3 neg=3\n" }
+  },
+  "verify_idempotent": true
+}

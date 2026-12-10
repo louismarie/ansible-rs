@@ -1,0 +1,10 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "playbook": "- name: Live Docker OpenSSH hardening stack with sysctl, authorized_key, known_hosts, and setup\n  hosts: targets\n  gather_facts: true\n  vars:\n    sysctl_params:\n      net.core.somaxconn: \"4096\"\n      net.ipv4.ip_forward: \"1\"\n      vm.swappiness: \"10\"\n  tasks:\n    - name: Ensure remote hardening dir\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}\"\n        state: directory\n        mode: \"0755\"\n    - name: Persist kernel hardening parameters via sysctl over SSH\n      ansible.posix.sysctl:\n        name: \"{{ item.key }}\"\n        value: \"{{ item.value }}\"\n        sysctl_file: \"{{ ssh_root }}/99-hardening.conf\"\n        reload: false\n        state: present\n      with_dict: \"{{ sysctl_params }}\"\n    - name: Configure deploy authorized_key over SSH\n      ansible.posix.authorized_key:\n        user: deploy\n        path: \"{{ ssh_root }}/.ssh/authorized_keys\"\n        key: \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ops@hardened\"\n        state: present\n    - name: Pin build host in known_hosts over SSH\n      ansible.builtin.known_hosts:\n        path: \"{{ ssh_root }}/known_hosts\"\n        name: build.internal\n        key: \"build.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\"\n        state: present\n    - name: Slurp remote sysctl hardening file\n      ansible.builtin.slurp:\n        src: \"{{ ssh_root }}/99-hardening.conf\"\n      register: sysctl_slurp\n    - name: Assert remote facts and sysctl content\n      ansible.builtin.assert:\n        that:\n          - ansible_facts.os_family is defined\n          - \"'net.core.somaxconn=4096' in (sysctl_slurp.content | b64decode)\"\n          - \"'vm.swappiness=10' in (sysctl_slurp.content | b64decode)\"\n        quiet: true\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/99-hardening.conf",
+    "/srv/app/.ssh/authorized_keys",
+    "/srv/app/known_hosts"
+  ]
+}

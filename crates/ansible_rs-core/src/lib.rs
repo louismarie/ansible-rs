@@ -8,8 +8,10 @@ pub mod error;
 pub mod facts;
 pub mod galaxy;
 pub mod inventory;
+pub mod junit;
 pub mod lint;
 pub mod modules;
+pub mod plan;
 pub mod playbook;
 pub mod runner;
 pub mod ssh;
@@ -34,23 +36,26 @@ pub use inventory::{
     parse_yaml_inventory, parse_yaml_inventory_with_keyring, parse_yaml_inventory_with_vault,
     Inventory, ResolvedInventory,
 };
+pub use junit::{escape_xml, render_junit_xml, write_junit_xml};
 pub use lint::{lint_playbook_file, lint_playbook_str, LintFinding, LintReport, LintSeverity};
 pub use modules::{compute_unified_diff, sha256_hex, validate_archive_entry_path, ModuleOutput};
+pub use plan::{plan_playbook, ExecutionPlan, PlannedPlay, PlannedRole, PlannedTask};
 pub use playbook::{
     compute_serial_batches, parse_playbook, parse_playbook_file, parse_playbook_file_with_keyring,
     parse_playbook_file_with_vault, parse_playbook_with_keyring, parse_playbook_with_vault,
     parse_role_meta_yaml_with_keyring, parse_role_meta_yaml_with_vault,
     parse_tasks_yaml_with_keyring, parse_tasks_yaml_with_vault, parse_vars_yaml_with_keyring,
-    parse_vars_yaml_with_vault, LoopControl, Play, Playbook, RoleMeta, RoleRef, SerialSpec,
-    TaskAction, TaskSpec,
+    parse_vars_yaml_with_vault, LoopControl, LoopKind, Play, Playbook, RoleMeta, RoleRef,
+    SerialSpec, TaskAction, TaskSpec,
 };
 pub use runner::{
-    parse_adhoc_args, run_adhoc, run_playbook, should_run_tags, AdhocHostResult, AdhocReport,
-    HostRecap, LoopItemRecord, PlaybookReport, RunOptions, TaskRecord, TaskStatus,
+    expand_sequence_spec, parse_adhoc_args, run_adhoc, run_playbook, should_run_tags,
+    AdhocHostResult, AdhocReport, HostRecap, LoopItemRecord, PlaybookReport, RunOptions,
+    TaskRecord, TaskStatus,
 };
 pub use ssh::{
     shell_escape, CommandResult, LocalTransport, MockSshTransport, RemoteDirEntry, RemoteStat,
-    SshConfig, SshTransport, Transport,
+    SshConfig, SshControlPool, SshTransport, Transport,
 };
 pub use template::{LookupContext, LookupGuard, TemplateEngine};
 pub use value::{is_jinja_truthy, parse_extra_var, parse_ini_value, to_ansible_bool};

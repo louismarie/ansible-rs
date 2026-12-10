@@ -1,0 +1,17 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "playbook": "- name: Live Docker OpenSSH ControlMaster multi-task play with all with_* loops\n  hosts: targets\n  gather_facts: false\n  vars:\n    svc_map:\n      api: 8080\n      worker: 8090\n    nested_tags:\n      - [blue, green]\n      - canary\n    names_list: [n1, n2]\n    roles_list: [primary, replica]\n  tasks:\n    - name: Create remote loop directories\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}/{{ item }}\"\n        state: directory\n        mode: \"0755\"\n      with_items: \"{{ nested_tags }}\"\n    - name: Create sequence node configs over multiplexed SSH\n      ansible.builtin.copy:\n        content: \"seq={{ item }}\\n\"\n        dest: \"{{ ssh_root }}/{{ item }}.conf\"\n        mode: \"0644\"\n      with_sequence: start=1 end=5 stride=2 format=node-%02d\n    - name: Create service files via with_dict over SSH\n      ansible.builtin.copy:\n        content: \"svc={{ item.key }} port={{ item.value }}\\n\"\n        dest: \"{{ ssh_root }}/svc_{{ item.key }}.conf\"\n        mode: \"0644\"\n      with_dict: \"{{ svc_map }}\"\n    - name: Create paired files via with_together over SSH\n      ansible.builtin.copy:\n        content: \"name={{ item.0 }} role={{ item.1 }}\\n\"\n        dest: \"{{ ssh_root }}/pair_{{ item.0 }}.txt\"\n        mode: \"0644\"\n      with_together:\n        - \"{{ names_list }}\"\n        - \"{{ roles_list }}\"\n    - name: Create indexed file via with_indexed_items over SSH\n      ansible.builtin.copy:\n        content: \"idx={{ item.0 }} tag={{ item.1 }}\\n\"\n        dest: \"{{ ssh_root }}/idx_{{ item.0 }}.txt\"\n        mode: \"0644\"\n      with_indexed_items: \"{{ nested_tags }}\"\n    - name: Stat remote node-03.conf\n      ansible.builtin.stat:\n        path: \"{{ ssh_root }}/node-03.conf\"\n      register: st_node3\n    - name: Assert remote SSH loop artifacts\n      ansible.builtin.assert:\n        that:\n          - st_node3.stat.exists\n          - st_node3.stat.isreg\n        quiet: true\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/node-01.conf",
+    "/srv/app/node-03.conf",
+    "/srv/app/node-05.conf",
+    "/srv/app/svc_api.conf",
+    "/srv/app/svc_worker.conf",
+    "/srv/app/pair_n1.txt",
+    "/srv/app/pair_n2.txt",
+    "/srv/app/idx_0.txt",
+    "/srv/app/idx_1.txt",
+    "/srv/app/idx_2.txt"
+  ]
+}

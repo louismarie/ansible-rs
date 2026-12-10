@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/ssh_excl/authorized_keys": "# stale header\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStaleKey11111111111111111111111111111111111 stale@old\n"
+  },
+  "playbook": "- name: Manage authorized_key with exclusive=true purging stale keys\n  hosts: localhost\n  gather_facts: false\n  vars:\n    target_user: \"{{ lookup('env', 'USER') | default('root', true) }}\"\n    multi_keys: |\n      ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl deploy1@example\n      ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF deploy2@example\n  tasks:\n    - name: Enforce exact authorized_keys set with exclusive=true\n      ansible.posix.authorized_key:\n        user: \"{{ target_user }}\"\n        path: /etc/ssh_excl/authorized_keys\n        key: \"{{ multi_keys }}\"\n        key_options: 'no-agent-forwarding,no-X11-forwarding'\n        exclusive: true\n        state: present\n",
+  "expected_recap": {
+    "localhost": { "ok": 1, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/ssh_excl/authorized_keys": {
+      "exists": true,
+      "mode": "0600",
+      "contains": [
+        "no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl deploy1@example",
+        "no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF deploy2@example"
+      ]
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

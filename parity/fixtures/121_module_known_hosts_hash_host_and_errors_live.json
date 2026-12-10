@@ -1,0 +1,14 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["etc/ssh"],
+  "playbook": "- name: Verify known_hosts hash_host HMAC-SHA1 hashing, idempotency, and mismatch error handling\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Add hashed host key\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/hashed_known_hosts\n        name: hashed.example.com\n        key: \"hashed.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n        hash_host: true\n        state: present\n      register: h1\n    - name: Re-apply same hashed host key (must be idempotent changed=false)\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/hashed_known_hosts\n        name: hashed.example.com\n        key: \"hashed.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n        hash_host: true\n        state: present\n      register: h2\n    - name: Remove hashed host cleanly\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/hashed_known_hosts\n        name: hashed.example.com\n        state: absent\n      register: h3\n    - name: Clean ssh-keygen ephemeral backup file\n      ansible.builtin.file:\n        path: /etc/ssh/hashed_known_hosts.old\n        state: absent\n    - name: Re-add plain host key for deterministic final file\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/hashed_known_hosts\n        name: verified.example.com\n        key: \"verified.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n        state: present\n    - name: Rescue mismatched host/key error\n      block:\n        - name: Trigger host mismatch error\n          ansible.builtin.known_hosts:\n            path: /etc/ssh/hashed_known_hosts\n            name: wrong.example.com\n            key: \"other.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n      rescue:\n        - name: Record mismatch caught\n          ansible.builtin.set_fact:\n            mismatch_caught: true\n    - name: Assert hash_host lifecycle invariants\n      ansible.builtin.assert:\n        that:\n          - h1.changed\n          - not h2.changed\n          - h3.changed\n          - mismatch_caught\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 7, "changed": 4, "failed": 0, "rescued": 1 }
+  },
+  "expected_files": {
+    "etc/ssh/hashed_known_hosts": {
+      "exists": true,
+      "content": "verified.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
+    }
+  }
+}

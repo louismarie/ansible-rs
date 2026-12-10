@@ -1,0 +1,19 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "inline_files": {
+    "tasks/emit_item.yml": "- name: Emit included item file\n  ansible.builtin.copy:\n    content: \"inc={{ outer_val }}\\n\"\n    dest: \"/etc/combined/inc_{{ outer_val }}.txt\"\n    mode: \"0644\"\n"
+  },
+  "playbook": "- name: Combined with_* loops, loop_control, and include_tasks\n  hosts: localhost\n  gather_facts: false\n  vars:\n    nested_inc:\n      - [one, two]\n      - three\n  tasks:\n    - name: Ensure combined dir\n      ansible.builtin.file:\n        path: /etc/combined\n        state: directory\n        mode: \"0755\"\n    - name: Include tasks with with_items and custom loop_var\n      ansible.builtin.include_tasks: tasks/emit_item.yml\n      with_items: \"{{ nested_inc }}\"\n      loop_control:\n        loop_var: outer_val\n    - name: Write sequence files with index_var and label\n      ansible.builtin.copy:\n        content: \"i={{ seq_i }} v={{ seq_v }}\\n\"\n        dest: \"/etc/combined/{{ seq_v }}.txt\"\n        mode: \"0644\"\n      with_sequence: start=10 end=12 format=s%d\n      loop_control:\n        loop_var: seq_v\n        index_var: seq_i\n        label: \"{{ seq_v }}\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 5, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/combined/inc_one.txt": { "exists": true, "content": "inc=one\n" },
+    "etc/combined/inc_two.txt": { "exists": true, "content": "inc=two\n" },
+    "etc/combined/inc_three.txt": { "exists": true, "content": "inc=three\n" },
+    "etc/combined/s10.txt": { "exists": true, "content": "i=0 v=s10\n" },
+    "etc/combined/s11.txt": { "exists": true, "content": "i=1 v=s11\n" },
+    "etc/combined/s12.txt": { "exists": true, "content": "i=2 v=s12\n" }
+  },
+  "verify_idempotent": true
+}
