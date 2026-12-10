@@ -1,0 +1,47 @@
+{
+  "inventory": "[web]\nweb1\nweb2\n[staging]\nweb2\n[db]\ndb1\ndb2\n[prod]\nweb1\ndb1\n",
+  "adhoc_checks": [
+    {
+      "pattern": "all",
+      "module": "ping",
+      "expected_hosts": ["db1", "db2", "web1", "web2"],
+      "expect_succeeded": true,
+      "expected_status": "ok",
+      "expected_stdout_contains": ["pong"],
+      "expected_data_keys": ["ping"]
+    },
+    {
+      "pattern": "web:!staging",
+      "module": "ping",
+      "args": "data=hello_prod",
+      "expected_hosts": ["web1"],
+      "expect_succeeded": true,
+      "expected_status": "ok",
+      "expected_stdout_contains": ["hello_prod"],
+      "expected_data_keys": ["ping"]
+    },
+    {
+      "pattern": "db:&prod",
+      "module": "ping",
+      "expected_hosts": ["db1"],
+      "expect_succeeded": true,
+      "expected_status": "ok",
+      "expected_stdout_contains": ["pong"]
+    },
+    {
+      "pattern": "web1,db2",
+      "module": "ping",
+      "expected_hosts": ["db2", "web1"],
+      "expect_succeeded": true,
+      "expected_status": "ok"
+    },
+    {
+      "pattern": "web1",
+      "module": "ping",
+      "args": "data=crash",
+      "expected_hosts": ["web1"],
+      "expect_succeeded": false,
+      "expected_status": "failed"
+    }
+  ]
+}

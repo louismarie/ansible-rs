@@ -1,0 +1,16 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "inline_files": {
+    "roles/alpha/meta/main.yml": "dependencies:\n  - role: beta\n",
+    "roles/alpha/tasks/main.yml": "- debug: { msg: alpha }\n",
+    "roles/beta/meta/main.yml": "dependencies:\n  - role: gamma\n",
+    "roles/beta/tasks/main.yml": "- debug: { msg: beta }\n",
+    "roles/gamma/meta/main.yml": "dependencies:\n  - role: alpha\n",
+    "roles/gamma/tasks/main.yml": "- debug: { msg: gamma }\n"
+  },
+  "playbook": "- name: Reject circular 3-node role dependency cycle\n  hosts: localhost\n  gather_facts: false\n  roles:\n    - alpha\n",
+  "expect_playbook_error": true,
+  "expected_error_contains": "circular role dependency",
+  "skip_live_oracle_recap": true,
+  "skip_live_oracle_fs": true
+}

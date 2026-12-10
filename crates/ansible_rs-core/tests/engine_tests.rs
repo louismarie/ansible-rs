@@ -2877,3 +2877,506 @@ fn lint_playbook_detects_all_rules_and_accepts_clean_playbook() {
     assert_eq!(clean_report.error_count, 0);
     assert_eq!(clean_report.warning_count, 0);
 }
+
+// =========================================================================
+// Pass 6: Ad-Hoc CLI/Core, Setup & Local Facts, Patch/Raw/Ini/Assert, Role DAG & Galaxy
+// =========================================================================
+
+#[test]
+fn adhoc_host_pattern_algebra_and_core_modules() {
+    let tmp = TempDir::new().expect("tmp");
+    let inv = parse_ini_inventory_full(
+        "[web]\nweb1\nweb2\n[staging]\nweb2\n[db]\ndb1\ndb2\n[prod]\nweb1\ndb1\n",
+    )
+    .expect("inv");
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        allow_commands: true,
+        diff_mode: true,
+        ..Default::default()
+    };
+
+    // 1. Exclusion pattern: web:!staging -> [web1]
+    let ping_rep =
+        ansible_rs_core::run_adhoc(&inv, "web:!staging", "ping", None, &opts).expect("adhoc ping");
+    assert!(ping_rep.succeeded);
+    assert_eq!(ping_rep.matched_hosts, vec!["web1".to_string()]);
+    assert_eq!(ping_rep.hosts["web1"].data["ping"], json!("pong"));
+    assert!(!ping_rep.hosts["web1"].changed);
+
+    // 2. Intersection pattern: db:&prod -> [db1] with custom ping data
+    let ping_custom =
+        ansible_rs_core::run_adhoc(&inv, "db:&prod", "ping", Some("data=hello"), &opts)
+            .expect("adhoc ping custom");
+    assert!(ping_custom.succeeded);
+    assert_eq!(ping_custom.matched_hosts, vec!["db1".to_string()]);
+    assert_eq!(ping_custom.hosts["db1"].data["ping"], json!("hello"));
+
+    // 3. Explicit comma host list: web1,db2 with raw module
+    let raw_rep =
+        ansible_rs_core::run_adhoc(&inv, "web1,db2", "raw", Some("echo raw_adhoc_ok"), &opts)
+            .expect("adhoc raw");
+    assert!(raw_rep.succeeded);
+    assert_eq!(
+        raw_rep.matched_hosts,
+        vec!["db2".to_string(), "web1".to_string()]
+    );
+    assert!(raw_rep.hosts["web1"].changed);
+    assert_eq!(raw_rep.hosts["web1"].data["rc"], json!(0));
+    assert!(raw_rep.hosts["web1"].data["stdout"]
+        .as_str()
+        .unwrap_or("")
+        .contains("raw_adhoc_ok"));
+
+    // 4. copy + stat + file --check --diff via ad-hoc
+    let copy_rep = ansible_rs_core::run_adhoc(
+        &inv,
+        "web1",
+        "copy",
+        Some("content='hello adhoc' dest=/out/msg.txt mode=0644"),
+        &opts,
+    )
+    .expect("adhoc copy");
+    assert!(copy_rep.succeeded);
+    assert!(copy_rep.hosts["web1"].changed);
+    assert!(copy_rep.hosts["web1"]
+        .diff
+        .as_deref()
+        .unwrap_or("")
+        .contains("+hello adhoc"));
+
+    let stat_rep =
+        ansible_rs_core::run_adhoc(&inv, "web1", "stat", Some("path=/out/msg.txt"), &opts)
+            .expect("adhoc stat");
+    assert!(stat_rep.succeeded);
+    assert_eq!(stat_rep.hosts["web1"].data["stat"]["exists"], json!(true));
+
+    // 5. ping data=crash fails cleanly
+    let crash_rep =
+        ansible_rs_core::run_adhoc(&inv, "web1", "ping", Some("data=crash"), &opts).expect("crash");
+    assert!(!crash_rep.succeeded);
+    assert!(crash_rep.hosts["web1"].failed);
+}
+
+#[test]
+fn setup_facts_custom_local_facts_json_ini_filter_and_remote_mock() {
+    let tmp = TempDir::new().expect("tmp");
+    let facts_dir = tmp.path().join("etc/ansible/facts.d");
+    fs::create_dir_all(&facts_dir).expect("mkdir");
+    fs::write(
+        facts_dir.join("service.fact"),
+        r#"{"name": "payments", "replicas": 3, "tls": true}"#,
+    )
+    .expect("write json fact");
+    fs::write(
+        facts_dir.join("deploy.fact"),
+        "[cluster]\nregion = eu-west-1\ntier = gold\n",
+    )
+    .expect("write ini fact");
+
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Gather facts with custom local facts and wildcard filter
+  hosts: localhost
+  gather_facts: true
+  tasks:
+    - name: Run filtered setup
+      ansible.builtin.setup:
+        fact_path: /etc/ansible/facts.d
+        filter:
+          - "ansible_local"
+          - "ansible_kernel"
+          - "ansible_pkg_mgr"
+          - "ansible_user_id"
+      register: setup_out
+    - name: Assert core and local facts
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.kernel is defined
+          - ansible_facts.pkg_mgr is defined
+          - ansible_facts.user_id is defined
+          - ansible_facts.os_family is defined
+          - ansible_facts.ansible_local.service.name == 'payments'
+          - ansible_facts.ansible_local.service.replicas == 3
+          - ansible_local.deploy.cluster.region == 'eu-west-1'
+          - setup_out.ansible_facts.ansible_kernel is defined
+          - setup_out.ansible_facts.ansible_local.service.tls == true
+          - setup_out.ansible_facts.ansible_os_family is not defined
+        quiet: true
+        success_msg: "facts verified"
+      register: assert_out
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        allow_commands: true,
+        ..Default::default()
+    };
+    let rep = run_playbook(&inv, &pb, &opts).expect("run");
+    assert!(rep.succeeded(), "report: {rep:?}");
+    // quiet: true hides TaskRecord.msg while preserving registered msg
+    let assert_rec = rep
+        .tasks
+        .iter()
+        .find(|t| t.task == "Assert core and local facts")
+        .expect("assert rec");
+    assert!(assert_rec.msg.is_none());
+    assert_eq!(
+        rep.host_facts["localhost"]["assert_out"]["msg"],
+        json!("facts verified")
+    );
+
+    // Remote fact gathering over MockSshTransport with .fact files in mock FS
+    let mock = std::sync::Arc::new(ansible_rs_core::MockSshTransport::new());
+    use ansible_rs_core::Transport;
+    mock.write_file(
+        std::path::Path::new("/etc/ansible/facts.d/node.fact"),
+        br#"{"rack":"r42"}"#,
+        Some(0o644),
+        false,
+        None,
+    )
+    .expect("mock write");
+    let remote_facts = ansible_rs_core::gather_remote_facts(
+        mock.as_ref(),
+        "ssh01",
+        Some("/etc/ansible/facts.d"),
+        false,
+        None,
+    )
+    .expect("remote facts");
+    assert_eq!(remote_facts["ansible_local"]["node"]["rack"], json!("r42"));
+    assert!(remote_facts.contains_key("kernel"));
+    assert!(remote_facts.contains_key("pkg_mgr"));
+    assert!(remote_facts.contains_key("user_id"));
+}
+
+#[test]
+fn patch_module_unified_diff_strip_remote_src_reverse_and_idempotency() {
+    let tmp = TempDir::new().expect("tmp");
+    fs::create_dir_all(tmp.path().join("etc")).expect("mkdir");
+    let orig = "line1\nport = 8000\nworkers = 2\nline4\n";
+    let patched = "line1\nport = 9090\nworkers = 8\nline4\n";
+    fs::write(tmp.path().join("etc/app.conf"), orig).expect("write");
+
+    let diff_text = "--- a/etc/app.conf\n+++ b/etc/app.conf\n@@ -1,4 +1,4 @@\n line1\n-port = 8000\n-workers = 2\n+port = 9090\n+workers = 8\n line4\n".to_string();
+
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let mut inline = BTreeMap::new();
+    inline.insert("files/update.patch".to_string(), diff_text);
+
+    // 1. Apply with basedir + strip: 1 + backup: true
+    let pb = parse_playbook(
+        r#"
+- name: Patch test
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Apply unified diff
+      ansible.builtin.patch:
+        src: update.patch
+        basedir: /
+        strip: 1
+        backup: true
+      register: p_res
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        diff_mode: true,
+        inline_files: inline.clone(),
+        ..Default::default()
+    };
+
+    // Check mode leaves file untouched
+    let mut check_opts = opts.clone();
+    check_opts.check_mode = true;
+    let check_rep = run_playbook(&inv, &pb, &check_opts).expect("check");
+    assert!(check_rep.succeeded());
+    assert_eq!(check_rep.total_changed(), 1);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("etc/app.conf")).expect("r"),
+        orig
+    );
+
+    // Real apply
+    let rep1 = run_playbook(&inv, &pb, &opts).expect("apply 1");
+    assert!(rep1.succeeded(), "rep1: {rep1:?}");
+    assert_eq!(rep1.total_changed(), 1);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("etc/app.conf")).expect("r"),
+        patched
+    );
+    assert!(rep1.host_facts["localhost"]["p_res"]["backup_file"].is_string());
+
+    // Idempotent second apply -> changed == 0!
+    let rep2 = run_playbook(&inv, &pb, &opts).expect("apply 2");
+    assert!(rep2.succeeded(), "rep2: {rep2:?}");
+    assert_eq!(rep2.total_changed(), 0);
+
+    // Reverse patch (state: absent) restores exact original!
+    let pb_rev = parse_playbook(
+        r#"
+- name: Reverse patch
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Revert patch
+      ansible.builtin.patch:
+        src: update.patch
+        dest: /etc/app.conf
+        state: absent
+"#,
+    )
+    .expect("pb rev");
+    let rep_rev1 = run_playbook(&inv, &pb_rev, &opts).expect("rev 1");
+    assert!(rep_rev1.succeeded());
+    assert_eq!(rep_rev1.total_changed(), 1);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("etc/app.conf")).expect("r"),
+        orig
+    );
+    // Second reverse is idempotent (changed == 0)!
+    let rep_rev2 = run_playbook(&inv, &pb_rev, &opts).expect("rev 2");
+    assert!(rep_rev2.succeeded());
+    assert_eq!(rep_rev2.total_changed(), 0);
+
+    // Path traversal rejection (`../escape.txt`)
+    let mut bad_inline = BTreeMap::new();
+    bad_inline.insert(
+        "files/evil.patch".to_string(),
+        "--- a/../escape.txt\n+++ b/../escape.txt\n@@ -0,0 +1,1 @@\n+pwn\n".to_string(),
+    );
+    let mut bad_opts = opts.clone();
+    bad_opts.inline_files = bad_inline;
+    let pb_evil = parse_playbook(
+        r#"
+- name: Reject traversal
+  hosts: localhost
+  tasks:
+    - name: Evil patch
+      ansible.builtin.patch:
+        src: evil.patch
+        basedir: /etc
+        strip: 1
+"#,
+    )
+    .expect("pb evil");
+    let evil_rep = run_playbook(&inv, &pb_evil, &bad_opts).expect("evil");
+    assert!(!evil_rep.succeeded());
+}
+
+#[test]
+fn role_meta_dependencies_allow_duplicates_and_cycle_detection() {
+    let inv = parse_ini_inventory_full("[all]\nlocalhost\n").expect("inv");
+
+    // 1. Cycle detection: A -> B -> A MUST return Playbook error even with allow_duplicates: false
+    let mut cycle_files = BTreeMap::new();
+    cycle_files.insert(
+        "roles/role_a/meta/main.yml".to_string(),
+        "dependencies:\n  - role: role_b\n".to_string(),
+    );
+    cycle_files.insert(
+        "roles/role_a/tasks/main.yml".to_string(),
+        "- debug:\n    msg: a\n".to_string(),
+    );
+    cycle_files.insert(
+        "roles/role_b/meta/main.yml".to_string(),
+        "dependencies:\n  - role: role_a\n".to_string(),
+    );
+    cycle_files.insert(
+        "roles/role_b/tasks/main.yml".to_string(),
+        "- debug:\n    msg: b\n".to_string(),
+    );
+    let pb_cycle = parse_playbook(
+        r#"
+- name: Circular role test
+  hosts: localhost
+  roles:
+    - role_a
+"#,
+    )
+    .expect("pb");
+    let opts_cycle = RunOptions {
+        inline_files: cycle_files,
+        ..Default::default()
+    };
+    let err =
+        run_playbook(&inv, &pb_cycle, &opts_cycle).expect_err("circular role dependency must fail");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("circular role dependency"),
+        "unexpected error: {err_msg}"
+    );
+    assert!(err_msg.contains("role_a -> role_b -> role_a"));
+
+    // 2. allow_duplicates: true executes shared dependency twice while default dedup runs once
+    let mut dup_files = BTreeMap::new();
+    dup_files.insert(
+        "roles/repeatable/meta/main.yml".to_string(),
+        "allow_duplicates: true\n".to_string(),
+    );
+    dup_files.insert(
+        "roles/repeatable/tasks/main.yml".to_string(),
+        "- set_fact:\n    rep_count: \"{{ (rep_count | default(0) | int) + 1 }}\"\n".to_string(),
+    );
+    dup_files.insert(
+        "roles/once_only/meta/main.yml".to_string(),
+        "allow_duplicates: false\n".to_string(),
+    );
+    dup_files.insert(
+        "roles/once_only/tasks/main.yml".to_string(),
+        "- set_fact:\n    once_count: \"{{ (once_count | default(0) | int) + 1 }}\"\n".to_string(),
+    );
+    dup_files.insert(
+        "roles/app/meta/main.yml".to_string(),
+        "dependencies:\n  - role: repeatable\n  - role: once_only\n  - role: repeatable\n  - role: once_only\n"
+            .to_string(),
+    );
+    dup_files.insert(
+        "roles/app/tasks/main.yml".to_string(),
+        "- assert:\n    that:\n      - rep_count | int == 2\n      - once_count | int == 1\n"
+            .to_string(),
+    );
+    let pb_dup =
+        parse_playbook("- name: Dup test\n  hosts: localhost\n  roles:\n    - app\n").expect("pb");
+    let opts_dup = RunOptions {
+        inline_files: dup_files,
+        ..Default::default()
+    };
+    let rep_dup = run_playbook(&inv, &pb_dup, &opts_dup).expect("run dup");
+    assert!(rep_dup.succeeded(), "rep_dup: {rep_dup:?}");
+}
+
+#[test]
+fn galaxy_requirements_parser_and_dag_verification() {
+    let v2_yaml = r#"
+roles:
+  - name: common
+    src: https://github.com/example/ansible-role-common.git
+    version: v1.2.0
+    scm: git
+  - name: web
+collections:
+  - name: community.general
+    version: ">=8.0.0"
+  - ansible.posix
+"#;
+    let reqs = ansible_rs_core::parse_requirements_yaml(v2_yaml).expect("v2 reqs");
+    assert_eq!(reqs.roles.len(), 2);
+    assert_eq!(reqs.roles[0].name, "common");
+    assert_eq!(reqs.roles[0].version.as_deref(), Some("v1.2.0"));
+    assert_eq!(reqs.collections.len(), 2);
+    assert_eq!(reqs.collections[1].name, "ansible.posix");
+
+    let legacy_yaml = "- src: https://github.com/example/role-db.git\n- geerlingguy.nginx\n";
+    let legacy = ansible_rs_core::parse_requirements_yaml(legacy_yaml).expect("legacy");
+    assert_eq!(legacy.roles[0].name, "role-db");
+    assert_eq!(legacy.roles[1].name, "geerlingguy.nginx");
+
+    // Check installed roles + cycle detection
+    let tmp = TempDir::new().expect("tmp");
+    let roles_dir = tmp.path().join("roles");
+    fs::create_dir_all(roles_dir.join("common/tasks")).expect("mkdir");
+    fs::create_dir_all(roles_dir.join("web/meta")).expect("mkdir");
+    fs::create_dir_all(roles_dir.join("web/tasks")).expect("mkdir");
+    fs::write(
+        roles_dir.join("common/tasks/main.yml"),
+        "- debug: { msg: ok }\n",
+    )
+    .expect("w");
+    fs::write(
+        roles_dir.join("web/meta/main.yml"),
+        "dependencies:\n  - role: common\n",
+    )
+    .expect("w");
+    fs::write(
+        roles_dir.join("web/tasks/main.yml"),
+        "- debug: { msg: w }\n",
+    )
+    .expect("w");
+
+    let ok_rep =
+        ansible_rs_core::check_galaxy_requirements(Some(&reqs), std::slice::from_ref(&roles_dir))
+            .expect("check ok");
+    assert!(ok_rep.passed, "errors: {:?}", ok_rep.errors);
+    assert!(ok_rep.missing_roles.is_empty());
+    assert!(ok_rep.cycles.is_empty());
+
+    // Introduce a cycle common -> web -> common
+    fs::create_dir_all(roles_dir.join("common/meta")).expect("mkdir");
+    fs::write(
+        roles_dir.join("common/meta/main.yml"),
+        "dependencies:\n  - role: web\n",
+    )
+    .expect("w");
+    let bad_rep =
+        ansible_rs_core::check_galaxy_requirements(Some(&reqs), &[roles_dir]).expect("check cycle");
+    assert!(!bad_rep.passed);
+    assert!(!bad_rep.cycles.is_empty());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn fuzz_local_fact_and_requirements_parsers_never_panic(input in ".*") {
+        let _ = ansible_rs_core::parse_local_fact_content(&input);
+        let _ = ansible_rs_core::parse_requirements_yaml(&input);
+    }
+
+    #[test]
+    fn prop_patch_roundtrip_apply_idempotent_and_reverse(
+        before_lines in proptest::collection::vec("[a-zA-Z0-9 _=.-]{1,24}", 2..10),
+        after_lines in proptest::collection::vec("[a-zA-Z0-9 _=.-]{1,24}", 2..10),
+    ) {
+        let before = format!("{}\n", before_lines.join("\n"));
+        let after = format!("{}\n", after_lines.join("\n"));
+        if before == after {
+            return Ok(());
+        }
+        let udiff = ansible_rs_core::compute_unified_diff("a/doc.txt", &before, "b/doc.txt", &after);
+        let tmp = TempDir::new().expect("tmp");
+        fs::write(tmp.path().join("doc.txt"), &before).expect("write");
+
+        let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+        let mut inline = BTreeMap::new();
+        inline.insert("files/p.diff".to_string(), udiff);
+        let opts = RunOptions {
+            target_root: Some(tmp.path().to_path_buf()),
+            base_dir: Some(tmp.path().to_path_buf()),
+            inline_files: inline,
+            ..Default::default()
+        };
+
+        let pb_apply = parse_playbook(
+            "- name: Apply\n  hosts: localhost\n  tasks:\n    - patch:\n        src: p.diff\n        dest: /doc.txt\n",
+        ).expect("pb");
+        let r1 = run_playbook(&inv, &pb_apply, &opts).expect("r1");
+        prop_assert!(r1.succeeded());
+        prop_assert_eq!(r1.total_changed(), 1);
+        prop_assert_eq!(fs::read_to_string(tmp.path().join("doc.txt")).expect("read"), after);
+
+        // Second apply must be idempotent (0 changed)
+        let r2 = run_playbook(&inv, &pb_apply, &opts).expect("r2");
+        prop_assert!(r2.succeeded());
+        prop_assert_eq!(r2.total_changed(), 0);
+
+        // Reverse must restore exact `before`
+        let pb_rev = parse_playbook(
+            "- name: Reverse\n  hosts: localhost\n  tasks:\n    - patch:\n        src: p.diff\n        dest: /doc.txt\n        state: absent\n",
+        ).expect("pb rev");
+        let r3 = run_playbook(&inv, &pb_rev, &opts).expect("r3");
+        prop_assert!(r3.succeeded());
+        prop_assert_eq!(r3.total_changed(), 1);
+        prop_assert_eq!(fs::read_to_string(tmp.path().join("doc.txt")).expect("read"), before);
+    }
+}

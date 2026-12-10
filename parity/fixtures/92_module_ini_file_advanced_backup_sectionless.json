@@ -1,0 +1,22 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/service.ini": "global_mode = legacy\n\n[api]\nhost = 127.0.0.1\nport = 8000\n\n[deprecated]\nold_key = 1\n"
+  },
+  "playbook": "- name: Advanced ini_file CRUD, sectionless, allow_no_value, backup, and section removal\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Update sectionless top-level option\n      ansible.builtin.ini_file:\n        path: /etc/service.ini\n        section: null\n        option: global_mode\n        value: production\n        backup: true\n      register: ini_bak\n    - name: Update api port and add bare flag via allow_no_value\n      ansible.builtin.ini_file:\n        path: /etc/service.ini\n        section: api\n        option: enable_http2\n        allow_no_value: true\n    - name: Add compact metrics section with no_extra_spaces\n      ansible.builtin.ini_file:\n        path: /etc/service.ini\n        section: metrics\n        option: port\n        value: \"9100\"\n        no_extra_spaces: true\n    - name: Remove entire deprecated section\n      ansible.builtin.ini_file:\n        path: /etc/service.ini\n        section: deprecated\n        state: absent\n    - name: Clean ephemeral backup file for clean tree\n      ansible.builtin.file:\n        path: \"{{ ini_bak.backup_file }}\"\n        state: absent\n      when: ini_bak.backup_file is defined\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 5, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/service.ini": {
+      "exists": true,
+      "contains": ["global_mode = production", "enable_http2", "[metrics]", "port=9100"]
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true,
+  "skip_live_oracle_playbook": true
+}

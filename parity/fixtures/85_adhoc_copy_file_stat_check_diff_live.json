@@ -1,0 +1,57 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "adhoc_checks": [
+    {
+      "pattern": "localhost",
+      "module": "file",
+      "args": "path=$SANDBOX/out/adhoc_dir state=directory mode=0755",
+      "expected_hosts": ["localhost"],
+      "expect_succeeded": true,
+      "expected_status": "changed"
+    },
+    {
+      "pattern": "localhost",
+      "module": "copy",
+      "args": "content='adhoc_payload' dest=$SANDBOX/out/adhoc_dir/cfg.txt mode=0644",
+      "check_mode": true,
+      "diff_mode": true,
+      "expected_hosts": ["localhost"],
+      "expect_succeeded": true,
+      "expected_status": "changed",
+      "expected_stdout_contains": ["+adhoc_payload"]
+    },
+    {
+      "pattern": "localhost",
+      "module": "copy",
+      "args": "content='adhoc_payload' dest=$SANDBOX/out/adhoc_dir/cfg.txt mode=0644",
+      "diff_mode": true,
+      "expected_hosts": ["localhost"],
+      "expect_succeeded": true,
+      "expected_status": "changed",
+      "expected_files": {
+        "out/adhoc_dir/cfg.txt": {
+          "exists": true,
+          "content": "adhoc_payload",
+          "mode": "0644"
+        }
+      }
+    },
+    {
+      "pattern": "localhost",
+      "module": "copy",
+      "args": "content='adhoc_payload' dest=$SANDBOX/out/adhoc_dir/cfg.txt mode=0644",
+      "expected_hosts": ["localhost"],
+      "expect_succeeded": true,
+      "expected_status": "ok"
+    },
+    {
+      "pattern": "localhost",
+      "module": "stat",
+      "args": "path=$SANDBOX/out/adhoc_dir/cfg.txt",
+      "expected_hosts": ["localhost"],
+      "expect_succeeded": true,
+      "expected_status": "ok",
+      "expected_data_keys": ["stat"]
+    }
+  ]
+}

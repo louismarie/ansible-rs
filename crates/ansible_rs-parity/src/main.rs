@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
 use ansible_rs_core::{
-    decrypt_bytes, encrypt_bytes, lint_playbook_str, parse_ini_inventory_full,
-    parse_inventory_file_with_keyring, parse_inventory_with_keyring, parse_playbook_with_keyring,
-    parse_yaml_inventory_with_keyring, run_playbook, HostRecap, Inventory, MockSshTransport,
-    PlaybookReport, RunOptions, TaskStatus, TemplateEngine, VaultKeyring,
+    check_galaxy_requirements, decrypt_bytes, encrypt_bytes, lint_playbook_str,
+    parse_ini_inventory_full, parse_inventory_file_with_keyring, parse_inventory_with_keyring,
+    parse_playbook_with_keyring, parse_requirements_yaml, parse_yaml_inventory_with_keyring,
+    run_adhoc, run_playbook, HostRecap, Inventory, MockSshTransport, PlaybookReport, RunOptions,
+    TaskStatus, TemplateEngine, VaultKeyring,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -144,7 +145,7 @@ struct ExpectedTaskCheck {
     msg: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 struct ExpectedFileCheck {
     exists: bool,
     content: Option<String>,
@@ -203,6 +204,53 @@ struct LintFixtureCheck {
     expected_exit_code: Option<i32>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct AdhocFixtureCheck {
+    pattern: String,
+    #[serde(default = "default_adhoc_module")]
+    module: String,
+    args: Option<String>,
+    #[serde(default)]
+    check_mode: bool,
+    #[serde(default)]
+    diff_mode: bool,
+    forks: Option<usize>,
+    limit: Option<String>,
+    #[serde(default)]
+    expected_hosts: Vec<String>,
+    #[serde(default = "default_true")]
+    expect_succeeded: bool,
+    expected_status: Option<String>,
+    #[serde(default)]
+    expected_stdout_contains: Vec<String>,
+    #[serde(default)]
+    expected_data_keys: Vec<String>,
+    #[serde(default)]
+    expected_files: BTreeMap<String, ExpectedFileCheck>,
+}
+
+fn default_adhoc_module() -> String {
+    "command".to_string()
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct GalaxyFixtureCheck {
+    requirements_yaml: Option<String>,
+    #[serde(default)]
+    role_files: BTreeMap<String, String>,
+    expect_passed: bool,
+    #[serde(default)]
+    expected_missing_roles: Vec<String>,
+    #[serde(default)]
+    expect_cycle: bool,
+    expected_role_count: Option<usize>,
+    expected_collection_count: Option<usize>,
+}
+
 #[derive(Debug, Deserialize)]
 struct FixtureSpec {
     #[serde(default)]
@@ -221,6 +269,13 @@ struct FixtureSpec {
     vault_rekey_checks: Vec<VaultRekeyCheck>,
     #[serde(default)]
     lint_checks: Vec<LintFixtureCheck>,
+    #[serde(default)]
+    adhoc_checks: Vec<AdhocFixtureCheck>,
+    #[serde(default)]
+    galaxy_checks: Vec<GalaxyFixtureCheck>,
+    #[serde(default)]
+    expect_playbook_error: bool,
+    expected_error_contains: Option<String>,
     #[serde(default)]
     inline_files: BTreeMap<String, String>,
     #[serde(default)]
@@ -296,6 +351,7 @@ struct FixtureSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OracleBackend {
     HostBinaries {
+        ansible_bin: PathBuf,
         playbook_bin: PathBuf,
         inventory_bin: PathBuf,
         vault_bin: PathBuf,
@@ -326,6 +382,7 @@ impl OracleBackend {
             if out.status.success() {
                 let version = first_version_line(&out.stdout);
                 return Self::HostBinaries {
+                    ansible_bin: PathBuf::from("ansible"),
                     playbook_bin: PathBuf::from("ansible-playbook"),
                     inventory_bin: PathBuf::from("ansible-inventory"),
                     vault_bin: PathBuf::from("ansible-vault"),
@@ -366,6 +423,7 @@ impl OracleBackend {
         }
         let version = first_version_line(&out.stdout);
         Some(Self::HostBinaries {
+            ansible_bin: abs_dir.join("ansible"),
             playbook_bin: pb,
             inventory_bin: abs_dir.join("ansible-inventory"),
             vault_bin: abs_dir.join("ansible-vault"),
@@ -1231,6 +1289,323 @@ fn eval_fixture(
         summary_parts.push(format!("{} lint checks", spec.lint_checks.len()));
     }
 
+    // 8d. Galaxy `requirements.yml` & role DAG checks (`ansible-rs galaxy list/check`)
+    if !spec.galaxy_checks.is_empty() {
+        let rs_bin_opt = find_ansible_rs_binary();
+        let t_gal = Instant::now();
+        for (idx, gc) in spec.galaxy_checks.iter().enumerate() {
+            let tmp_g = TempDir::new()?;
+            let roles_dir = tmp_g.path().join("roles");
+            fs::create_dir_all(&roles_dir)?;
+            for (rel, content) in &gc.role_files {
+                let p = tmp_g.path().join(rel.trim_start_matches('/'));
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&p, content)?;
+            }
+            let reqs_opt = match &gc.requirements_yaml {
+                Some(y) => Some(parse_requirements_yaml(y)?),
+                None => None,
+            };
+            if let (Some(exp_cnt), Some(r)) = (gc.expected_collection_count, &reqs_opt) {
+                c.check(r.collections.len() == exp_cnt, || {
+                    format!(
+                        "galaxy #{idx} collection count expected {exp_cnt}, got {}",
+                        r.collections.len()
+                    )
+                });
+            }
+            let rep =
+                check_galaxy_requirements(reqs_opt.as_ref(), std::slice::from_ref(&roles_dir))?;
+            c.check(rep.passed == gc.expect_passed, || {
+                format!(
+                    "galaxy #{idx} passed expected {}, got {} (errors={:?})",
+                    gc.expect_passed, rep.passed, rep.errors
+                )
+            });
+            if let Some(exp_rc) = gc.expected_role_count {
+                c.check(rep.installed_roles.len() == exp_rc, || {
+                    format!(
+                        "galaxy #{idx} installed roles expected {exp_rc}, got {}",
+                        rep.installed_roles.len()
+                    )
+                });
+            }
+            if !gc.expected_missing_roles.is_empty() {
+                c.check(rep.missing_roles == gc.expected_missing_roles, || {
+                    format!(
+                        "galaxy #{idx} missing roles expected {:?}, got {:?}",
+                        gc.expected_missing_roles, rep.missing_roles
+                    )
+                });
+            }
+            c.check(!rep.cycles.is_empty() == gc.expect_cycle, || {
+                format!(
+                    "galaxy #{idx} expect_cycle={} got cycles={:?}",
+                    gc.expect_cycle, rep.cycles
+                )
+            });
+            if let Some(rs_bin) = &rs_bin_opt {
+                let mut cmd = Command::new(rs_bin);
+                cmd.args(["galaxy", "check", "-p"])
+                    .arg(&roles_dir)
+                    .arg("--json");
+                if let Some(y) = &gc.requirements_yaml {
+                    let req_p = tmp_g.path().join("requirements.yml");
+                    fs::write(&req_p, y)?;
+                    cmd.arg("-r").arg(&req_p);
+                }
+                let cli_out = cmd.output()?;
+                let expected_code = if gc.expect_passed { 0 } else { 2 };
+                c.check(cli_out.status.code() == Some(expected_code), || {
+                    format!(
+                        "galaxy CLI #{idx} exit expected {expected_code}, got {:?}",
+                        cli_out.status.code()
+                    )
+                });
+                let parsed: Result<Value, _> = serde_json::from_slice(&cli_out.stdout);
+                c.check(parsed.is_ok(), || {
+                    format!("galaxy CLI #{idx} returned invalid JSON")
+                });
+            }
+        }
+        rust_ms = Some(rust_ms.unwrap_or(0.0) + t_gal.elapsed().as_secs_f64() * 1000.0);
+        summary_parts.push(format!("{} galaxy checks", spec.galaxy_checks.len()));
+    }
+
+    // 8e. Ad-Hoc CLI & Core checks (`ansible-rs adhoc` + LIVE diff vs upstream `ansible`!)
+    if !spec.adhoc_checks.is_empty() {
+        let mut adhoc_rs_ms = 0.0f64;
+        let mut adhoc_py_ms = 0.0f64;
+        let rs_bin_opt = find_ansible_rs_binary();
+        let rs_sandbox = TempDir::new()?;
+        seed_sandbox(
+            rs_sandbox.path(),
+            &spec.preseed_dirs,
+            &spec.preseed_files,
+            &spec.preseed_binary_files_b64,
+            &spec.preseed_modes,
+            &spec.preseed_symlinks,
+            false,
+        )?;
+        let py_sandbox = TempDir::new()?;
+        seed_sandbox(
+            py_sandbox.path(),
+            &spec.preseed_dirs,
+            &spec.preseed_files,
+            &spec.preseed_binary_files_b64,
+            &spec.preseed_modes,
+            &spec.preseed_symlinks,
+            false,
+        )?;
+        let inv_tmp = TempDir::new()?;
+        let inv_ext = match spec.inventory_format.as_deref() {
+            Some("yaml") => "yml",
+            _ => "ini",
+        };
+        let inv_file_path = inv_tmp.path().join(format!("inv.{inv_ext}"));
+        fs::write(&inv_file_path, &inventory_text)?;
+
+        for (idx, ac) in spec.adhoc_checks.iter().enumerate() {
+            let rs_args_rendered = ac.args.as_deref().map(|a| a.replace("$SANDBOX", ""));
+            let opts = RunOptions {
+                check_mode: ac.check_mode,
+                diff_mode: ac.diff_mode,
+                limit: ac.limit.clone(),
+                target_root: Some(rs_sandbox.path().to_path_buf()),
+                base_dir: Some(rs_sandbox.path().to_path_buf()),
+                allow_commands: true,
+                forks: ac.forks.unwrap_or(5),
+                vault_keyring: vault_kr.clone(),
+                extra_vars: spec.options.extra_vars.clone(),
+                ..Default::default()
+            };
+
+            let t_lib = Instant::now();
+            let rep = run_adhoc(
+                &inv,
+                &ac.pattern,
+                &ac.module,
+                rs_args_rendered.as_deref(),
+                &opts,
+            )?;
+            let lib_ms = t_lib.elapsed().as_secs_f64() * 1000.0;
+
+            c.check(rep.succeeded == ac.expect_succeeded, || {
+                format!(
+                    "adhoc #{idx} succeeded expected {}, got {}",
+                    ac.expect_succeeded, rep.succeeded
+                )
+            });
+            if !ac.expected_hosts.is_empty() {
+                c.check(rep.matched_hosts == ac.expected_hosts, || {
+                    format!(
+                        "adhoc #{idx} matched_hosts expected {:?}, got {:?}",
+                        ac.expected_hosts, rep.matched_hosts
+                    )
+                });
+            }
+            if let Some(exp_st) = &ac.expected_status {
+                for (h, hr) in &rep.hosts {
+                    let got = match hr.status {
+                        TaskStatus::Ok => "ok",
+                        TaskStatus::Changed => "changed",
+                        TaskStatus::Skipped => "skipped",
+                        TaskStatus::Failed | TaskStatus::Ignored => "failed",
+                    };
+                    c.check(got == exp_st.as_str(), || {
+                        format!("adhoc #{idx} host '{h}' status expected '{exp_st}', got '{got}'")
+                    });
+                }
+            }
+            let rep_json_str = serde_json::to_string(&rep)?;
+            for needle in &ac.expected_stdout_contains {
+                c.check(rep_json_str.contains(needle), || {
+                    format!("adhoc #{idx} output missing {needle:?}")
+                });
+            }
+            for dk in &ac.expected_data_keys {
+                for (h, hr) in &rep.hosts {
+                    c.check(hr.data.contains_key(dk), || {
+                        format!("adhoc #{idx} host '{h}' missing data key '{dk}'")
+                    });
+                }
+            }
+            if !ac.expected_files.is_empty() {
+                verify_sandbox_files(rs_sandbox.path(), &ac.expected_files, &mut c)?;
+            }
+
+            // CLI + Live upstream `ansible` ad-hoc comparison!
+            if let Some(OracleBackend::HostBinaries { ansible_bin, .. }) = oracle {
+                if let Some(rs_bin) = &rs_bin_opt {
+                    let mut rs_cmd = Command::new(rs_bin);
+                    rs_cmd
+                        .arg("adhoc")
+                        .arg(&ac.pattern)
+                        .arg("-i")
+                        .arg(&inv_file_path)
+                        .args(["-c", "local", "-m", &ac.module, "--json", "--sandbox"])
+                        .arg(rs_sandbox.path());
+                    if let Some(a) = &rs_args_rendered {
+                        rs_cmd.arg("-a").arg(a);
+                    }
+                    if ac.check_mode {
+                        rs_cmd.arg("--check");
+                    }
+                    if ac.diff_mode {
+                        rs_cmd.arg("--diff");
+                    }
+                    if let Some(f) = ac.forks {
+                        rs_cmd.arg("-f").arg(f.to_string());
+                    }
+                    if let Some(lim) = &ac.limit {
+                        rs_cmd.arg("-l").arg(lim);
+                    }
+                    let t_cli = Instant::now();
+                    let rs_cli_out = rs_cmd.output()?;
+                    adhoc_rs_ms += t_cli.elapsed().as_secs_f64() * 1000.0;
+                    c.check(rs_cli_out.status.success() == ac.expect_succeeded, || {
+                        format!(
+                            "adhoc CLI #{idx} exit expected success={}, got {:?}",
+                            ac.expect_succeeded,
+                            rs_cli_out.status.code()
+                        )
+                    });
+                } else {
+                    adhoc_rs_ms += lib_ms;
+                }
+
+                let py_sb_str = py_sandbox.path().display().to_string();
+                let py_args_rendered = ac.args.as_deref().map(|a| {
+                    let replaced = a.replace("$SANDBOX", py_sb_str.trim_end_matches('/'));
+                    rewrite_sandbox_paths_for_oracle(&replaced, py_sandbox.path())
+                });
+                let mut py_cmd = Command::new(ansible_bin);
+                py_cmd
+                    .arg(&ac.pattern)
+                    .arg("-i")
+                    .arg(&inv_file_path)
+                    .args(["-c", "local", "-m", &ac.module])
+                    .env("ANSIBLE_LOCALHOST_WARNING", "False")
+                    .env("ANSIBLE_PYTHON_INTERPRETER", "auto_silent")
+                    .env("ANSIBLE_NOCOLOR", "True")
+                    .env("ANSIBLE_FORCE_COLOR", "False")
+                    .env("ANSIBLE_DEPRECATION_WARNINGS", "False");
+                if let Some(a) = &py_args_rendered {
+                    py_cmd.arg("-a").arg(a);
+                }
+                if ac.check_mode {
+                    py_cmd.arg("--check");
+                }
+                if ac.diff_mode {
+                    py_cmd.arg("--diff");
+                }
+                if let Some(f) = ac.forks {
+                    py_cmd.arg("-f").arg(f.to_string());
+                }
+                if let Some(lim) = &ac.limit {
+                    py_cmd.arg("-l").arg(lim);
+                }
+                let t_py = Instant::now();
+                let py_out = py_cmd.output()?;
+                adhoc_py_ms += t_py.elapsed().as_secs_f64() * 1000.0;
+
+                let py_stdout = String::from_utf8_lossy(&py_out.stdout);
+                let py_stderr = String::from_utf8_lossy(&py_out.stderr);
+                c.check(py_out.status.success() == rep.succeeded, || {
+                    format!(
+                        "live ansible adhoc #{idx} exit mismatch: oracle_ok={}, rust_ok={}\nstdout={py_stdout}\nstderr={py_stderr}",
+                        py_out.status.success(),
+                        rep.succeeded
+                    )
+                });
+                let py_hosts = parse_adhoc_hosts_from_stdout(&py_stdout);
+                c.check(py_hosts == rep.matched_hosts, || {
+                    format!(
+                        "live ansible adhoc #{idx} matched hosts mismatch: oracle={py_hosts:?}, rust={:?}\nstdout={py_stdout}",
+                        rep.matched_hosts
+                    )
+                });
+                for needle in &ac.expected_stdout_contains {
+                    c.check(py_stdout.contains(needle), || {
+                        format!("live ansible adhoc #{idx} stdout missing {needle:?}: {py_stdout}")
+                    });
+                }
+                live_verified = true;
+            } else {
+                adhoc_rs_ms += lib_ms;
+            }
+        }
+
+        if oracle.is_some() && !spec.skip_live_oracle_fs {
+            let rs_tree = snapshot_tree_with_modes(rs_sandbox.path(), rs_sandbox.path())?;
+            let py_tree = snapshot_tree_with_modes(py_sandbox.path(), py_sandbox.path())?;
+            c.check(rs_tree == py_tree, || {
+                format!(
+                    "live ansible adhoc filesystem mismatch: {}",
+                    describe_tree_diff(&py_tree, &rs_tree)
+                )
+            });
+        }
+
+        rust_ms = Some(rust_ms.unwrap_or(0.0) + adhoc_rs_ms);
+        if adhoc_py_ms > 0.0 {
+            oracle_ms = Some(oracle_ms.unwrap_or(0.0) + adhoc_py_ms);
+        }
+        summary_parts.push(if live_verified {
+            format!(
+                "{} adhoc checks, live-oracle {:.1}x ({:.1}ms vs {:.0}ms)",
+                spec.adhoc_checks.len(),
+                adhoc_py_ms / adhoc_rs_ms.max(0.1),
+                adhoc_rs_ms,
+                adhoc_py_ms
+            )
+        } else {
+            format!("{} adhoc checks", spec.adhoc_checks.len())
+        });
+    }
+
     // 9. Playbook execution (Rust engine + optional check/diff + idempotency)
     let mut rs_sandbox_snapshot: Option<BTreeMap<String, TreeEntry>> = None;
     let mut rs_recap_run1: Option<BTreeMap<String, HostRecap>> = None;
@@ -1315,60 +1690,82 @@ fn eval_fixture(
 
         // Primary playbook run
         let t_rs = Instant::now();
-        let report = run_playbook(&inv, &playbook, &base_opts)?;
+        let run_res = run_playbook(&inv, &playbook, &base_opts);
         let elapsed_rs_ms = t_rs.elapsed().as_secs_f64() * 1000.0;
         rust_ms = Some(elapsed_rs_ms);
 
-        verify_playbook_report(&report, spec, &mut c);
-        if !spec.forbidden_in_report_and_stdout.is_empty() {
-            let report_json = serde_json::to_string(&report).unwrap_or_default();
-            for secret in &spec.forbidden_in_report_and_stdout {
-                c.check(!report_json.contains(secret), || {
-                    format!("secret {secret:?} leaked into PlaybookReport JSON!")
+        if spec.expect_playbook_error {
+            match run_res {
+                Err(err) => {
+                    let msg = err.to_string();
+                    c.check(true, String::new);
+                    if let Some(needle) = &spec.expected_error_contains {
+                        c.check(msg.contains(needle), || {
+                            format!("expected playbook error containing {needle:?}, got {msg:?}")
+                        });
+                    }
+                    summary_parts.push("rejected playbook error cleanly".to_string());
+                }
+                Ok(rep) => {
+                    c.check(false, || {
+                        format!("expected playbook error, but succeeded: {rep:?}")
+                    });
+                }
+            }
+        } else {
+            let report = run_res?;
+
+            verify_playbook_report(&report, spec, &mut c);
+            if !spec.forbidden_in_report_and_stdout.is_empty() {
+                let report_json = serde_json::to_string(&report).unwrap_or_default();
+                for secret in &spec.forbidden_in_report_and_stdout {
+                    c.check(!report_json.contains(secret), || {
+                        format!("secret {secret:?} leaked into PlaybookReport JSON!")
+                    });
+                }
+            }
+            verify_sandbox_files(tmp.path(), &spec.expected_files, &mut c)?;
+            if let Some(scale) = &spec.benchmark_scale {
+                let expected_total_tasks = scale.hosts * scale.tasks;
+                c.check(report.succeeded(), || {
+                    "scale benchmark playbook failed".to_string()
+                });
+                c.check(report.tasks.len() == expected_total_tasks, || {
+                    format!(
+                        "scale benchmark expected {} task records, got {}",
+                        expected_total_tasks,
+                        report.tasks.len()
+                    )
                 });
             }
-        }
-        verify_sandbox_files(tmp.path(), &spec.expected_files, &mut c)?;
-        if let Some(scale) = &spec.benchmark_scale {
-            let expected_total_tasks = scale.hosts * scale.tasks;
-            c.check(report.succeeded(), || {
-                "scale benchmark playbook failed".to_string()
-            });
-            c.check(report.tasks.len() == expected_total_tasks, || {
-                format!(
-                    "scale benchmark expected {} task records, got {}",
-                    expected_total_tasks,
-                    report.tasks.len()
-                )
-            });
-        }
-        rs_sandbox_snapshot = Some(snapshot_tree_with_modes(tmp.path(), tmp.path())?);
-        rs_recap_run1 = Some(report.recap.clone());
+            rs_sandbox_snapshot = Some(snapshot_tree_with_modes(tmp.path(), tmp.path())?);
+            rs_recap_run1 = Some(report.recap.clone());
 
-        summary_parts.push(format!("{} tasks", report.tasks.len()));
-        if !report.handlers_executed.is_empty() {
-            summary_parts.push(format!("{} handlers", report.handlers_executed.len()));
-        }
+            summary_parts.push(format!("{} tasks", report.tasks.len()));
+            if !report.handlers_executed.is_empty() {
+                summary_parts.push(format!("{} handlers", report.handlers_executed.len()));
+            }
 
-        // Idempotency invariant verification: run 2 MUST have changed == 0 and 0 handlers!
-        if spec.verify_idempotent {
-            let report2 = run_playbook(&inv, &playbook, &base_opts)?;
-            c.check(report2.succeeded(), || {
-                "second (idempotency) run failed".to_string()
-            });
-            c.check(report2.total_changed() == 0, || {
-                format!(
-                    "idempotency violation: second run had changed={} (expected 0)",
-                    report2.total_changed()
-                )
-            });
-            c.check(report2.handlers_executed.is_empty(), || {
-                format!(
-                    "idempotency violation: second run executed {} handler(s)",
-                    report2.handlers_executed.len()
-                )
-            });
-            summary_parts.push("idempotent (run2=0)".to_string());
+            // Idempotency invariant verification: run 2 MUST have changed == 0 and 0 handlers!
+            if spec.verify_idempotent {
+                let report2 = run_playbook(&inv, &playbook, &base_opts)?;
+                c.check(report2.succeeded(), || {
+                    "second (idempotency) run failed".to_string()
+                });
+                c.check(report2.total_changed() == 0, || {
+                    format!(
+                        "idempotency violation: second run had changed={} (expected 0)",
+                        report2.total_changed()
+                    )
+                });
+                c.check(report2.handlers_executed.is_empty(), || {
+                    format!(
+                        "idempotency violation: second run executed {} handler(s)",
+                        report2.handlers_executed.len()
+                    )
+                });
+                summary_parts.push("idempotent (run2=0)".to_string());
+            }
         }
     }
 
@@ -1848,7 +2245,7 @@ fn run_live_playbook_oracle(
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
 
-    if spec.expect_nonzero_exit {
+    if spec.expect_nonzero_exit || spec.expect_playbook_error {
         c.check(!out1.status.success(), || {
             format!("live oracle expected non-zero exit, got success:\n{stdout1}")
         });
@@ -2043,7 +2440,7 @@ fn run_live_playbook_oracle(
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let rs_stdout = String::from_utf8_lossy(&rs_out.stdout);
         let rs_stderr = String::from_utf8_lossy(&rs_out.stderr);
-        if spec.expect_nonzero_exit {
+        if spec.expect_nonzero_exit || spec.expect_playbook_error {
             c.check(!rs_out.status.success(), || {
                 format!("ansible-rs CLI expected non-zero exit, got success: {rs_stdout}")
             });
@@ -2104,6 +2501,26 @@ fn rewrite_sandbox_paths_for_oracle(yaml: &str, sandbox: &Path) -> String {
         format!("{}{sb}{}", &caps["lead"], &caps["path"])
     })
     .into_owned()
+}
+
+fn parse_adhoc_hosts_from_stdout(stdout: &str) -> Vec<String> {
+    let mut hosts = std::collections::BTreeSet::new();
+    for line in stdout.lines() {
+        if let Some((left, rest)) = line.split_once(" | ") {
+            let h = left.trim();
+            if !h.is_empty()
+                && !h.contains(' ')
+                && (rest.starts_with("SUCCESS")
+                    || rest.starts_with("CHANGED")
+                    || rest.starts_with("FAILED")
+                    || rest.starts_with("SKIPPED")
+                    || rest.starts_with("UNREACHABLE"))
+            {
+                hosts.insert(h.to_string());
+            }
+        }
+    }
+    hosts.into_iter().collect()
 }
 
 fn parse_ansible_recap(stdout: &str) -> BTreeMap<String, HostRecap> {

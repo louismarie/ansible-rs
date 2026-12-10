@@ -3,13 +3,13 @@ use crate::facts;
 use crate::inventory::Inventory;
 use crate::modules::{execute_module, ModuleContext, ModuleOutput};
 use crate::playbook::{
-    compute_serial_batches, parse_playbook_with_keyring, parse_role_meta_yaml_with_keyring,
-    parse_tasks_yaml_with_keyring, parse_vars_yaml_with_keyring, Play, Playbook, RoleRef,
-    TaskAction, TaskSpec,
+    compute_serial_batches, normalize_module_name, parse_free_form_kv, parse_playbook_with_keyring,
+    parse_role_meta_yaml_with_keyring, parse_tasks_yaml_with_keyring, parse_vars_yaml_with_keyring,
+    LoopControl, Play, Playbook, RoleRef, TaskAction, TaskSpec,
 };
 use crate::ssh::{MockSshTransport, SshConfig, SshTransport, Transport};
 use crate::template::{LookupContext, LookupGuard, TemplateEngine};
-use crate::value::{to_ansible_bool, value_to_string};
+use crate::value::{split_tokens, to_ansible_bool, value_to_string};
 use crate::vault::VaultKeyring;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -448,7 +448,59 @@ pub fn run_playbook(
                     Value::Bool(options.check_mode || play.check_mode.unwrap_or(false)),
                 );
                 if run_gather_facts {
-                    let gathered = facts::gather_local_facts(h);
+                    let mut conn_vars = inventory.inventory_vars_for_host(h);
+                    for (k, v) in &options.extra_vars {
+                        conn_vars.insert(k.clone(), v.clone());
+                    }
+                    let effective_conn = conn_vars
+                        .get("ansible_connection")
+                        .and_then(|v| v.as_str())
+                        .or(play.connection.as_deref())
+                        .unwrap_or(options.connection.as_str());
+                    let use_become = conn_vars
+                        .get("ansible_become")
+                        .map(to_ansible_bool)
+                        .unwrap_or(play.r#become || options.r#become);
+                    let become_user = conn_vars
+                        .get("ansible_become_user")
+                        .and_then(|v| v.as_str())
+                        .or(play.become_user.as_deref())
+                        .or(options.become_user.as_deref());
+
+                    let gathered = if effective_conn == "ssh" {
+                        if let Some(mock) = &options.mock_ssh {
+                            facts::gather_remote_facts(
+                                mock.as_ref(),
+                                h,
+                                play.fact_path.as_deref(),
+                                use_become,
+                                become_user,
+                            )?
+                        } else {
+                            let ssh_t = ssh_pool.transport_for_host(h, &conn_vars)?;
+                            facts::gather_remote_facts(
+                                &ssh_t,
+                                h,
+                                play.fact_path.as_deref(),
+                                use_become,
+                                become_user,
+                            )?
+                        }
+                    } else {
+                        let resolved_fp = match (&play.fact_path, &options.target_root) {
+                            (Some(fp), Some(root)) => root.join(fp.trim_start_matches('/')),
+                            (Some(fp), None) => PathBuf::from(fp),
+                            (None, Some(root)) => {
+                                root.join(facts::DEFAULT_FACT_PATH.trim_start_matches('/'))
+                            }
+                            (None, None) => PathBuf::from(facts::DEFAULT_FACT_PATH),
+                        };
+                        facts::gather_local_facts_with_options(
+                            h,
+                            Some(&resolved_fp),
+                            options.allow_commands,
+                        )
+                    };
                     facts::inject_facts(gathered, gathered_map);
                     if let Some(rec) = recap.get_mut(h) {
                         rec.ok += 1;
@@ -490,6 +542,7 @@ pub fn run_playbook(
             let mut role_defaults: BTreeMap<String, Value> = BTreeMap::new();
             let mut role_vars: BTreeMap<String, Value> = BTreeMap::new();
             let mut executed_roles: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut active_role_stack: Vec<String> = Vec::new();
             let mut play_ended = false;
 
             let mut cached_host_base_vars: BTreeMap<String, BTreeMap<String, Value>> =
@@ -539,6 +592,7 @@ pub fn run_playbook(
                 role_defaults: &mut role_defaults,
                 role_vars: &mut role_vars,
                 executed_roles: &mut executed_roles,
+                active_role_stack: &mut active_role_stack,
                 play_handlers: &mut play_handlers,
                 options,
                 engine: &engine,
@@ -683,6 +737,7 @@ struct PlayState<'a> {
     role_defaults: &'a mut BTreeMap<String, Value>,
     role_vars: &'a mut BTreeMap<String, Value>,
     executed_roles: &'a mut BTreeSet<(String, String)>,
+    active_role_stack: &'a mut Vec<String>,
     play_handlers: &'a mut Vec<PlayHandler>,
     options: &'a RunOptions,
     engine: &'a TemplateEngine,
@@ -768,6 +823,14 @@ impl PlayState<'_> {
         }
 
         let role_name = &role_ref.name;
+        if let Some(pos) = self.active_role_stack.iter().position(|r| r == role_name) {
+            let mut chain: Vec<String> = self.active_role_stack[pos..].to_vec();
+            chain.push(role_name.clone());
+            return Err(AnsibleError::Playbook(format!(
+                "circular role dependency detected: {}",
+                chain.join(" -> ")
+            )));
+        }
         let kr = self.options.effective_vault_keyring();
         let kr_opt = if kr.is_empty() { None } else { Some(&kr) };
 
@@ -788,100 +851,110 @@ impl PlayState<'_> {
         if !role_meta.allow_duplicates && self.executed_roles.contains(&role_sig) {
             return Ok(());
         }
+
+        self.active_role_stack.push(role_name.clone());
+        let run_res = (|| -> Result<(), AnsibleError> {
+            let mut effective_tags = inherited_tags.to_vec();
+            effective_tags.extend(role_ref.tags.iter().cloned());
+
+            let mut effective_when = inherited_when.to_vec();
+            effective_when.extend(role_ref.when.iter().cloned());
+
+            // Execute declared role dependencies BEFORE this role's own tasks (depth-first, matching Ansible).
+            for dep in &role_meta.dependencies {
+                if *self.play_ended {
+                    break;
+                }
+                self.run_role(
+                    dep,
+                    &effective_tags,
+                    inherited_vars,
+                    &merged_overrides,
+                    &effective_when,
+                    inherited_no_log,
+                    inherited_any_errors_fatal,
+                    depth + 1,
+                )?;
+            }
+
+            // Load roles/<role>/defaults/main.{yml,yaml} (lowest precedence).
+            if let Some(defaults_yaml) = load_role_yaml(role_name, "defaults", self.options)? {
+                let parsed = parse_vars_yaml_with_keyring(
+                    &defaults_yaml,
+                    &format!("roles/{role_name}/defaults/main.yml"),
+                    kr_opt,
+                )?;
+                for (k, v) in parsed {
+                    self.role_defaults.insert(k, v);
+                }
+            }
+
+            // Load roles/<role>/vars/main.{yml,yaml} (high precedence, overrides inventory & play vars).
+            if let Some(vars_yaml) = load_role_yaml(role_name, "vars", self.options)? {
+                let parsed = parse_vars_yaml_with_keyring(
+                    &vars_yaml,
+                    &format!("roles/{role_name}/vars/main.yml"),
+                    kr_opt,
+                )?;
+                for (k, v) in parsed {
+                    self.role_vars.insert(k, v);
+                }
+            }
+
+            // Load roles/<role>/handlers/main.{yml,yaml} and register into play handlers.
+            if let Some(handlers_yaml) = load_role_yaml(role_name, "handlers", self.options)? {
+                let parsed = parse_tasks_yaml_with_keyring(
+                    &handlers_yaml,
+                    &format!("roles/{role_name}/handlers/main.yml"),
+                    kr_opt,
+                )?;
+                for h in parsed {
+                    self.play_handlers.push(PlayHandler {
+                        spec: h,
+                        role_name: Some(role_name.clone()),
+                        role_params: merged_overrides.clone(),
+                    });
+                }
+            }
+
+            // Load roles/<role>/tasks/main.{yml,yaml}.
+            let role_tasks =
+                if let Some(tasks_yaml) = load_role_yaml(role_name, "tasks", self.options)? {
+                    parse_tasks_yaml_with_keyring(
+                        &tasks_yaml,
+                        &format!("roles/{role_name}/tasks/main.yml"),
+                        kr_opt,
+                    )?
+                } else {
+                    Vec::new()
+                };
+
+            let prev_role = self.current_role.replace(role_name.clone());
+            let mut task_res = Ok(());
+            for task in &role_tasks {
+                if *self.play_ended {
+                    break;
+                }
+                if let Err(e) = self.run_task_spec(
+                    task,
+                    &effective_tags,
+                    inherited_vars,
+                    &merged_overrides,
+                    &effective_when,
+                    inherited_no_log,
+                    inherited_any_errors_fatal,
+                    false,
+                ) {
+                    task_res = Err(e);
+                    break;
+                }
+            }
+            self.current_role = prev_role;
+            task_res
+        })();
+        self.active_role_stack.pop();
+        run_res?;
         self.executed_roles.insert(role_sig);
-
-        let mut effective_tags = inherited_tags.to_vec();
-        effective_tags.extend(role_ref.tags.iter().cloned());
-
-        let mut effective_when = inherited_when.to_vec();
-        effective_when.extend(role_ref.when.iter().cloned());
-
-        // Execute declared role dependencies BEFORE this role's own tasks (depth-first, matching Ansible).
-        for dep in &role_meta.dependencies {
-            if *self.play_ended {
-                break;
-            }
-            self.run_role(
-                dep,
-                &effective_tags,
-                inherited_vars,
-                &merged_overrides,
-                &effective_when,
-                inherited_no_log,
-                inherited_any_errors_fatal,
-                depth + 1,
-            )?;
-        }
-
-        // Load roles/<role>/defaults/main.{yml,yaml} (lowest precedence).
-        if let Some(defaults_yaml) = load_role_yaml(role_name, "defaults", self.options)? {
-            let parsed = parse_vars_yaml_with_keyring(
-                &defaults_yaml,
-                &format!("roles/{role_name}/defaults/main.yml"),
-                kr_opt,
-            )?;
-            for (k, v) in parsed {
-                self.role_defaults.insert(k, v);
-            }
-        }
-
-        // Load roles/<role>/vars/main.{yml,yaml} (high precedence, overrides inventory & play vars).
-        if let Some(vars_yaml) = load_role_yaml(role_name, "vars", self.options)? {
-            let parsed = parse_vars_yaml_with_keyring(
-                &vars_yaml,
-                &format!("roles/{role_name}/vars/main.yml"),
-                kr_opt,
-            )?;
-            for (k, v) in parsed {
-                self.role_vars.insert(k, v);
-            }
-        }
-
-        // Load roles/<role>/handlers/main.{yml,yaml} and register into play handlers.
-        if let Some(handlers_yaml) = load_role_yaml(role_name, "handlers", self.options)? {
-            let parsed = parse_tasks_yaml_with_keyring(
-                &handlers_yaml,
-                &format!("roles/{role_name}/handlers/main.yml"),
-                kr_opt,
-            )?;
-            for h in parsed {
-                self.play_handlers.push(PlayHandler {
-                    spec: h,
-                    role_name: Some(role_name.clone()),
-                    role_params: merged_overrides.clone(),
-                });
-            }
-        }
-
-        // Load roles/<role>/tasks/main.{yml,yaml}.
-        let role_tasks = if let Some(tasks_yaml) = load_role_yaml(role_name, "tasks", self.options)?
-        {
-            parse_tasks_yaml_with_keyring(
-                &tasks_yaml,
-                &format!("roles/{role_name}/tasks/main.yml"),
-                kr_opt,
-            )?
-        } else {
-            Vec::new()
-        };
-
-        let prev_role = self.current_role.replace(role_name.clone());
-        for task in &role_tasks {
-            if *self.play_ended {
-                break;
-            }
-            self.run_task_spec(
-                task,
-                &effective_tags,
-                inherited_vars,
-                &merged_overrides,
-                &effective_when,
-                inherited_no_log,
-                inherited_any_errors_fatal,
-                false,
-            )?;
-        }
-        self.current_role = prev_role;
         Ok(())
     }
 
@@ -1320,6 +1393,16 @@ impl PlayState<'_> {
                         .entry(outcome.facts_target_host.clone())
                         .or_default()
                         .insert(k.clone());
+                }
+                if k == "ansible_facts" {
+                    if let (Some(Value::Object(existing)), Value::Object(incoming)) =
+                        (entry.get_mut("ansible_facts"), &v)
+                    {
+                        for (fk, fv) in incoming {
+                            existing.insert(fk.clone(), fv.clone());
+                        }
+                        continue;
+                    }
                 }
                 entry.insert(k, v);
             }
@@ -3197,4 +3280,210 @@ fn extract_meta_action(args: &Value) -> String {
             .to_string(),
         _ => String::new(),
     }
+}
+
+/// Per-host execution result for an `ansible-rs adhoc` invocation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdhocHostResult {
+    pub host: String,
+    pub status: TaskStatus,
+    pub changed: bool,
+    pub failed: bool,
+    pub skipped: bool,
+    pub msg: Option<String>,
+    pub diff: Option<String>,
+    pub data: BTreeMap<String, Value>,
+}
+
+/// Complete structured report for an `ansible-rs adhoc` command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdhocReport {
+    pub pattern: String,
+    pub module: String,
+    pub matched_hosts: Vec<String>,
+    pub check_mode: bool,
+    pub diff_mode: bool,
+    pub hosts: BTreeMap<String, AdhocHostResult>,
+    pub recap: BTreeMap<String, HostRecap>,
+    pub succeeded: bool,
+}
+
+/// Parse an ad-hoc `-a "<args>"` string for a normalized Ansible module name.
+///
+/// Supports:
+/// - JSON object args (`{"path": "/tmp/x", "state": "touch"}`)
+/// - Raw command strings for `command`, `shell`, and `raw` (extracting optional `chdir=`/`creates=`/`removes=`/`executable=` keys on `command`/`shell`)
+/// - Ansible `key=value` shorthand for all other modules (`ping`, `copy`, `file`, `setup`, `stat`, `ini_file`, `patch`, etc.)
+pub fn parse_adhoc_args(module: &str, raw_args: Option<&str>) -> Result<Value, AnsibleError> {
+    let norm = normalize_module_name(module);
+    let Some(s) = raw_args.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Value::Object(Map::new()));
+    };
+
+    if s.starts_with('{') && s.ends_with('}') {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(s) {
+            return Ok(Value::Object(obj));
+        }
+    }
+
+    if norm == "raw" {
+        return Ok(Value::String(s.to_string()));
+    }
+
+    if matches!(norm.as_str(), "command" | "shell") {
+        let tokens = split_tokens(s);
+        let mut opts = Map::new();
+        let mut cmd_parts = Vec::new();
+        let mut saw_cmd = false;
+        for tok in tokens {
+            if !saw_cmd {
+                if let Some((k, v)) = tok.split_once('=') {
+                    if matches!(k, "chdir" | "creates" | "removes" | "executable") {
+                        let clean_v = v
+                            .strip_prefix('"')
+                            .and_then(|x| x.strip_suffix('"'))
+                            .or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
+                            .unwrap_or(v);
+                        opts.insert(k.to_string(), Value::String(clean_v.to_string()));
+                        continue;
+                    }
+                }
+            }
+            saw_cmd = true;
+            cmd_parts.push(tok);
+        }
+        if opts.is_empty() {
+            return Ok(Value::String(s.to_string()));
+        }
+        opts.insert("cmd".to_string(), Value::String(cmd_parts.join(" ")));
+        return Ok(Value::Object(opts));
+    }
+
+    Ok(Value::Object(parse_free_form_kv(s)))
+}
+
+/// Execute an Ansible ad-hoc command across hosts matching `pattern` (`ansible <pattern> -m <module> -a "<args>"`).
+pub fn run_adhoc(
+    inventory: &Inventory,
+    pattern: &str,
+    module: &str,
+    raw_args: Option<&str>,
+    options: &RunOptions,
+) -> Result<AdhocReport, AnsibleError> {
+    let norm_module = normalize_module_name(module);
+    let parsed_args = parse_adhoc_args(&norm_module, raw_args)?;
+
+    let matched = inventory.match_hosts(pattern)?;
+    let matched_hosts: Vec<String> = match &options.limit {
+        Some(lim) if !lim.trim().is_empty() => {
+            let lim_set: BTreeSet<String> = inventory.match_hosts(lim)?.into_iter().collect();
+            matched
+                .into_iter()
+                .filter(|h| lim_set.contains(h))
+                .collect()
+        }
+        _ => matched,
+    };
+
+    if matched_hosts.is_empty() {
+        return Ok(AdhocReport {
+            pattern: pattern.to_string(),
+            module: norm_module,
+            matched_hosts,
+            check_mode: options.check_mode,
+            diff_mode: options.diff_mode,
+            hosts: BTreeMap::new(),
+            recap: BTreeMap::new(),
+            succeeded: true,
+        });
+    }
+
+    let task = TaskSpec {
+        name: norm_module.clone(),
+        action: TaskAction::Module {
+            name: norm_module.clone(),
+            args: parsed_args,
+        },
+        when: Vec::new(),
+        loop_items: None,
+        loop_var: "item".to_string(),
+        loop_control: LoopControl::default(),
+        register: None,
+        changed_when: None,
+        failed_when: None,
+        until: None,
+        retries: None,
+        delay: None,
+        delegate_to: None,
+        delegate_facts: None,
+        run_once: false,
+        notify: Vec::new(),
+        listen: Vec::new(),
+        tags: Vec::new(),
+        ignore_errors: false,
+        vars: BTreeMap::new(),
+        check_mode: None,
+        r#become: None,
+        become_user: None,
+        no_log: None,
+        any_errors_fatal: None,
+    };
+
+    let play = Play {
+        name: format!("Ansible Ad-Hoc ({pattern})"),
+        hosts: pattern.to_string(),
+        import_playbook: None,
+        when: Vec::new(),
+        vars: BTreeMap::new(),
+        vars_files: Vec::new(),
+        vars_file_groups: Vec::new(),
+        gather_facts: false,
+        fact_path: None,
+        r#become: options.r#become,
+        become_user: options.become_user.clone(),
+        tags: Vec::new(),
+        roles: Vec::new(),
+        pre_tasks: Vec::new(),
+        tasks: vec![task],
+        post_tasks: Vec::new(),
+        handlers: Vec::new(),
+        connection: None,
+        check_mode: None,
+        any_errors_fatal: None,
+        no_log: None,
+        serial: Vec::new(),
+        max_fail_percentage: None,
+    };
+
+    let pb = Playbook { plays: vec![play] };
+    let report = run_playbook(inventory, &pb, options)?;
+    let succeeded = report.succeeded();
+
+    let mut hosts = BTreeMap::new();
+    for rec in report.tasks {
+        hosts.insert(
+            rec.host.clone(),
+            AdhocHostResult {
+                host: rec.host,
+                status: rec.status,
+                changed: rec.changed,
+                failed: rec.failed,
+                skipped: rec.skipped,
+                msg: rec.msg,
+                diff: rec.diff,
+                data: rec.data,
+            },
+        );
+    }
+
+    Ok(AdhocReport {
+        pattern: pattern.to_string(),
+        module: norm_module,
+        matched_hosts,
+        check_mode: options.check_mode,
+        diff_mode: options.diff_mode,
+        hosts,
+        recap: report.recap,
+        succeeded,
+    })
 }

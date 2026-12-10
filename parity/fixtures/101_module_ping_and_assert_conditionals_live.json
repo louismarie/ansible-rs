@@ -1,0 +1,16 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Test ansible.builtin.ping (default, custom, crash rescue) and complex assert filters\n  hosts: localhost\n  gather_facts: false\n  vars:\n    nodes:\n      - { name: n1, active: true, weight: 10 }\n      - { name: n2, active: false, weight: 5 }\n      - { name: n3, active: true, weight: 20 }\n  tasks:\n    - name: Default ping\n      ansible.builtin.ping:\n      register: p_def\n    - name: Custom data ping\n      ansible.builtin.ping:\n        data: alive_v6\n      register: p_custom\n    - name: Crash ping caught by block rescue\n      block:\n        - name: Trigger ping crash\n          ansible.builtin.ping:\n            data: crash\n      rescue:\n        - name: Record crash handled\n          set_fact:\n            crash_handled: true\n    - name: Assert ping outputs and Jinja2 pipeline expressions\n      ansible.builtin.assert:\n        that:\n          - p_def.ping == 'pong'\n          - not p_def.changed\n          - p_custom.ping == 'alive_v6'\n          - crash_handled | bool\n          - (nodes | selectattr('active', 'equalto', true) | map(attribute='name') | list) == ['n1', 'n3']\n        quiet: true\n    - name: Write verification marker\n      ansible.builtin.copy:\n        content: \"{{ p_def.ping }}:{{ p_custom.ping }}:{{ crash_handled }}\\n\"\n        dest: /out/ping_ok.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 1, "failed": 0, "rescued": 1 }
+  },
+  "expected_files": {
+    "out/ping_ok.txt": {
+      "exists": true,
+      "content": "pong:alive_v6:True\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

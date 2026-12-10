@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/app.conf": "# app config\nhost = 0.0.0.0\nport = 8000\nworkers = 2\nlog_level = info\n"
+  },
+  "inline_files": {
+    "files/upgrade.patch": "--- a/etc/app.conf\n+++ b/etc/app.conf\n@@ -1,5 +1,6 @@\n # app config\n host = 0.0.0.0\n-port = 8000\n-workers = 2\n+port = 9090\n+workers = 8\n+tls = true\n log_level = info\n"
+  },
+  "playbook": "- name: Apply unified diff patch with strip, check/diff, backup, and idempotency\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Apply unified diff patch with strip=1 and backup\n      ansible.builtin.patch:\n        src: upgrade.patch\n        basedir: /\n        strip: 1\n        backup: true\n      register: patch_res\n    - name: Clean backup file if created\n      ansible.builtin.file:\n        path: \"{{ patch_res.backup_file }}\"\n        state: absent\n      when: patch_res.backup_file is defined\n",
+  "expected_recap": {
+    "localhost": { "ok": 2, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "etc/app.conf": {
+      "exists": true,
+      "content": "# app config\nhost = 0.0.0.0\nport = 9090\nworkers = 8\ntls = true\nlog_level = info\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true,
+  "skip_live_oracle_playbook": true
+}

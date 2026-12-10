@@ -633,3 +633,201 @@ fn cli_lint_returns_structured_json_and_deterministic_exit_codes() {
     assert_eq!(good_json["error_count"], 0);
     assert_eq!(good_json["warning_count"], 0);
 }
+
+#[test]
+fn cli_adhoc_patterns_modules_check_diff_and_json() {
+    let tmp = TempDir::new().expect("tmp");
+    let sandbox = TempDir::new().expect("sandbox");
+    let inv = tmp.path().join("hosts.ini");
+    fs::write(
+        &inv,
+        "[web]\nweb1\nweb2\n[staging]\nweb2\n[db]\ndb1\ndb2\n[prod]\nweb1\ndb1\n",
+    )
+    .expect("inv");
+
+    // 1. adhoc ping across web:!staging with --json
+    let ping = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["adhoc", "web:!staging", "-i"])
+        .arg(&inv)
+        .args(["-m", "ping", "-f", "2", "--json"])
+        .output()
+        .expect("adhoc ping");
+    assert!(
+        ping.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ping.stderr)
+    );
+    let ping_json: Value = serde_json::from_slice(&ping.stdout).expect("ping json");
+    assert_eq!(ping_json["succeeded"], true);
+    assert_eq!(ping_json["matched_hosts"], serde_json::json!(["web1"]));
+    assert_eq!(ping_json["hosts"]["web1"]["data"]["ping"], "pong");
+
+    // 2. adhoc raw across db:&prod
+    let raw = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["adhoc", "db:&prod", "-i"])
+        .arg(&inv)
+        .args(["-m", "raw", "-a", "echo adhoc_raw_42"])
+        .output()
+        .expect("adhoc raw");
+    assert!(raw.status.success());
+    let raw_str = String::from_utf8_lossy(&raw.stdout);
+    assert!(raw_str.contains("db1 | CHANGED | rc=0 >>"));
+    assert!(raw_str.contains("adhoc_raw_42"));
+
+    // 3. adhoc copy --check --diff then real apply + stat
+    let copy_check = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["adhoc", "web1,db2", "-i"])
+        .arg(&inv)
+        .args([
+            "-m",
+            "copy",
+            "-a",
+            "content='hi from adhoc' dest=/etc/adhoc.txt mode=0644",
+            "--check",
+            "--diff",
+            "--sandbox",
+        ])
+        .arg(sandbox.path())
+        .output()
+        .expect("adhoc copy check");
+    assert!(copy_check.status.success());
+    assert!(String::from_utf8_lossy(&copy_check.stdout).contains("+hi from adhoc"));
+    assert!(!sandbox.path().join("etc/adhoc.txt").exists());
+
+    let copy_real = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["adhoc", "web1", "-i"])
+        .arg(&inv)
+        .args([
+            "-m",
+            "copy",
+            "-a",
+            "content='hi from adhoc' dest=/etc/adhoc.txt mode=0644",
+            "--sandbox",
+        ])
+        .arg(sandbox.path())
+        .output()
+        .expect("adhoc copy real");
+    assert!(copy_real.status.success());
+    assert_eq!(
+        fs::read_to_string(sandbox.path().join("etc/adhoc.txt")).expect("read"),
+        "hi from adhoc"
+    );
+
+    // 4. adhoc setup with filter + custom fact_path
+    let facts_dir = sandbox.path().join("etc/ansible/facts.d");
+    fs::create_dir_all(&facts_dir).expect("mkdir facts");
+    fs::write(facts_dir.join("app.fact"), r#"{"env":"canary"}"#).expect("write fact");
+    let setup_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["adhoc", "web1", "-i"])
+        .arg(&inv)
+        .args([
+            "-m",
+            "setup",
+            "-a",
+            "fact_path=/etc/ansible/facts.d filter=ansible_local",
+            "--json",
+            "--sandbox",
+        ])
+        .arg(sandbox.path())
+        .output()
+        .expect("adhoc setup");
+    assert!(setup_out.status.success());
+    let setup_json: Value = serde_json::from_slice(&setup_out.stdout).expect("setup json");
+    assert_eq!(
+        setup_json["hosts"]["web1"]["data"]["ansible_facts"]["ansible_local"]["app"]["env"],
+        "canary"
+    );
+
+    // 5. Failing adhoc command returns exit code 2
+    let fail_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["adhoc", "web1", "-i"])
+        .arg(&inv)
+        .args(["-m", "ping", "-a", "data=crash"])
+        .output()
+        .expect("adhoc fail");
+    assert_eq!(fail_out.status.code(), Some(2));
+}
+
+#[test]
+fn cli_galaxy_list_and_check_requirements_and_cycle_detection() {
+    let tmp = TempDir::new().expect("tmp");
+    let roles_dir = tmp.path().join("roles");
+    let req_file = tmp.path().join("requirements.yml");
+
+    fs::create_dir_all(roles_dir.join("base/tasks")).expect("mkdir");
+    fs::create_dir_all(roles_dir.join("web/meta")).expect("mkdir");
+    fs::create_dir_all(roles_dir.join("web/tasks")).expect("mkdir");
+    fs::write(
+        roles_dir.join("base/tasks/main.yml"),
+        "- debug: { msg: b }\n",
+    )
+    .expect("w");
+    fs::write(
+        roles_dir.join("web/meta/main.yml"),
+        "dependencies:\n  - role: base\n",
+    )
+    .expect("w");
+    fs::write(
+        roles_dir.join("web/tasks/main.yml"),
+        "- debug: { msg: w }\n",
+    )
+    .expect("w");
+    fs::write(
+        &req_file,
+        "roles:\n  - name: base\n    version: v1.0.0\n  - name: web\ncollections:\n  - name: ansible.posix\n",
+    )
+    .expect("req");
+
+    // 1. galaxy list --json
+    let list_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["galaxy", "list", "-p"])
+        .arg(&roles_dir)
+        .args(["-r"])
+        .arg(&req_file)
+        .arg("--json")
+        .output()
+        .expect("galaxy list");
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("list json");
+    assert_eq!(
+        list_json["installed_roles"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        list_json["requirements"]["collections"][0]["name"],
+        "ansible.posix"
+    );
+
+    // 2. galaxy check passes (exit 0)
+    let check_ok = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["galaxy", "check", "-p"])
+        .arg(&roles_dir)
+        .args(["-r"])
+        .arg(&req_file)
+        .arg("--json")
+        .output()
+        .expect("galaxy check ok");
+    assert_eq!(check_ok.status.code(), Some(0));
+    let ok_json: Value = serde_json::from_slice(&check_ok.stdout).expect("ok json");
+    assert_eq!(ok_json["passed"], true);
+
+    // 3. Introduce cycle base -> web -> base -> galaxy check fails (exit 2)
+    fs::create_dir_all(roles_dir.join("base/meta")).expect("mkdir");
+    fs::write(
+        roles_dir.join("base/meta/main.yml"),
+        "dependencies:\n  - role: web\n",
+    )
+    .expect("w");
+    let check_fail = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["galaxy", "check", "-p"])
+        .arg(&roles_dir)
+        .args(["-r"])
+        .arg(&req_file)
+        .arg("--json")
+        .output()
+        .expect("galaxy check fail");
+    assert_eq!(check_fail.status.code(), Some(2));
+    let fail_json: Value = serde_json::from_slice(&check_fail.stdout).expect("fail json");
+    assert_eq!(fail_json["passed"], false);
+    assert!(!fail_json["cycles"].as_array().expect("cycles").is_empty());
+}

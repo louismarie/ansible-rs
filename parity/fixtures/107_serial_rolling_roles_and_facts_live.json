@@ -1,0 +1,24 @@
+{
+  "inventory": "[web]\nweb1\nweb2\nweb3\nweb4\n",
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "roles/canary/tasks/main.yml": "- name: Assert facts available in serial batch\n  ansible.builtin.assert:\n    that:\n      - ansible_facts.os_family is defined\n      - ansible_facts.kernel is defined\n    quiet: true\n- name: Record batch deployment for host\n  ansible.builtin.copy:\n    content: \"{{ inventory_hostname }}:{{ ansible_play_batch | join(',') }}\\n\"\n    dest: \"/out/rollout_{{ inventory_hostname }}.txt\"\n    mode: \"0644\"\n  notify: mark batch flushed\n",
+    "roles/canary/handlers/main.yml": "- name: mark batch flushed\n  ansible.builtin.copy:\n    content: \"flushed={{ inventory_hostname }}\\n\"\n    dest: \"/out/flushed_{{ inventory_hostname }}.txt\"\n    mode: \"0644\"\n"
+  },
+  "playbook": "- name: Serial rolling deployment with gather_facts, roles, assert, and per-batch handlers\n  hosts: web\n  serial:\n    - 1\n    - \"50%\"\n  gather_facts: true\n  roles:\n    - canary\n",
+  "expected_recap": {
+    "web1": { "ok": 4, "changed": 2, "failed": 0 },
+    "web2": { "ok": 4, "changed": 2, "failed": 0 },
+    "web3": { "ok": 4, "changed": 2, "failed": 0 },
+    "web4": { "ok": 4, "changed": 2, "failed": 0 }
+  },
+  "expected_files": {
+    "out/rollout_web1.txt": { "exists": true, "content": "web1:web1\n", "mode": "0644" },
+    "out/rollout_web2.txt": { "exists": true, "content": "web2:web2,web3\n", "mode": "0644" },
+    "out/rollout_web3.txt": { "exists": true, "content": "web3:web2,web3\n", "mode": "0644" },
+    "out/rollout_web4.txt": { "exists": true, "content": "web4:web4\n", "mode": "0644" },
+    "out/flushed_web1.txt": { "exists": true, "content": "flushed=web1\n", "mode": "0644" },
+    "out/flushed_web4.txt": { "exists": true, "content": "flushed=web4\n", "mode": "0644" }
+  },
+  "verify_idempotent": true
+}

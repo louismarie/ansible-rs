@@ -122,6 +122,8 @@ pub struct Play {
     /// Structured `vars_files` entries supporting Ansible's fallback lists (`- [first.yml, fallback.yml]`).
     pub vars_file_groups: Vec<Vec<String>>,
     pub gather_facts: bool,
+    #[serde(default)]
+    pub fact_path: Option<String>,
     pub r#become: bool,
     pub become_user: Option<String>,
     pub tags: Vec<String>,
@@ -476,6 +478,7 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
             vars_files: Vec::new(),
             vars_file_groups: Vec::new(),
             gather_facts: false,
+            fact_path: None,
             r#become: false,
             become_user: None,
             tags,
@@ -533,6 +536,9 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         .remove("gather_facts")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let fact_path = map
+        .remove("fact_path")
+        .and_then(|v| v.as_str().map(String::from));
 
     let r#become = map
         .remove("become")
@@ -576,6 +582,7 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         vars_files,
         vars_file_groups,
         gather_facts,
+        fact_path,
         r#become,
         become_user,
         tags,
@@ -971,7 +978,7 @@ fn merge_extra_task_args(module_name: &str, raw_args: Value, extra: Map<String, 
             Value::Object(obj)
         }
         Value::String(s) => {
-            let mut obj = if matches!(module_name, "command" | "shell") {
+            let mut obj = if matches!(module_name, "command" | "shell" | "raw") {
                 let mut m = Map::new();
                 m.insert("cmd".to_string(), Value::String(s));
                 m

@@ -1,0 +1,16 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "inline_files": {
+    "roles/ssh_base/tasks/main.yml": "- name: Ensure ssh_root and fragments dir\n  ansible.builtin.file:\n    path: \"{{ item }}\"\n    state: directory\n    mode: \"0755\"\n  loop:\n    - \"{{ ssh_root }}\"\n    - \"{{ ssh_root }}/frags\"\n    - \"{{ ssh_root }}/facts.d\"\n- name: Write base fragment\n  ansible.builtin.copy:\n    content: \"os={{ ansible_facts.os_family }}\\nmgr={{ ansible_facts.pkg_mgr }}\\n\"\n    dest: \"{{ ssh_root }}/frags/01_base.txt\"\n    mode: \"0644\"\n",
+    "roles/ssh_app/meta/main.yml": "dependencies:\n  - role: ssh_base\n",
+    "roles/ssh_app/tasks/main.yml": "- name: Write custom remote local fact\n  ansible.builtin.copy:\n    content: '{\"service\":\"gateway\",\"rev\":6}'\n    dest: \"{{ ssh_root }}/facts.d/gw.fact\"\n    mode: \"0644\"\n- name: Reload remote ansible_local facts\n  ansible.builtin.setup:\n    fact_path: \"{{ ssh_root }}/facts.d\"\n    filter: ansible_local\n- name: Write app fragment using remote local fact\n  ansible.builtin.copy:\n    content: \"svc={{ ansible_facts.ansible_local.gw.service }}\\nrev={{ ansible_local.gw.rev }}\\n\"\n    dest: \"{{ ssh_root }}/frags/02_app.txt\"\n    mode: \"0644\"\n- name: Assemble final remote config\n  ansible.builtin.assemble:\n    src: \"{{ ssh_root }}/frags\"\n    dest: \"{{ ssh_root }}/final.conf\"\n    remote_src: true\n    delimiter: '# ---'\n    mode: \"0644\"\n"
+  },
+  "playbook": "- name: Full-stack live Docker OpenSSH run with gather_facts, roles, setup local facts, ping, raw, assemble, slurp, fetch, and assert\n  hosts: targets\n  gather_facts: true\n  roles:\n    - ssh_app\n  tasks:\n    - name: Verify reachability with ping\n      ansible.builtin.ping:\n      register: p_res\n    - name: Probe remote uname via raw\n      ansible.builtin.raw: uname -s\n      register: raw_uname\n      changed_when: false\n    - name: Slurp assembled remote config\n      ansible.builtin.slurp:\n        src: \"{{ ssh_root }}/final.conf\"\n      register: slurped_cfg\n    - name: Fetch assembled remote config to controller\n      ansible.builtin.fetch:\n        src: \"{{ ssh_root }}/final.conf\"\n        dest: \"{{ fetch_dest }}\"\n        flat: true\n    - name: Assert full-stack SSH invariants\n      ansible.builtin.assert:\n        that:\n          - p_res.ping == 'pong'\n          - raw_uname.rc == 0\n          - \"'Linux' in raw_uname.stdout\"\n          - \"'svc=gateway' in (slurped_cfg.content | b64decode)\"\n          - \"'rev=6' in (slurped_cfg.content | b64decode)\"\n        quiet: true\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/frags/01_base.txt",
+    "/srv/app/frags/02_app.txt",
+    "/srv/app/facts.d/gw.fact",
+    "/srv/app/final.conf"
+  ]
+}

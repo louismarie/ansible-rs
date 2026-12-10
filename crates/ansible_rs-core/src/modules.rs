@@ -159,7 +159,19 @@ pub fn execute_module(
             let args = normalize_args_map(raw_args);
             mod_uri(&args, ctx)
         }
-        "setup" | "gather_facts" => mod_gather_facts(ctx),
+        "setup" | "gather_facts" => {
+            let args = normalize_args_map(raw_args);
+            mod_gather_facts(&args, ctx)
+        }
+        "ping" => {
+            let args = normalize_args_map(raw_args);
+            mod_ping(&args, ctx)
+        }
+        "raw" => mod_raw(raw_args, ctx),
+        "patch" => {
+            let args = normalize_args_map(raw_args);
+            mod_patch(&args, ctx)
+        }
         "stat" => {
             let args = normalize_args_map(raw_args);
             mod_stat(&args, ctx)
@@ -1440,6 +1452,7 @@ fn mod_assert(
         get_str_arg(args, &["fail_msg", "msg"]).unwrap_or_else(|| "Assertion failed".to_string());
     let success_msg =
         get_str_arg(args, &["success_msg"]).unwrap_or_else(|| "All assertions passed".to_string());
+    let quiet = get_bool_arg(args, "quiet", false);
 
     for cond in &conditions {
         let passed = match ctx
@@ -1471,7 +1484,15 @@ fn mod_assert(
     }
 
     let mut out = ModuleOutput::ok();
-    out.msg = Some(success_msg);
+    if quiet {
+        out.data
+            .insert("msg".to_string(), Value::String(success_msg));
+        out.data.insert("quiet".to_string(), Value::Bool(true));
+    } else {
+        out.msg = Some(success_msg);
+        out.data
+            .insert("evaluated_to".to_string(), Value::Bool(true));
+    }
     Ok(out)
 }
 
@@ -1998,12 +2019,14 @@ fn mod_ini_file(
     let Some(raw_path) = get_str_arg(args, &["path", "dest"]) else {
         return Ok(ModuleOutput::failed("ini_file module requires 'path'"));
     };
-    let section = get_str_arg(args, &["section"]);
-    let option = get_str_arg(args, &["option"]);
+    let section = get_str_arg(args, &["section"]).filter(|s| !s.is_empty());
+    let option = get_str_arg(args, &["option"]).filter(|s| !s.is_empty());
     let value = get_str_arg(args, &["value"]);
     let state = get_str_arg(args, &["state"]).unwrap_or_else(|| "present".to_string());
     let create = get_bool_arg(args, "create", true);
     let no_extra_spaces = get_bool_arg(args, "no_extra_spaces", false);
+    let allow_no_value = get_bool_arg(args, "allow_no_value", false);
+    let backup = get_bool_arg(args, "backup", false);
     let desired_mode = match args.get("mode") {
         Some(v) if !v.is_null() => Some(parse_mode(v)?),
         _ => None,
@@ -2046,7 +2069,8 @@ fn mod_ini_file(
             if let Some(opt_name) = &option {
                 let desired_line = match &value {
                     Some(v) => format!("{opt_name}{sep}{v}"),
-                    None => opt_name.clone(),
+                    None if allow_no_value => opt_name.clone(),
+                    None => format!("{opt_name}{sep}"),
                 };
                 if let Some(start) = sec_start {
                     // Search existing option within section [start..sec_end)
@@ -2161,6 +2185,12 @@ fn mod_ini_file(
             ));
         }
         if !ctx.check_mode {
+            if backup && existed {
+                let backup_path = format_backup_path(&raw_path);
+                write_target_bytes(&backup_path, before_text.as_bytes(), None, ctx)?;
+                out.data
+                    .insert("backup_file".to_string(), Value::String(backup_path));
+            }
             write_target_bytes(&raw_path, after_text.as_bytes(), desired_mode, ctx)?;
         }
     } else if let Some(mode) = desired_mode {
@@ -2344,18 +2374,64 @@ fn mod_fail(args: &Map<String, Value>) -> Result<ModuleOutput, AnsibleError> {
 
 // ---------- Module: setup / gather_facts ----------
 
-fn mod_gather_facts(ctx: &ModuleContext<'_>) -> Result<ModuleOutput, AnsibleError> {
-    let gathered = facts::gather_local_facts(ctx.inventory_host);
+fn mod_gather_facts(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let fact_path_arg = get_str_arg(args, &["fact_path"]);
+    let filter_patterns: Vec<String> = match args.get("filter") {
+        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let gathered_raw = if let Some(transport) = ctx.transport {
+        facts::gather_remote_facts(
+            transport,
+            ctx.inventory_host,
+            fact_path_arg.as_deref(),
+            ctx.use_become,
+            ctx.become_user,
+        )?
+    } else {
+        let resolved_fp = match &fact_path_arg {
+            Some(fp) => resolve_target_path(fp, ctx.target_root, ctx.base_dir)?,
+            None => match ctx.target_root {
+                Some(root) => root.join(facts::DEFAULT_FACT_PATH.trim_start_matches('/')),
+                None => PathBuf::from(facts::DEFAULT_FACT_PATH),
+            },
+        };
+        facts::gather_local_facts_with_options(
+            ctx.inventory_host,
+            Some(&resolved_fp),
+            ctx.allow_commands,
+        )
+    };
+
+    let gathered = facts::filter_facts(gathered_raw, &filter_patterns);
+
     let mut out = ModuleOutput::ok();
     let mut nested = Map::new();
+    let mut returned_facts = Map::new();
     for (k, v) in gathered {
-        out.facts.insert(format!("ansible_{k}"), v.clone());
+        let top_key = if k.starts_with("ansible_") {
+            k.clone()
+        } else {
+            format!("ansible_{k}")
+        };
+        out.facts.insert(top_key.clone(), v.clone());
+        returned_facts.insert(top_key, v.clone());
         nested.insert(k, v);
     }
-    let facts_val = Value::Object(nested);
     out.facts
-        .insert("ansible_facts".to_string(), facts_val.clone());
-    out.data.insert("ansible_facts".to_string(), facts_val);
+        .insert("ansible_facts".to_string(), Value::Object(nested));
+    out.data
+        .insert("ansible_facts".to_string(), Value::Object(returned_facts));
     Ok(out)
 }
 
@@ -5008,4 +5084,707 @@ fn mod_assemble(
     }
 
     Ok(out)
+}
+
+// ---------- Module: ping ----------
+
+fn mod_ping(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let data = get_str_arg(args, &["data"]).unwrap_or_else(|| "pong".to_string());
+    if data == "crash" {
+        return Ok(ModuleOutput::failed("boom"));
+    }
+    if let Some(transport) = ctx.transport {
+        let res = transport.exec_command("true", None, ctx.use_become, ctx.become_user)?;
+        if res.rc != 0 {
+            return Ok(ModuleOutput::failed(format!(
+                "ping transport check failed (rc={}): {}",
+                res.rc,
+                res.stderr.trim()
+            )));
+        }
+    }
+    let mut out = ModuleOutput::ok();
+    out.data.insert("ping".to_string(), Value::String(data));
+    Ok(out)
+}
+
+// ---------- Module: raw ----------
+
+fn mod_raw(raw_args: &Value, ctx: &ModuleContext<'_>) -> Result<ModuleOutput, AnsibleError> {
+    let (cmd_str, executable) = match raw_args {
+        Value::String(s) => (s.clone(), None),
+        Value::Object(map) => {
+            let cmd = get_str_arg(map, &["cmd", "_raw_params", "free_form"]).unwrap_or_default();
+            let exe = get_str_arg(map, &["executable"]);
+            (cmd, exe)
+        }
+        _ => (String::new(), None),
+    };
+
+    if cmd_str.trim().is_empty() {
+        return Ok(ModuleOutput::failed("raw module requires a command string"));
+    }
+
+    if ctx.check_mode {
+        let mut out = ModuleOutput::skipped("raw skipped in check mode");
+        out.data.insert("cmd".to_string(), Value::String(cmd_str));
+        return Ok(out);
+    }
+
+    if !ctx.allow_commands {
+        let mut out = ModuleOutput::skipped("command execution disabled in safe planner mode");
+        out.data.insert("cmd".to_string(), Value::String(cmd_str));
+        return Ok(out);
+    }
+
+    let (rc, stdout_raw, stderr_raw) = if let Some(transport) = ctx.transport {
+        let remote_cmd = match &executable {
+            Some(exe) if !exe.is_empty() => {
+                format!("{} -c {}", shell_escape(exe), shell_escape(&cmd_str))
+            }
+            _ => cmd_str.clone(),
+        };
+        let res = transport.exec_command(&remote_cmd, None, ctx.use_become, ctx.become_user)?;
+        (res.rc, res.stdout, res.stderr)
+    } else {
+        let mut command = if ctx.use_become {
+            let mut c = Command::new("sudo");
+            c.arg("-n");
+            if let Some(u) = ctx.become_user.filter(|s| !s.is_empty()) {
+                c.arg("-u").arg(u);
+            }
+            c.arg("--")
+                .arg(executable.as_deref().unwrap_or("sh"))
+                .arg("-c")
+                .arg(&cmd_str);
+            c
+        } else {
+            let mut c = Command::new(executable.as_deref().unwrap_or("sh"));
+            c.arg("-c").arg(&cmd_str);
+            c
+        };
+        if let Some(root) = ctx.target_root {
+            command.current_dir(root);
+        }
+        let output = command.output().map_err(|e| {
+            AnsibleError::module("raw", format!("failed to execute '{cmd_str}': {e}"))
+        })?;
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    let stdout_lines: Vec<Value> = stdout_raw
+        .trim_end_matches('\n')
+        .lines()
+        .map(|l| Value::String(l.to_string()))
+        .collect();
+    let stderr_lines: Vec<Value> = stderr_raw
+        .trim_end_matches('\n')
+        .lines()
+        .map(|l| Value::String(l.to_string()))
+        .collect();
+
+    let mut out = ModuleOutput::ok();
+    out.changed = true;
+    out.failed = rc != 0;
+    if out.failed {
+        out.msg = Some(format!("non-zero return code: {rc}"));
+    }
+    out.data.insert("rc".to_string(), Value::Number(rc.into()));
+    out.data
+        .insert("stdout".to_string(), Value::String(stdout_raw));
+    out.data
+        .insert("stderr".to_string(), Value::String(stderr_raw));
+    out.data
+        .insert("stdout_lines".to_string(), Value::Array(stdout_lines));
+    out.data
+        .insert("stderr_lines".to_string(), Value::Array(stderr_lines));
+    Ok(out)
+}
+
+// ---------- Module: patch (pure Rust unified diff applier with idempotent dry-run) ----------
+
+#[derive(Debug, Clone)]
+struct PatchHunk {
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+    lines: Vec<PatchLine>,
+}
+
+#[derive(Debug, Clone)]
+enum PatchLine {
+    Context(String),
+    Remove(String),
+    Add(String),
+    NoNewlineAfterPrev,
+}
+
+#[derive(Debug, Clone)]
+struct FilePatch {
+    old_path: String,
+    new_path: String,
+    hunks: Vec<PatchHunk>,
+}
+
+fn mod_patch(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let Some(raw_src) = get_str_arg(args, &["src"]) else {
+        return Ok(ModuleOutput::failed("patch module requires 'src'"));
+    };
+    let dest_opt = get_str_arg(args, &["dest"]);
+    let basedir_opt = get_str_arg(args, &["basedir"]);
+    if dest_opt.is_none() && basedir_opt.is_none() {
+        return Ok(ModuleOutput::failed(
+            "patch module requires either 'dest' or 'basedir'",
+        ));
+    }
+    let strip = args
+        .get("strip")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(0) as usize;
+    let remote_src = get_bool_arg(args, "remote_src", false);
+    let backup = get_bool_arg(args, "backup", false);
+    let ignore_whitespace = get_bool_arg(args, "ignore_whitespace", false);
+    let state = get_str_arg(args, &["state"]).unwrap_or_else(|| "present".to_string());
+    if state != "present" && state != "absent" {
+        return Ok(ModuleOutput::failed(format!(
+            "invalid state '{state}' for patch (expected 'present' or 'absent')"
+        )));
+    }
+    let reverse = state == "absent";
+
+    let patch_bytes = if remote_src {
+        match read_target_bytes(&raw_src, ctx)? {
+            Some(b) => b,
+            None => {
+                return Ok(ModuleOutput::failed(format!(
+                    "remote patch file '{raw_src}' not found"
+                )));
+            }
+        }
+    } else {
+        read_source_bytes(&raw_src, "files", ctx)?
+    };
+    let patch_text = String::from_utf8_lossy(&patch_bytes);
+    let file_patches = match parse_unified_diff(&patch_text) {
+        Ok(fps) if !fps.is_empty() => fps,
+        Ok(_) => {
+            return Ok(ModuleOutput::failed(format!(
+                "patch file '{raw_src}' contains no unified diff hunks"
+            )));
+        }
+        Err(msg) => return Ok(ModuleOutput::failed(msg)),
+    };
+
+    if dest_opt.is_some() && file_patches.len() > 1 {
+        return Ok(ModuleOutput::failed(
+            "patch with multiple files requires 'basedir' instead of single 'dest'",
+        ));
+    }
+
+    // Phase 1: Pure in-memory dry-run across ALL target files before mutating anything.
+    struct PlannedWrite {
+        target_path: String,
+        before: String,
+        after: String,
+        existed: bool,
+    }
+
+    let mut planned: Vec<PlannedWrite> = Vec::new();
+    let mut diffs: Vec<String> = Vec::new();
+
+    for fp in &file_patches {
+        let target_path = if let Some(ref d) = dest_opt {
+            d.clone()
+        } else if let Some(ref bd) = basedir_opt {
+            let header_path = if fp.new_path != "/dev/null" && !fp.new_path.is_empty() {
+                &fp.new_path
+            } else {
+                &fp.old_path
+            };
+            let stripped = match strip_path_components(header_path, strip) {
+                Ok(p) => p,
+                Err(msg) => return Ok(ModuleOutput::failed(msg)),
+            };
+            let base_clean = bd.trim_end_matches('/');
+            if base_clean.is_empty() {
+                format!("/{stripped}")
+            } else {
+                format!("{base_clean}/{stripped}")
+            }
+        } else {
+            return Ok(ModuleOutput::failed("missing dest/basedir"));
+        };
+
+        let existing_bytes = read_target_bytes(&target_path, ctx)?;
+        let existed = existing_bytes.is_some();
+        let before_text = existing_bytes
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+
+        match apply_file_patch(&before_text, fp, reverse, ignore_whitespace) {
+            Ok(after_text) => {
+                if after_text != before_text {
+                    if ctx.diff_mode {
+                        diffs.push(compute_unified_diff(
+                            &format!("before: {target_path}"),
+                            &before_text,
+                            &format!("after: {target_path}"),
+                            &after_text,
+                        ));
+                    }
+                    planned.push(PlannedWrite {
+                        target_path,
+                        before: before_text,
+                        after: after_text,
+                        existed,
+                    });
+                }
+            }
+            Err(apply_err) => {
+                // Idempotency check: if the opposite direction applies cleanly, the desired state is already present!
+                if apply_file_patch(&before_text, fp, !reverse, ignore_whitespace).is_ok() {
+                    continue;
+                }
+                return Ok(ModuleOutput::failed(format!(
+                    "failed to apply patch '{raw_src}' to '{target_path}': {apply_err}"
+                )));
+            }
+        }
+    }
+
+    let mut out = ModuleOutput::ok();
+    if let Some(ref d) = dest_opt {
+        out.data
+            .insert("dest".to_string(), Value::String(d.clone()));
+    }
+    if let Some(ref bd) = basedir_opt {
+        out.data
+            .insert("basedir".to_string(), Value::String(bd.clone()));
+    }
+    out.data
+        .insert("src".to_string(), Value::String(raw_src.clone()));
+
+    if planned.is_empty() {
+        out.changed = false;
+        out.msg = Some("patch already applied (no changes)".to_string());
+        return Ok(out);
+    }
+
+    out.changed = true;
+    out.msg = Some(if reverse {
+        "patch reversed".to_string()
+    } else {
+        "patch applied".to_string()
+    });
+    if !diffs.is_empty() {
+        out.diff = Some(diffs.join(""));
+    }
+
+    // Phase 2: Commit validated changes atomically (unless --check).
+    if !ctx.check_mode {
+        for pw in &planned {
+            if backup && pw.existed {
+                let backup_path = format_backup_path(&pw.target_path);
+                write_target_bytes(&backup_path, pw.before.as_bytes(), None, ctx)?;
+                out.data
+                    .insert("backup_file".to_string(), Value::String(backup_path));
+            }
+            write_target_bytes(&pw.target_path, pw.after.as_bytes(), None, ctx)?;
+        }
+    }
+
+    Ok(out)
+}
+
+fn strip_path_components(raw: &str, strip: usize) -> Result<String, String> {
+    let cleaned = raw.split('\t').next().unwrap_or(raw).trim();
+    let trimmed = cleaned.trim_start_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if strip >= parts.len() {
+        return Err(format!(
+            "cannot strip {strip} components from patch path '{cleaned}'"
+        ));
+    }
+    let remaining = &parts[strip..];
+    for seg in remaining {
+        if *seg == ".." {
+            return Err(format!(
+                "refusing path traversal '..' in patch path '{cleaned}'"
+            ));
+        }
+    }
+    Ok(remaining.join("/"))
+}
+
+fn parse_unified_diff(text: &str) -> Result<Vec<FilePatch>, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut files: Vec<FilePatch> = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines.get(i).copied().unwrap_or_default();
+        if let Some(old_raw) = line.strip_prefix("--- ") {
+            let next_line = lines.get(i + 1).copied().unwrap_or_default();
+            if let Some(new_raw) = next_line.strip_prefix("+++ ") {
+                let old_path = old_raw
+                    .split('\t')
+                    .next()
+                    .unwrap_or(old_raw)
+                    .trim()
+                    .to_string();
+                let new_path = new_raw
+                    .split('\t')
+                    .next()
+                    .unwrap_or(new_raw)
+                    .trim()
+                    .to_string();
+                i += 2;
+                let mut hunks = Vec::new();
+                while i < lines.len() {
+                    let cur = lines.get(i).copied().unwrap_or_default();
+                    if cur.starts_with("--- ") || cur.starts_with("diff ") {
+                        break;
+                    }
+                    if cur.starts_with("@@ ") {
+                        let (old_start, old_count, new_start, new_count) = parse_hunk_header(cur)?;
+                        i += 1;
+                        let mut hlines = Vec::new();
+                        let mut seen_old = 0usize;
+                        let mut seen_new = 0usize;
+                        while i < lines.len() {
+                            let hl = lines.get(i).copied().unwrap_or_default();
+                            if hl.starts_with("@@ ")
+                                || hl.starts_with("diff ")
+                                || (hl.starts_with("--- ")
+                                    && seen_old >= old_count
+                                    && seen_new >= new_count)
+                            {
+                                break;
+                            }
+                            if hl.starts_with('\\') {
+                                hlines.push(PatchLine::NoNewlineAfterPrev);
+                                i += 1;
+                                continue;
+                            }
+                            if seen_old >= old_count && seen_new >= new_count {
+                                break;
+                            }
+                            if let Some(rest) = hl.strip_prefix(' ') {
+                                hlines.push(PatchLine::Context(rest.to_string()));
+                                seen_old += 1;
+                                seen_new += 1;
+                                i += 1;
+                            } else if let Some(rest) = hl.strip_prefix('-') {
+                                hlines.push(PatchLine::Remove(rest.to_string()));
+                                seen_old += 1;
+                                i += 1;
+                            } else if let Some(rest) = hl.strip_prefix('+') {
+                                hlines.push(PatchLine::Add(rest.to_string()));
+                                seen_new += 1;
+                                i += 1;
+                            } else if hl.is_empty() && seen_old < old_count && seen_new < new_count
+                            {
+                                // Some editors strip trailing space on empty context lines.
+                                hlines.push(PatchLine::Context(String::new()));
+                                seen_old += 1;
+                                seen_new += 1;
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        hunks.push(PatchHunk {
+                            old_start,
+                            old_count,
+                            new_start,
+                            new_count,
+                            lines: hlines,
+                        });
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !hunks.is_empty() {
+                    files.push(FilePatch {
+                        old_path,
+                        new_path,
+                        hunks,
+                    });
+                }
+                continue;
+            }
+        }
+        // Headerless hunk-only patch (valid when single `dest:` is explicitly given)
+        if line.starts_with("@@ ") {
+            let mut hunks = Vec::new();
+            while i < lines.len() {
+                let cur = lines.get(i).copied().unwrap_or_default();
+                if !cur.starts_with("@@ ") {
+                    break;
+                }
+                let (old_start, old_count, new_start, new_count) = parse_hunk_header(cur)?;
+                i += 1;
+                let mut hlines = Vec::new();
+                let mut seen_old = 0usize;
+                let mut seen_new = 0usize;
+                while i < lines.len() {
+                    let hl = lines.get(i).copied().unwrap_or_default();
+                    if hl.starts_with("@@ ") || hl.starts_with("diff ") {
+                        break;
+                    }
+                    if hl.starts_with('\\') {
+                        hlines.push(PatchLine::NoNewlineAfterPrev);
+                        i += 1;
+                        continue;
+                    }
+                    if seen_old >= old_count && seen_new >= new_count {
+                        break;
+                    }
+                    if let Some(rest) = hl.strip_prefix(' ') {
+                        hlines.push(PatchLine::Context(rest.to_string()));
+                        seen_old += 1;
+                        seen_new += 1;
+                        i += 1;
+                    } else if let Some(rest) = hl.strip_prefix('-') {
+                        hlines.push(PatchLine::Remove(rest.to_string()));
+                        seen_old += 1;
+                        i += 1;
+                    } else if let Some(rest) = hl.strip_prefix('+') {
+                        hlines.push(PatchLine::Add(rest.to_string()));
+                        seen_new += 1;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                hunks.push(PatchHunk {
+                    old_start,
+                    old_count,
+                    new_start,
+                    new_count,
+                    lines: hlines,
+                });
+            }
+            if !hunks.is_empty() {
+                files.push(FilePatch {
+                    old_path: String::new(),
+                    new_path: String::new(),
+                    hunks,
+                });
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    Ok(files)
+}
+
+fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize), String> {
+    let rest = line
+        .strip_prefix("@@ ")
+        .ok_or_else(|| format!("malformed hunk header: {line}"))?;
+    let header_body = rest
+        .split(" @@")
+        .next()
+        .ok_or_else(|| format!("malformed hunk header (missing closing @@): {line}"))?;
+    let mut parts = header_body.split_whitespace();
+    let old_spec = parts
+        .next()
+        .and_then(|s| s.strip_prefix('-'))
+        .ok_or_else(|| format!("malformed old range in hunk header: {line}"))?;
+    let new_spec = parts
+        .next()
+        .and_then(|s| s.strip_prefix('+'))
+        .ok_or_else(|| format!("malformed new range in hunk header: {line}"))?;
+    let (os, oc) = parse_range(old_spec)?;
+    let (ns, nc) = parse_range(new_spec)?;
+    Ok((os, oc, ns, nc))
+}
+
+fn parse_range(spec: &str) -> Result<(usize, usize), String> {
+    if let Some((start_s, count_s)) = spec.split_once(',') {
+        let start = start_s
+            .parse::<usize>()
+            .map_err(|e| format!("invalid hunk start '{start_s}': {e}"))?;
+        let count = count_s
+            .parse::<usize>()
+            .map_err(|e| format!("invalid hunk count '{count_s}': {e}"))?;
+        Ok((start, count))
+    } else {
+        let start = spec
+            .parse::<usize>()
+            .map_err(|e| format!("invalid hunk start '{spec}': {e}"))?;
+        Ok((start, 1))
+    }
+}
+
+fn lines_equal(a: &str, b: &str, ignore_whitespace: bool) -> bool {
+    if !ignore_whitespace {
+        return a == b;
+    }
+    let norm = |s: &str| -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") };
+    norm(a) == norm(b)
+}
+
+fn apply_file_patch(
+    input: &str,
+    fp: &FilePatch,
+    reverse: bool,
+    ignore_whitespace: bool,
+) -> Result<String, String> {
+    let mut trailing_nl = input.ends_with('\n');
+    let mut doc_lines: Vec<String> = if input.is_empty() {
+        Vec::new()
+    } else {
+        input.lines().map(String::from).collect()
+    };
+
+    let mut line_offset: isize = 0;
+
+    for (hunk_idx, hunk) in fp.hunks.iter().enumerate() {
+        let (expected_start, expected_old, replacement, new_has_no_nl) =
+            build_hunk_vectors(hunk, reverse);
+
+        let preferred_idx: usize = if expected_start == 0 {
+            0
+        } else {
+            let shifted = (expected_start as isize - 1) + line_offset;
+            if shifted < 0 {
+                0
+            } else {
+                (shifted as usize).min(doc_lines.len())
+            }
+        };
+
+        let matched_idx =
+            find_hunk_position(&doc_lines, &expected_old, preferred_idx, ignore_whitespace)
+                .ok_or_else(|| {
+                    format!(
+                        "hunk #{} failed at line {} (expected {} line(s))",
+                        hunk_idx + 1,
+                        expected_start,
+                        expected_old.len()
+                    )
+                })?;
+
+        let end_idx = matched_idx + expected_old.len();
+        let touches_eof = end_idx == doc_lines.len();
+        doc_lines.splice(matched_idx..end_idx, replacement.clone());
+        line_offset += (replacement.len() as isize) - (expected_old.len() as isize);
+
+        if touches_eof {
+            if new_has_no_nl {
+                trailing_nl = false;
+            } else if !doc_lines.is_empty() {
+                trailing_nl = true;
+            }
+        }
+    }
+
+    if doc_lines.is_empty() {
+        Ok(String::new())
+    } else if trailing_nl {
+        Ok(format!("{}\n", doc_lines.join("\n")))
+    } else {
+        Ok(doc_lines.join("\n"))
+    }
+}
+
+fn build_hunk_vectors(hunk: &PatchHunk, reverse: bool) -> (usize, Vec<String>, Vec<String>, bool) {
+    let start = if reverse {
+        hunk.new_start
+    } else {
+        hunk.old_start
+    };
+    let mut expected = Vec::new();
+    let mut replacement = Vec::new();
+    let mut last_was_new = false;
+    let mut new_no_nl = false;
+
+    for hl in &hunk.lines {
+        match hl {
+            PatchLine::Context(s) => {
+                expected.push(s.clone());
+                replacement.push(s.clone());
+                last_was_new = true;
+            }
+            PatchLine::Remove(s) => {
+                if reverse {
+                    replacement.push(s.clone());
+                    last_was_new = true;
+                } else {
+                    expected.push(s.clone());
+                    last_was_new = false;
+                }
+            }
+            PatchLine::Add(s) => {
+                if reverse {
+                    expected.push(s.clone());
+                    last_was_new = false;
+                } else {
+                    replacement.push(s.clone());
+                    last_was_new = true;
+                }
+            }
+            PatchLine::NoNewlineAfterPrev => {
+                if last_was_new {
+                    new_no_nl = true;
+                }
+            }
+        }
+    }
+    let _ = (hunk.old_count, hunk.new_count);
+    (start, expected, replacement, new_no_nl)
+}
+
+fn find_hunk_position(
+    doc: &[String],
+    expected: &[String],
+    preferred: usize,
+    ignore_whitespace: bool,
+) -> Option<usize> {
+    if expected.is_empty() {
+        return Some(preferred.min(doc.len()));
+    }
+    if expected.len() > doc.len() {
+        return None;
+    }
+    let max_start = doc.len() - expected.len();
+    let matches_at = |idx: usize| -> bool {
+        expected.iter().enumerate().all(|(k, exp)| {
+            doc.get(idx + k)
+                .is_some_and(|got| lines_equal(got, exp, ignore_whitespace))
+        })
+    };
+
+    let start_clamped = preferred.min(max_start);
+    if matches_at(start_clamped) {
+        return Some(start_clamped);
+    }
+    // Search outward from preferred line offset (matching GNU patch offset search).
+    let max_delta = max_start.max(start_clamped);
+    for delta in 1..=max_delta {
+        if start_clamped + delta <= max_start && matches_at(start_clamped + delta) {
+            return Some(start_clamped + delta);
+        }
+        if delta <= start_clamped && matches_at(start_clamped - delta) {
+            return Some(start_clamped - delta);
+        }
+    }
+    None
 }

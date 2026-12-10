@@ -6,6 +6,7 @@
 
 pub mod error;
 pub mod facts;
+pub mod galaxy;
 pub mod inventory;
 pub mod lint;
 pub mod modules;
@@ -17,7 +18,15 @@ pub mod value;
 pub mod vault;
 
 pub use error::AnsibleError;
-pub use facts::{gather_local_facts, inject_facts};
+pub use facts::{
+    filter_facts, gather_local_facts, gather_local_facts_with_options, gather_remote_facts,
+    inject_facts, parse_local_fact_content, DEFAULT_FACT_PATH,
+};
+pub use galaxy::{
+    check_galaxy_requirements, detect_role_cycles, discover_installed_roles,
+    parse_requirements_file, parse_requirements_yaml, CollectionRequirement, GalaxyCheckReport,
+    GalaxyRequirements, InstalledRoleInfo, RoleRequirement,
+};
 pub use inventory::{
     expand_host_range, parse_dynamic_inventory_json, parse_ini_inventory, parse_ini_inventory_full,
     parse_inventory, parse_inventory_file, parse_inventory_file_with_keyring,
@@ -36,8 +45,8 @@ pub use playbook::{
     TaskAction, TaskSpec,
 };
 pub use runner::{
-    run_playbook, should_run_tags, HostRecap, LoopItemRecord, PlaybookReport, RunOptions,
-    TaskRecord, TaskStatus,
+    parse_adhoc_args, run_adhoc, run_playbook, should_run_tags, AdhocHostResult, AdhocReport,
+    HostRecap, LoopItemRecord, PlaybookReport, RunOptions, TaskRecord, TaskStatus,
 };
 pub use ssh::{
     shell_escape, CommandResult, LocalTransport, MockSshTransport, RemoteDirEntry, RemoteStat,

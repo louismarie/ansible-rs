@@ -1,0 +1,19 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "allow_commands": true
+  },
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Block/rescue/always recovery for failing raw and assert tasks\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Raw failure block with rescue and always\n      block:\n        - name: Failing raw probe\n          ansible.builtin.raw: \"echo broken_probe; exit 9\"\n      rescue:\n        - name: Record raw rescue\n          ansible.builtin.lineinfile:\n            path: /out/recovery.log\n            line: \"rescued_raw_rc={{ ansible_failed_result.rc }}\"\n            create: true\n            mode: \"0644\"\n      always:\n        - name: Always marker 1\n          ansible.builtin.lineinfile:\n            path: /out/recovery.log\n            line: \"always_1\"\n            create: true\n            mode: \"0644\"\n    - name: Assert failure block with rescue and always\n      block:\n        - name: Failing assert gate\n          ansible.builtin.assert:\n            that:\n              - 1 == 2\n            fail_msg: \"gate_blocked\"\n      rescue:\n        - name: Record assert rescue\n          ansible.builtin.lineinfile:\n            path: /out/recovery.log\n            line: \"rescued_assert={{ ansible_failed_result.msg }}\"\n            create: true\n            mode: \"0644\"\n      always:\n        - name: Always marker 2\n          ansible.builtin.lineinfile:\n            path: /out/recovery.log\n            line: \"always_2\"\n            create: true\n            mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 4, "changed": 4, "failed": 0, "rescued": 2 }
+  },
+  "expected_files": {
+    "out/recovery.log": {
+      "exists": true,
+      "content": "rescued_raw_rc=9\nalways_1\nrescued_assert=gate_blocked\nalways_2\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

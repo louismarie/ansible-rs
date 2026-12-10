@@ -1,0 +1,19 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "allow_commands": true
+  },
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Test ansible.builtin.raw execution, stdout_lines, changed_when, and failed_when\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Execute raw command\n      ansible.builtin.raw: printf 'line1\\nline2\\n'\n      register: raw_ok\n      changed_when: false\n    - name: Execute raw command with custom executable\n      ansible.builtin.raw: echo exec_raw_ok\n      args:\n        executable: /bin/sh\n      register: raw_exe\n      changed_when: false\n    - name: Execute raw command with non-zero rc handled by failed_when\n      ansible.builtin.raw: \"echo partial_err; exit 3\"\n      register: raw_nz\n      changed_when: false\n      failed_when: raw_nz.rc != 3\n    - name: Assert all raw results\n      ansible.builtin.assert:\n        that:\n          - raw_ok.rc == 0\n          - raw_ok.stdout_lines == ['line1', 'line2']\n          - raw_exe.rc == 0\n          - \"'exec_raw_ok' in raw_exe.stdout\"\n          - raw_nz.rc == 3\n          - \"'partial_err' in raw_nz.stdout\"\n        quiet: true\n    - name: Persist raw output summary\n      ansible.builtin.copy:\n        content: \"{{ raw_ok.stdout_lines | join(',') }}|rc={{ raw_nz.rc }}\\n\"\n        dest: /out/raw_summary.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "out/raw_summary.txt": {
+      "exists": true,
+      "content": "line1,line2|rc=3\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

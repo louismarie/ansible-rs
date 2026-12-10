@@ -1,0 +1,16 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Test ansible.builtin.assert with that list, success_msg, fail_msg, quiet, and rescue\n  hosts: localhost\n  gather_facts: false\n  vars:\n    ports: [80, 443, 8080]\n    service_cfg:\n      name: api\n      replicas: 3\n      enabled: true\n  tasks:\n    - name: Passing multi-condition assert with custom success_msg\n      ansible.builtin.assert:\n        that:\n          - service_cfg.name == 'api'\n          - service_cfg.replicas >= 2\n          - service_cfg.enabled is truthy\n          - 443 in ports\n          - ports | length == 3\n        success_msg: \"Service {{ service_cfg.name }} passed all checks\"\n        fail_msg: \"Service {{ service_cfg.name }} invalid\"\n      register: verbose_assert\n    - name: Passing quiet assert\n      ansible.builtin.assert:\n        that:\n          - verbose_assert.msg == 'Service api passed all checks'\n          - not verbose_assert.failed\n        quiet: true\n        success_msg: \"Quiet OK\"\n      register: quiet_assert\n    - name: Failing assert caught in block rescue\n      block:\n        - name: Trigger failing assertion with templated fail_msg\n          ansible.builtin.assert:\n            that:\n              - service_cfg.replicas >= 10\n            fail_msg: \"Expected >=10 replicas, got {{ service_cfg.replicas }}\"\n      rescue:\n        - name: Record rescued failure message\n          ansible.builtin.copy:\n            content: \"verbose={{ verbose_assert.msg }}\\nquiet={{ quiet_assert.msg }}\\nrescued={{ ansible_failed_result.msg }}\\n\"\n            dest: /out/assert_audit.txt\n            mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 1, "failed": 0, "rescued": 1 }
+  },
+  "expected_files": {
+    "out/assert_audit.txt": {
+      "exists": true,
+      "content": "verbose=Service api passed all checks\nquiet=Quiet OK\nrescued=Expected >=10 replicas, got 3\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

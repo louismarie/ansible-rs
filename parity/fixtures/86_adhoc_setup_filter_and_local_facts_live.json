@@ -1,0 +1,46 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/ansible/facts.d/service.fact": "{\"name\":\"checkout\",\"replicas\":4,\"tls\":true}\n",
+    "etc/ansible/facts.d/region.fact": "[cloud]\nzone = eu-central-1\ntier = prod\n"
+  },
+  "adhoc_checks": [
+    {
+      "pattern": "localhost",
+      "module": "setup",
+      "args": "filter=ansible_os_*",
+      "expected_hosts": ["localhost"],
+      "expect_succeeded": true,
+      "expected_status": "ok",
+      "expected_stdout_contains": ["ansible_os_family"],
+      "expected_data_keys": ["ansible_facts"]
+    },
+    {
+      "pattern": "localhost",
+      "module": "setup",
+      "args": "filter=ansible_kernel",
+      "expected_hosts": ["localhost"],
+      "expect_succeeded": true,
+      "expected_status": "ok",
+      "expected_stdout_contains": ["ansible_kernel"]
+    },
+    {
+      "pattern": "localhost",
+      "module": "setup",
+      "args": "filter=ansible_pkg_mgr",
+      "expected_hosts": ["localhost"],
+      "expect_succeeded": true,
+      "expected_status": "ok",
+      "expected_stdout_contains": ["ansible_pkg_mgr"]
+    },
+    {
+      "pattern": "localhost",
+      "module": "setup",
+      "args": "fact_path=$SANDBOX/etc/ansible/facts.d filter=ansible_local",
+      "expected_hosts": ["localhost"],
+      "expect_succeeded": true,
+      "expected_status": "ok",
+      "expected_stdout_contains": ["checkout", "eu-central-1"]
+    }
+  ]
+}

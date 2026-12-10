@@ -1017,6 +1017,8 @@ impl Transport for MockSshTransport {
                 }
             }
             String::new()
+        } else if trimmed == "uname -s" {
+            "Linux\n".to_string()
         } else if trimmed == "whoami" {
             let u = if use_become {
                 become_user.unwrap_or("root")

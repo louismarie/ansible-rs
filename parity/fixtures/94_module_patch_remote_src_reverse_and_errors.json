@@ -1,0 +1,19 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "opt/src/config.txt": "alpha\nbeta = 1\ngamma\n",
+    "opt/patches/change.diff": "--- config.txt\n+++ config.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta = 1\n+beta = 2\n gamma\n",
+    "opt/patches/bad.diff": "--- config.txt\n+++ config.txt\n@@ -1,3 +1,3 @@\n nonexistent_context\n-nope\n+still_nope\n"
+  },
+  "playbook": "- name: Patch with remote_src, state=absent reverse, and dry-run mismatch guard\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Apply remote_src patch\n      ansible.builtin.patch:\n        src: /opt/patches/change.diff\n        dest: /opt/src/config.txt\n        remote_src: true\n      register: p1\n    - name: Verify idempotent re-apply produces 0 changes\n      ansible.builtin.patch:\n        src: /opt/patches/change.diff\n        dest: /opt/src/config.txt\n        remote_src: true\n      register: p2\n    - name: Reverse patch cleanly with state=absent\n      ansible.builtin.patch:\n        src: /opt/patches/change.diff\n        dest: /opt/src/config.txt\n        remote_src: true\n        state: absent\n      register: p3\n    - name: Reject non-matching patch without mutating target\n      ansible.builtin.patch:\n        src: /opt/patches/bad.diff\n        dest: /opt/src/config.txt\n        remote_src: true\n      register: p_bad\n      ignore_errors: true\n    - name: Assert patch lifecycle semantics\n      ansible.builtin.assert:\n        that:\n          - p1.changed\n          - not p2.changed\n          - p3.changed\n          - p_bad.failed\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 2, "failed": 0, "ignored": 1 }
+  },
+  "expected_files": {
+    "opt/src/config.txt": {
+      "exists": true,
+      "content": "alpha\nbeta = 1\ngamma\n"
+    }
+  },
+  "skip_live_oracle_playbook": true
+}

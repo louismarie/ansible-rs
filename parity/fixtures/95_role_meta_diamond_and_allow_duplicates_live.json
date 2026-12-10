@@ -1,0 +1,28 @@
+{
+  "inventory": "[web]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "roles/shared_once/meta/main.yml": "allow_duplicates: false\n",
+    "roles/shared_once/tasks/main.yml": "- name: Increment shared_once counter\n  set_fact:\n    once_cnt: \"{{ (once_cnt | default(0) | int) + 1 }}\"\n- name: Write shared_once marker\n  lineinfile:\n    path: /out/dag.log\n    line: \"shared_once\"\n    create: true\n    mode: \"0644\"\n",
+    "roles/shared_dup/meta/main.yml": "allow_duplicates: true\n",
+    "roles/shared_dup/tasks/main.yml": "- name: Increment shared_dup counter\n  set_fact:\n    dup_cnt: \"{{ (dup_cnt | default(0) | int) + 1 }}\"\n",
+    "roles/api/meta/main.yml": "dependencies:\n  - role: shared_once\n  - role: shared_dup\n",
+    "roles/api/tasks/main.yml": "- name: Write api marker\n  lineinfile:\n    path: /out/dag.log\n    line: \"api\"\n    create: true\n    mode: \"0644\"\n",
+    "roles/worker/meta/main.yml": "dependencies:\n  - role: shared_once\n  - role: shared_dup\n",
+    "roles/worker/tasks/main.yml": "- name: Write worker marker\n  lineinfile:\n    path: /out/dag.log\n    line: \"worker\"\n    create: true\n    mode: \"0644\"\n",
+    "roles/app/meta/main.yml": "dependencies:\n  - role: api\n  - role: worker\n",
+    "roles/app/tasks/main.yml": "- name: Assert diamond dedup vs allow_duplicates=true\n  ansible.builtin.assert:\n    that:\n      - once_cnt | int == 1\n      - dup_cnt | int == 2\n    quiet: true\n- name: Write final app marker\n  lineinfile:\n    path: /out/dag.log\n    line: \"app:once={{ once_cnt }}:dup={{ dup_cnt }}\"\n    create: true\n    mode: \"0644\"\n"
+  },
+  "playbook": "- name: Diamond role dependency DAG with allow_duplicates true vs false\n  hosts: web\n  gather_facts: false\n  roles:\n    - app\n",
+  "expected_recap": {
+    "localhost": { "ok": 8, "changed": 4, "failed": 0 }
+  },
+  "expected_files": {
+    "out/dag.log": {
+      "exists": true,
+      "content": "shared_once\napi\nworker\napp:once=1:dup=2\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

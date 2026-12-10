@@ -1,0 +1,33 @@
+{
+  "inventory": "[web]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "roles/vhost/defaults/main.yml": "port: 80\n",
+    "roles/vhost/handlers/main.yml": "- name: reload vhost\n  lineinfile:\n    path: /out/reloads.log\n    line: \"reloaded\"\n    create: true\n    mode: \"0644\"\n",
+    "roles/vhost/tasks/main.yml": "- name: Render vhost entry\n  copy:\n    content: \"site={{ site }} port={{ port }}\\n\"\n    dest: \"/out/vhost_{{ site }}.conf\"\n    mode: \"0644\"\n  notify: reload vhost\n",
+    "roles/edge/meta/main.yml": "dependencies:\n  - role: vhost\n    vars:\n      site: alpha\n      port: 8081\n  - role: vhost\n    vars:\n      site: beta\n      port: 8082\n  - role: vhost\n    vars:\n      site: alpha\n      port: 8081\n",
+    "roles/edge/tasks/main.yml": "- name: Edge ready marker\n  copy:\n    content: \"edge=ready\\n\"\n    dest: /out/edge.txt\n    mode: \"0644\"\n"
+  },
+  "playbook": "- name: Parameterized role dedup and role handlers\n  hosts: web\n  gather_facts: false\n  roles:\n    - edge\n",
+  "expected_recap": {
+    "localhost": { "ok": 5, "changed": 4, "failed": 0 }
+  },
+  "expected_files": {
+    "out/vhost_alpha.conf": {
+      "exists": true,
+      "content": "site=alpha port=8081\n",
+      "mode": "0644"
+    },
+    "out/vhost_beta.conf": {
+      "exists": true,
+      "content": "site=beta port=8082\n",
+      "mode": "0644"
+    },
+    "out/reloads.log": {
+      "exists": true,
+      "content": "reloaded\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

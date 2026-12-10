@@ -1,0 +1,35 @@
+{
+  "inventory": "[app]\napp1 tier=frontend\napp2 tier=frontend\n[db]\ndb1 tier=database\n",
+  "options": {
+    "allow_commands": true
+  },
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "roles/base/defaults/main.yml": "base_ver: 1.0\n",
+    "roles/base/tasks/main.yml": "- name: Write base fragment\n  copy:\n    content: \"[base]\\nver={{ base_ver }}\\n\"\n    dest: /out/frags/01_base.ini\n    mode: \"0644\"\n  run_once: true\n",
+    "roles/runtime/meta/main.yml": "dependencies:\n  - role: base\n",
+    "roles/runtime/handlers/main.yml": "- name: record runtime reload\n  lineinfile:\n    path: /out/events.log\n    line: \"runtime_reloaded\"\n    create: true\n    mode: \"0644\"\n",
+    "roles/runtime/tasks/main.yml": "- name: Write runtime fragment\n  copy:\n    content: \"[runtime]\\nos={{ ansible_facts.os_family }}\\n\"\n    dest: /out/frags/02_runtime.ini\n    mode: \"0644\"\n  run_once: true\n  notify: record runtime reload\n",
+    "roles/service/meta/main.yml": "dependencies:\n  - role: runtime\n  - role: base\n",
+    "roles/service/tasks/main.yml": "- name: Assemble service config from role fragments\n  ansible.builtin.assemble:\n    src: /out/frags\n    dest: /out/service.ini\n    remote_src: true\n    delimiter: '# ---'\n    mode: \"0644\"\n  run_once: true\n"
+  },
+  "playbook": "- name: Play 1 - Gather facts and seed local facts\n  hosts: app\n  gather_facts: true\n  tasks:\n    - name: Create custom facts dir and frags dir\n      ansible.builtin.file:\n        path: \"{{ item }}\"\n        state: directory\n        mode: \"0755\"\n      loop:\n        - \"/etc/stack_facts\"\n        - \"/out/frags\"\n      run_once: true\n    - name: Deploy custom stack fact\n      ansible.builtin.copy:\n        content: '{\"stack\":\"prod-v6\",\"ready\":true}'\n        dest: /etc/stack_facts/stack.fact\n        mode: \"0644\"\n      run_once: true\n    - name: Reload custom stack fact\n      ansible.builtin.setup:\n        fact_path: /etc/stack_facts\n        filter: ansible_local\n\n- name: Play 2 - Apply transitive role stack with handlers\n  hosts: app\n  gather_facts: false\n  roles:\n    - service\n  post_tasks:\n    - name: Flush handlers before verification\n      ansible.builtin.meta: flush_handlers\n\n- name: Play 3 - Verify stack via raw and assert across db and app\n  hosts: all\n  gather_facts: false\n  tasks:\n    - name: Probe via raw\n      ansible.builtin.raw: echo stack_probe_ok\n      register: probe\n      changed_when: false\n    - name: Assert stack invariants\n      ansible.builtin.assert:\n        that:\n          - probe.rc == 0\n          - \"'stack_probe_ok' in probe.stdout\"\n        quiet: true\n    - name: Write final release manifest once\n      ansible.builtin.copy:\n        content: \"stack={{ hostvars['app1']['ansible_facts']['ansible_local']['stack']['stack'] }}\\nprobe={{ probe.stdout | trim }}\\n\"\n        dest: /out/release.txt\n        mode: \"0644\"\n      run_once: true\n",
+  "expected_files": {
+    "out/service.ini": {
+      "exists": true,
+      "contains": ["[base]", "ver=1.0", "# ---", "[runtime]"],
+      "mode": "0644"
+    },
+    "out/events.log": {
+      "exists": true,
+      "content": "runtime_reloaded\n",
+      "mode": "0644"
+    },
+    "out/release.txt": {
+      "exists": true,
+      "content": "stack=prod-v6\nprobe=stack_probe_ok\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

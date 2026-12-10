@@ -494,6 +494,168 @@
       "category": "vault",
       "description": "End-to-end production pipeline combining multi --vault-id, inline !vault, vars_files, assemble, find, slurp, and no_log zero-leak verification",
       "fixture": "fixtures/82_cli_playbook_multi_vault_id_end_to_end.json"
+    },
+    {
+      "id": "83_adhoc_host_patterns_and_ping_live",
+      "category": "adhoc",
+      "description": "Ad-hoc CLI (`ansible-rs adhoc`) host pattern algebra (all, web:!staging, db:&prod, host1,host2) with ping default, custom data, and crash failure live-diffed against upstream ansible",
+      "fixture": "fixtures/83_adhoc_host_patterns_and_ping_live.json"
+    },
+    {
+      "id": "84_adhoc_command_shell_raw_live",
+      "category": "adhoc",
+      "description": "Ad-hoc CLI command, shell pipeline, and raw module execution (including non-zero rc) across forks live-diffed against upstream ansible",
+      "fixture": "fixtures/84_adhoc_command_shell_raw_live.json"
+    },
+    {
+      "id": "85_adhoc_copy_file_stat_check_diff_live",
+      "category": "adhoc",
+      "description": "Ad-hoc CLI file, copy (--check --diff + idempotent apply), and stat live-diffed against upstream ansible with exact filesystem parity",
+      "fixture": "fixtures/85_adhoc_copy_file_stat_check_diff_live.json"
+    },
+    {
+      "id": "86_adhoc_setup_filter_and_local_facts_live",
+      "category": "adhoc",
+      "description": "Ad-hoc CLI setup fact gathering with wildcard filter (ansible_os_*, ansible_kernel, ansible_pkg_mgr) and custom fact_path ansible_local live-diffed against upstream ansible",
+      "fixture": "fixtures/86_adhoc_setup_filter_and_local_facts_live.json"
+    },
+    {
+      "id": "87_setup_facts_core_keys_and_filter_live",
+      "category": "facts",
+      "description": "gather_facts: true + setup wildcard filter subsetting verifying hostname, os_family, distribution, architecture, kernel, user_id, pkg_mgr, env, and date_time live against ansible-core",
+      "fixture": "fixtures/87_setup_facts_core_keys_and_filter_live.json"
+    },
+    {
+      "id": "88_setup_custom_local_facts_json_ini_live",
+      "category": "facts",
+      "description": "setup module fact_path loading custom JSON and INI .fact files under ansible_facts.ansible_local and top-level ansible_local live against ansible-core",
+      "fixture": "fixtures/88_setup_custom_local_facts_json_ini_live.json"
+    },
+    {
+      "id": "89_setup_filtered_merge_preserves_facts_live",
+      "category": "facts",
+      "description": "gather_facts: true followed by filtered setup (filter: ansible_local) merging custom facts while preserving prior system facts live against ansible-core",
+      "fixture": "fixtures/89_setup_filtered_merge_preserves_facts_live.json"
+    },
+    {
+      "id": "90_module_raw_local_and_check_mode_live",
+      "category": "modules",
+      "description": "ansible.builtin.raw execution with stdout_lines, custom executable, changed_when, and failed_when live against ansible-core",
+      "fixture": "fixtures/90_module_raw_local_and_check_mode_live.json"
+    },
+    {
+      "id": "91_module_assert_list_quiet_fail_rescue_live",
+      "category": "modules",
+      "description": "ansible.builtin.assert with multi-item that: list, templated success_msg/fail_msg, quiet: true, and block/rescue failure capture live against ansible-core",
+      "fixture": "fixtures/91_module_assert_list_quiet_fail_rescue_live.json"
+    },
+    {
+      "id": "92_module_ini_file_advanced_backup_sectionless",
+      "category": "modules",
+      "description": "ini_file sectionless options, allow_no_value, no_extra_spaces, backup, section removal, --check --diff, and run-2 idempotency",
+      "fixture": "fixtures/92_module_ini_file_advanced_backup_sectionless.json"
+    },
+    {
+      "id": "93_module_patch_unified_diff_strip_idempotent",
+      "category": "modules",
+      "description": "patch module pure-Rust unified diff applier with basedir + strip=1, backup, --check --diff, and idempotent dry-run check",
+      "fixture": "fixtures/93_module_patch_unified_diff_strip_idempotent.json"
+    },
+    {
+      "id": "94_module_patch_remote_src_reverse_and_errors",
+      "category": "modules",
+      "description": "patch module remote_src=true, state=absent reverse patching, idempotency, and non-matching dry-run rejection leaving target untouched",
+      "fixture": "fixtures/94_module_patch_remote_src_reverse_and_errors.json"
+    },
+    {
+      "id": "95_role_meta_diamond_and_allow_duplicates_live",
+      "category": "roles",
+      "description": "Role meta/main.yml diamond DAG verifying automatic deduplication (allow_duplicates=false) vs repeated execution (allow_duplicates=true) live against ansible-core",
+      "fixture": "fixtures/95_role_meta_diamond_and_allow_duplicates_live.json"
+    },
+    {
+      "id": "96_role_meta_parameterized_dedup_and_handlers_live",
+      "category": "roles",
+      "description": "Role meta/main.yml parameterized dependency dedup (distinct params execute, identical params dedup) with role handlers live against ansible-core",
+      "fixture": "fixtures/96_role_meta_parameterized_dedup_and_handlers_live.json"
+    },
+    {
+      "id": "97_role_meta_circular_dependency_rejected_live",
+      "category": "roles",
+      "description": "Strict circular role dependency rejection (alpha -> beta -> gamma -> alpha) live-verified against ansible-core",
+      "fixture": "fixtures/97_role_meta_circular_dependency_rejected_live.json"
+    },
+    {
+      "id": "98_galaxy_requirements_and_dag_check",
+      "category": "roles",
+      "description": "ansible-rs galaxy requirements.yml (v2 + legacy) parser, installed role discovery, missing role check, and DAG cycle detection",
+      "fixture": "fixtures/98_galaxy_requirements_and_dag_check.json"
+    },
+    {
+      "id": "99_ssh_live_setup_facts_and_ansible_local",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH parity for gather_facts: true + remote setup fact_path (JSON & INI ansible_local) + byte-for-byte remote facts template match",
+      "fixture": "fixtures/99_ssh_live_setup_facts_and_ansible_local.json"
+    },
+    {
+      "id": "100_ssh_live_raw_ping_and_assert_suite",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH parity for ping, raw (normal + become=true), and quiet assert with run-2 idempotency",
+      "fixture": "fixtures/100_ssh_live_raw_ping_and_assert_suite.json"
+    },
+    {
+      "id": "101_module_ping_and_assert_conditionals_live",
+      "category": "modules",
+      "description": "ansible.builtin.ping (default, custom data, crash rescue) and assert complex Jinja2 filter expressions live against ansible-core",
+      "fixture": "fixtures/101_module_ping_and_assert_conditionals_live.json"
+    },
+    {
+      "id": "102_multi_play_fullstack_roles_facts_raw_assert_live",
+      "category": "playbook",
+      "description": "3-play full-stack orchestration combining gather_facts, custom ansible_local, transitive role DAG, assemble, handlers, flush_handlers, raw, and assert live against ansible-core",
+      "fixture": "fixtures/102_multi_play_fullstack_roles_facts_raw_assert_live.json"
+    },
+    {
+      "id": "103_adhoc_forks_and_limit_complex_patterns_live",
+      "category": "adhoc",
+      "description": "Ad-hoc CLI with host range expansion, intersection/exclusion patterns, --limit, and parallel --forks live-diffed against upstream ansible",
+      "fixture": "fixtures/103_adhoc_forks_and_limit_complex_patterns_live.json"
+    },
+    {
+      "id": "104_setup_facts_multi_host_hostvars_template_live",
+      "category": "facts",
+      "description": "Multi-host gather_facts: true with cross-host hostvars[h].ansible_facts template aggregation live against ansible-core",
+      "fixture": "fixtures/104_setup_facts_multi_host_hostvars_template_live.json"
+    },
+    {
+      "id": "105_role_meta_conditional_and_tagged_deps_live",
+      "category": "roles",
+      "description": "Role meta/main.yml dependencies with when: conditionals and --tags / --skip-tags inheritance live against ansible-core",
+      "fixture": "fixtures/105_role_meta_conditional_and_tagged_deps_live.json"
+    },
+    {
+      "id": "106_block_rescue_assert_and_raw_recovery_live",
+      "category": "playbook",
+      "description": "Block/rescue/always recovery for failing raw and assert tasks capturing ansible_failed_result live against ansible-core",
+      "fixture": "fixtures/106_block_rescue_assert_and_raw_recovery_live.json"
+    },
+    {
+      "id": "107_serial_rolling_roles_and_facts_live",
+      "category": "playbook",
+      "description": "Rolling serial: [1, 50%] deployment with gather_facts: true, roles, assert gates, and per-batch handlers live against ansible-core",
+      "fixture": "fixtures/107_serial_rolling_roles_and_facts_live.json"
+    },
+    {
+      "id": "108_ssh_live_fullstack_facts_roles_raw_assemble",
+      "category": "ssh",
+      "description": "Full-stack Live Docker OpenSSH container parity combining gather_facts, transitive role meta deps, remote ansible_local, ping, raw, assemble, slurp, fetch, and assert",
+      "fixture": "fixtures/108_ssh_live_fullstack_facts_roles_raw_assemble.json"
+    },
+    {
+      "id": "109_raw_ping_assert_check_mode_live",
+      "category": "modules",
+      "description": "Check-mode semantics for raw (skipped), ping (ok), and quiet assert with ansible_check_mode live against ansible-core",
+      "fixture": "fixtures/109_raw_ping_assert_check_mode_live.json"
     }
   ]
 }

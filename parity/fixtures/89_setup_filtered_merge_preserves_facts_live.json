@@ -1,0 +1,16 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "playbook": "- name: Deploy custom facts mid-play and reload with filtered setup preserving prior facts\n  hosts: localhost\n  gather_facts: true\n  tasks:\n    - name: Create custom facts directory\n      ansible.builtin.file:\n        path: /etc/dynamic_facts\n        state: directory\n        mode: \"0755\"\n    - name: Write JSON local fact dynamically\n      ansible.builtin.copy:\n        content: '{\"release\":\"v2.9\",\"canary\":false}'\n        dest: /etc/dynamic_facts/release.fact\n        mode: \"0644\"\n    - name: Reload only ansible_local via filtered setup\n      ansible.builtin.setup:\n        fact_path: /etc/dynamic_facts\n        filter: ansible_local\n    - name: Verify both previously gathered facts and newly loaded ansible_local coexist\n      ansible.builtin.assert:\n        that:\n          - ansible_facts.os_family is defined\n          - ansible_facts.kernel is defined\n          - ansible_facts.pkg_mgr is defined\n          - ansible_facts.ansible_local.release.release == 'v2.9'\n          - ansible_local.release.canary == false\n        quiet: true\n    - name: Write combined fact marker\n      ansible.builtin.copy:\n        content: \"{{ ansible_facts.os_family }}:{{ ansible_facts.pkg_mgr }}:{{ ansible_facts.ansible_local.release.release }}\\n\"\n        dest: /out/merged.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 6, "changed": 3, "failed": 0 }
+  },
+  "expected_files": {
+    "out/merged.txt": {
+      "exists": true,
+      "contains": [":v2.9"],
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

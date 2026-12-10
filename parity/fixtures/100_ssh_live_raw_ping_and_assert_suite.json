@@ -1,0 +1,8 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "playbook": "- name: Live SSH raw, ping, and assert suite with privilege escalation\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Create remote workspace directory\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}\"\n        state: directory\n        mode: \"0755\"\n    - name: Ping remote SSH host\n      ansible.builtin.ping:\n        data: ssh_pong_v6\n      register: ssh_ping\n    - name: Run direct raw command over live SSH\n      ansible.builtin.raw: echo remote_raw_ok\n      register: raw_out\n      changed_when: false\n    - name: Run raw whoami with become=true over live SSH\n      ansible.builtin.raw: whoami\n      become: true\n      register: raw_root\n      changed_when: false\n    - name: Assert remote ping and raw results\n      ansible.builtin.assert:\n        that:\n          - ssh_ping.ping == 'ssh_pong_v6'\n          - not ssh_ping.changed\n          - raw_out.rc == 0\n          - \"'remote_raw_ok' in raw_out.stdout\"\n          - raw_root.rc == 0\n          - \"'root' in raw_root.stdout\"\n        quiet: true\n        success_msg: \"SSH raw & ping verified\"\n    - name: Persist remote verification marker\n      ansible.builtin.copy:\n        content: \"ping={{ ssh_ping.ping }}\\nraw={{ raw_out.stdout | trim }}\\nbecome={{ raw_root.stdout | trim }}\\n\"\n        dest: \"{{ ssh_root }}/verified.txt\"\n        mode: \"0644\"\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/verified.txt"
+  ]
+}

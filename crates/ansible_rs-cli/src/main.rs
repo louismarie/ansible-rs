@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
 use ansible_rs_core::{
-    is_vault_encrypted, lint_playbook_file, parse_extra_var, parse_inventory_file_with_keyring,
-    parse_playbook_file_with_keyring, run_playbook, LintReport, LintSeverity, PlaybookReport,
-    RunOptions, TaskRecord, TaskStatus, VaultKeyring,
+    check_galaxy_requirements, discover_installed_roles, is_vault_encrypted, lint_playbook_file,
+    parse_extra_var, parse_ini_inventory_full, parse_inventory_file_with_keyring,
+    parse_playbook_file_with_keyring, parse_requirements_file, run_adhoc, run_playbook,
+    AdhocReport, GalaxyCheckReport, LintReport, LintSeverity, PlaybookReport, RunOptions,
+    TaskRecord, TaskStatus, VaultKeyring,
 };
 use clap::{Args, Parser, Subcommand};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -32,10 +34,14 @@ struct Cli {
 enum Command {
     /// Run an Ansible playbook (`ansible-playbook` compatible)
     Playbook(PlaybookArgs),
+    /// Run an ad-hoc Ansible module across inventory host patterns (`ansible <pattern> -m <mod> -a "<args>"`)
+    Adhoc(AdhocArgs),
     /// Inspect and query an Ansible inventory (`ansible-inventory` compatible)
     Inventory(InventoryArgs),
     /// Encrypt, decrypt, view, or rekey Ansible Vault AES256 files (`ansible-vault` compatible)
     Vault(VaultArgs),
+    /// Inspect installed roles, parse `requirements.yml`, and verify role dependency DAGs (`ansible-galaxy` compatible)
+    Galaxy(GalaxyArgs),
     /// Static playbook analyzer detecting syntax errors, duplicate keys, risky modes, shell-vs-command, truthy `when`, and hardcoded secrets
     Lint(LintArgs),
 }
@@ -108,6 +114,110 @@ struct PlaybookArgs {
     /// Emit machine-readable JSON execution report instead of Ansible text output
     #[arg(long = "json")]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct AdhocArgs {
+    /// Target host pattern (e.g. `all`, `web:!staging`, `db:&prod`, `host1,host2`)
+    pattern: String,
+
+    /// Inventory file path (INI, YAML, JSON, executable script) or comma-separated host list (`host1,host2,`)
+    #[arg(short = 'i', long = "inventory")]
+    inventory: Option<String>,
+
+    /// Module name to execute (default: `command`; e.g. `ping`, `command`, `shell`, `copy`, `file`, `setup`, `stat`, `raw`, `ini_file`, `patch`, `assert`)
+    #[arg(short = 'm', long = "module-name", default_value = "command")]
+    module_name: String,
+
+    /// Module arguments string (`key=val ...`, raw command string, or JSON object)
+    #[arg(short = 'a', long = "args")]
+    module_args: Option<String>,
+
+    /// Run in check (dry-run) mode without modifying targets
+    #[arg(short = 'C', long = "check")]
+    check: bool,
+
+    /// Show unified diffs when files change
+    #[arg(short = 'D', long = "diff")]
+    diff: bool,
+
+    /// Further limit selected hosts to an additional pattern
+    #[arg(short = 'l', long = "limit")]
+    limit: Option<String>,
+
+    /// Set extra variables as `key=value` or JSON object (repeatable)
+    #[arg(short = 'e', long = "extra-vars")]
+    extra_vars: Vec<String>,
+
+    /// Connection type (`local` or `ssh`)
+    #[arg(short = 'c', long = "connection", default_value = "local")]
+    connection: String,
+
+    /// Number of parallel host execution forks
+    #[arg(short = 'f', long = "forks", default_value_t = 5)]
+    forks: usize,
+
+    /// Privilege escalation (`--become`)
+    #[arg(short = 'b', long = "become")]
+    r#become: bool,
+
+    /// Privilege escalation target user (`--become-user`)
+    #[arg(long = "become-user")]
+    become_user: Option<String>,
+
+    /// Vault password file for decrypting encrypted inventory or inline `!vault` variables
+    #[arg(long = "vault-password-file")]
+    vault_password_file: Option<PathBuf>,
+
+    /// Labeled vault identity (`label@password_file`, repeatable)
+    #[arg(long = "vault-id")]
+    vault_ids: Vec<String>,
+
+    /// Optional sandbox root directory for local target filesystem writes
+    #[arg(long = "sandbox")]
+    sandbox: Option<PathBuf>,
+
+    /// Condense output to one line per host (`ansible -o`)
+    #[arg(short = 'o', long = "one-line")]
+    one_line: bool,
+
+    /// Emit machine-readable JSON output
+    #[arg(long = "json")]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct GalaxyArgs {
+    #[command(subcommand)]
+    action: GalaxyAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum GalaxyAction {
+    /// List locally installed roles and parsed `requirements.yml` entries
+    List {
+        /// Roles directory path(s) to scan (defaults to `./roles`)
+        #[arg(short = 'p', long = "roles-path")]
+        roles_path: Vec<PathBuf>,
+        /// Optional `requirements.yml` path to list alongside installed roles
+        #[arg(short = 'r', long = "requirements")]
+        requirements: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Verify installed roles, `requirements.yml` satisfaction, and `meta/main.yml` DAG acyclicity
+    Check {
+        /// Roles directory path(s) to scan (defaults to `./roles`)
+        #[arg(short = 'p', long = "roles-path")]
+        roles_path: Vec<PathBuf>,
+        /// Optional `requirements.yml` file to verify against installed roles
+        #[arg(short = 'r', long = "requirements")]
+        requirements: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long = "json")]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -255,6 +365,19 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some(Command::Adhoc(args)) => match handle_adhoc(args) {
+            Ok(succeeded) => {
+                if succeeded {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(2)
+                }
+            }
+            Err(err) => {
+                eprintln!("ERROR! {err}");
+                ExitCode::from(1)
+            }
+        },
         Some(Command::Inventory(args)) => match handle_inventory(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -264,6 +387,19 @@ fn main() -> ExitCode {
         },
         Some(Command::Vault(args)) => match handle_vault(args) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("ERROR! {err}");
+                ExitCode::from(1)
+            }
+        },
+        Some(Command::Galaxy(args)) => match handle_galaxy(args) {
+            Ok(passed) => {
+                if passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(2)
+                }
+            }
             Err(err) => {
                 eprintln!("ERROR! {err}");
                 ExitCode::from(1)
@@ -284,7 +420,7 @@ fn main() -> ExitCode {
         },
         None => {
             println!(
-                "ansible-rs v{} — use `ansible-rs playbook ...`, `ansible-rs inventory ...`, `ansible-rs vault ...`, or `ansible-rs lint ...` (see `--help`).",
+                "ansible-rs v{} — use `ansible-rs playbook ...`, `ansible-rs adhoc ...`, `ansible-rs inventory ...`, `ansible-rs vault ...`, `ansible-rs galaxy ...`, or `ansible-rs lint ...` (see `--help`).",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -368,6 +504,282 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
     }
 
     Ok(report.succeeded())
+}
+
+fn handle_adhoc(args: AdhocArgs) -> Result<bool, Box<dyn std::error::Error>> {
+    if args.connection != "local" && args.connection != "ssh" {
+        return Err(format!(
+            "unsupported connection '{}': supported connections are 'local' and 'ssh'",
+            args.connection
+        )
+        .into());
+    }
+
+    let keyring = build_keyring(args.vault_password_file.as_ref(), &args.vault_ids)?;
+    let kr_opt = if keyring.is_empty() {
+        None
+    } else {
+        Some(&keyring)
+    };
+
+    let (inventory, base_dir) = match &args.inventory {
+        Some(inv_spec) => {
+            let p = PathBuf::from(inv_spec);
+            if p.exists() {
+                let inv = parse_inventory_file_with_keyring(&p, kr_opt)?;
+                let parent = p.parent().map(PathBuf::from);
+                (inv, parent)
+            } else if inv_spec.contains(',') {
+                let lines: Vec<String> = inv_spec
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                let ini = format!("{}\n", lines.join("\n"));
+                let inv = parse_ini_inventory_full(&ini)?;
+                (inv, std::env::current_dir().ok())
+            } else {
+                let inv = parse_inventory_file_with_keyring(&p, kr_opt)?;
+                (inv, p.parent().map(PathBuf::from))
+            }
+        }
+        None => {
+            // Implicit localhost matching upstream `ansible localhost ...`
+            let inv = parse_ini_inventory_full("localhost ansible_connection=local\n")?;
+            (inv, std::env::current_dir().ok())
+        }
+    };
+
+    let mut extra_vars: BTreeMap<String, Value> = BTreeMap::new();
+    for spec in &args.extra_vars {
+        let parsed = parse_extra_var(spec)?;
+        for (k, v) in parsed {
+            extra_vars.insert(k, v);
+        }
+    }
+
+    let options = RunOptions {
+        check_mode: args.check,
+        diff_mode: args.diff,
+        limit: args.limit,
+        tags: Vec::new(),
+        skip_tags: Vec::new(),
+        start_at_task: None,
+        extra_vars,
+        target_root: args.sandbox,
+        base_dir,
+        allow_commands: true,
+        forks: args.forks.max(1),
+        connection: args.connection,
+        vault_password: None,
+        vault_keyring: keyring,
+        r#become: args.r#become,
+        become_user: args.become_user,
+        inline_files: BTreeMap::new(),
+        mock_ssh: None,
+    };
+
+    let report = run_adhoc(
+        &inventory,
+        &args.pattern,
+        &args.module_name,
+        args.module_args.as_deref(),
+        &options,
+    )?;
+
+    let env_json_callback = std::env::var("ANSIBLE_STDOUT_CALLBACK")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+
+    if args.json || env_json_callback {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_adhoc_output(&report, args.one_line)?;
+    }
+
+    Ok(report.succeeded)
+}
+
+fn print_adhoc_output(
+    report: &AdhocReport,
+    one_line: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if report.hosts.is_empty() {
+        eprintln!("[WARNING]: No hosts matched, nothing to do");
+        return Ok(());
+    }
+
+    let is_cmd_module = matches!(report.module.as_str(), "command" | "shell" | "raw");
+
+    for (host, res) in &report.hosts {
+        if let Some(diff) = &res.diff {
+            print!("{diff}");
+        }
+        let status_hdr = match res.status {
+            TaskStatus::Ok => "SUCCESS",
+            TaskStatus::Changed => "CHANGED",
+            TaskStatus::Skipped => "SKIPPED",
+            TaskStatus::Failed | TaskStatus::Ignored => "FAILED!",
+        };
+
+        if is_cmd_module && !res.skipped {
+            let rc = res.data.get("rc").and_then(|v| v.as_i64()).unwrap_or(0);
+            let stdout = res
+                .data
+                .get("stdout")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let stderr = res
+                .data
+                .get("stderr")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let hdr_clean = if res.failed { "FAILED" } else { status_hdr };
+            if one_line {
+                let flat = stdout.trim_end_matches('\n').replace('\n', "\\n");
+                println!("{host} | {hdr_clean} | rc={rc} | (stdout) {flat}");
+            } else {
+                println!("{host} | {hdr_clean} | rc={rc} >>");
+                if !stdout.is_empty() {
+                    println!("{}", stdout.trim_end_matches('\n'));
+                }
+                if !stderr.is_empty() {
+                    println!("{}", stderr.trim_end_matches('\n'));
+                }
+            }
+        } else {
+            let mut obj = Map::new();
+            obj.insert("changed".to_string(), Value::Bool(res.changed));
+            if let Some(msg) = &res.msg {
+                obj.insert("msg".to_string(), Value::String(msg.clone()));
+            }
+            for (k, v) in &res.data {
+                obj.insert(k.clone(), v.clone());
+            }
+            if one_line {
+                println!("{host} | {status_hdr} => {}", serde_json::to_string(&obj)?);
+            } else {
+                println!(
+                    "{host} | {status_hdr} => {}",
+                    serde_json::to_string_pretty(&obj)?
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_galaxy(args: GalaxyArgs) -> Result<bool, Box<dyn std::error::Error>> {
+    match args.action {
+        GalaxyAction::List {
+            roles_path,
+            requirements,
+            json,
+        } => {
+            let paths = if roles_path.is_empty() {
+                vec![PathBuf::from("roles")]
+            } else {
+                roles_path
+            };
+            let installed = discover_installed_roles(&paths)?;
+            let reqs = match requirements {
+                Some(ref p) => Some(parse_requirements_file(p)?),
+                None => None,
+            };
+            if json {
+                let mut obj = Map::new();
+                obj.insert(
+                    "roles_paths".to_string(),
+                    Value::Array(
+                        paths
+                            .iter()
+                            .map(|p| Value::String(p.display().to_string()))
+                            .collect(),
+                    ),
+                );
+                obj.insert(
+                    "installed_roles".to_string(),
+                    serde_json::to_value(&installed)?,
+                );
+                if let Some(r) = &reqs {
+                    obj.insert("requirements".to_string(), serde_json::to_value(r)?);
+                }
+                println!("{}", serde_json::to_string_pretty(&Value::Object(obj))?);
+            } else {
+                println!(
+                    "# roles paths: {}",
+                    paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                for role in &installed {
+                    let deps = if role.dependencies.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (deps: {})", role.dependencies.join(", "))
+                    };
+                    println!("- {}, {}{}", role.name, role.path, deps);
+                }
+                if let Some(r) = &reqs {
+                    if !r.roles.is_empty() {
+                        println!("# required roles:");
+                        for rr in &r.roles {
+                            println!(
+                                "- {} (version: {})",
+                                rr.name,
+                                rr.version.as_deref().unwrap_or("latest")
+                            );
+                        }
+                    }
+                    if !r.collections.is_empty() {
+                        println!("# required collections:");
+                        for cr in &r.collections {
+                            println!(
+                                "- {} (version: {})",
+                                cr.name,
+                                cr.version.as_deref().unwrap_or("*")
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        }
+        GalaxyAction::Check {
+            roles_path,
+            requirements,
+            json,
+        } => {
+            let paths = if roles_path.is_empty() {
+                vec![PathBuf::from("roles")]
+            } else {
+                roles_path
+            };
+            let reqs = match requirements {
+                Some(ref p) => Some(parse_requirements_file(p)?),
+                None => None,
+            };
+            let report: GalaxyCheckReport = check_galaxy_requirements(reqs.as_ref(), &paths)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Galaxy check: {} ({} installed role(s), {} missing, {} cycle(s))",
+                    if report.passed { "OK" } else { "FAILED" },
+                    report.installed_roles.len(),
+                    report.missing_roles.len(),
+                    report.cycles.len()
+                );
+                for err in &report.errors {
+                    println!("  ERROR: {err}");
+                }
+            }
+            Ok(report.passed)
+        }
+    }
 }
 
 fn handle_inventory(args: InventoryArgs) -> Result<(), Box<dyn std::error::Error>> {

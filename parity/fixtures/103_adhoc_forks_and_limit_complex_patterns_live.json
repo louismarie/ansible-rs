@@ -1,0 +1,25 @@
+{
+  "inventory": "[app]\napp[01:06]\n[prod]\napp[01:04]\n[canary]\napp04\n",
+  "adhoc_checks": [
+    {
+      "pattern": "app:&prod:!canary",
+      "module": "ping",
+      "forks": 4,
+      "expected_hosts": ["app01", "app02", "app03"],
+      "expect_succeeded": true,
+      "expected_status": "ok",
+      "expected_stdout_contains": ["pong"]
+    },
+    {
+      "pattern": "app",
+      "limit": "app02,app05",
+      "module": "command",
+      "args": "echo parallel_ok",
+      "forks": 4,
+      "expected_hosts": ["app02", "app05"],
+      "expect_succeeded": true,
+      "expected_status": "changed",
+      "expected_stdout_contains": ["parallel_ok"]
+    }
+  ]
+}

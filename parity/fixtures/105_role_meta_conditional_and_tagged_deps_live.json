@@ -1,0 +1,27 @@
+{
+  "inventory": "[web]\nlocalhost\n",
+  "options": {
+    "tags": ["deploy"],
+    "skip_tags": ["disabled"]
+  },
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "roles/dep_on/tasks/main.yml": "- name: Enabled dep task\n  lineinfile:\n    path: /out/deps.log\n    line: \"dep_on\"\n    create: true\n    mode: \"0644\"\n",
+    "roles/dep_off/tasks/main.yml": "- name: Skipped conditional dep task\n  lineinfile:\n    path: /out/deps.log\n    line: \"dep_off\"\n    create: true\n    mode: \"0644\"\n",
+    "roles/dep_tagged/tasks/main.yml": "- name: Skipped tagged dep task\n  lineinfile:\n    path: /out/deps.log\n    line: \"dep_tagged\"\n    create: true\n    mode: \"0644\"\n",
+    "roles/service/meta/main.yml": "dependencies:\n  - role: dep_on\n    when: enable_dep | bool\n  - role: dep_off\n    when: not (enable_dep | bool)\n  - role: dep_tagged\n    tags: [disabled]\n",
+    "roles/service/tasks/main.yml": "- name: Service task\n  lineinfile:\n    path: /out/deps.log\n    line: \"service\"\n    create: true\n    mode: \"0644\"\n"
+  },
+  "playbook": "- name: Role dependencies with when conditionals and tag inheritance\n  hosts: web\n  gather_facts: false\n  vars:\n    enable_dep: true\n  roles:\n    - role: service\n      tags: [deploy]\n",
+  "expected_recap": {
+    "localhost": { "ok": 2, "changed": 2, "failed": 0, "skipped": 1 }
+  },
+  "expected_files": {
+    "out/deps.log": {
+      "exists": true,
+      "content": "dep_on\nservice\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

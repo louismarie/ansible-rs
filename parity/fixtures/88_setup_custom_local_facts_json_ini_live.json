@@ -1,0 +1,23 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": ["out"],
+  "preseed_files": {
+    "etc/custom_facts/service.fact": "{\"app\": \"ledger\", \"port\": 8443, \"tls\": true}\n",
+    "etc/custom_facts/infra.fact": "[network]\nvpc = vpc-01\ncidr = 10.0.0.0/16\n\n[owner]\nteam = platform\n"
+  },
+  "inline_files": {
+    "local_facts.txt.j2": "app={{ ansible_facts.ansible_local.service.app }}\nport={{ ansible_facts.ansible_local.service.port }}\ntls={{ ansible_local.service.tls }}\nvpc={{ ansible_facts.ansible_local.infra.network.vpc }}\nteam={{ ansible_local.infra.owner.team }}\n"
+  },
+  "playbook": "- name: Load custom JSON and INI local facts via setup fact_path\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Gather custom local facts from fact_path\n      ansible.builtin.setup:\n        fact_path: /etc/custom_facts\n        filter: ansible_local\n    - name: Assert JSON and INI local facts accessible via ansible_facts and top-level\n      ansible.builtin.assert:\n        that:\n          - ansible_facts.ansible_local.service.app == 'ledger'\n          - ansible_facts.ansible_local.service.port == 8443\n          - ansible_local.service.tls == true\n          - ansible_facts.ansible_local.infra.network.vpc == 'vpc-01'\n          - ansible_local.infra.owner.team == 'platform'\n        quiet: true\n    - name: Render custom local facts summary\n      ansible.builtin.template:\n        src: local_facts.txt.j2\n        dest: /out/local_facts.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": { "ok": 3, "changed": 1, "failed": 0 }
+  },
+  "expected_files": {
+    "out/local_facts.txt": {
+      "exists": true,
+      "content": "app=ledger\nport=8443\ntls=True\nvpc=vpc-01\nteam=platform\n",
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

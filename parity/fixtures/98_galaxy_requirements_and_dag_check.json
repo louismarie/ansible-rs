@@ -1,0 +1,37 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "galaxy_checks": [
+    {
+      "requirements_yaml": "roles:\n  - name: common\n    src: https://github.com/example/role-common.git\n    version: v1.0.0\n    scm: git\n  - name: app\ncollections:\n  - name: community.general\n    version: \">=8.0.0\"\n  - ansible.posix\n",
+      "role_files": {
+        "roles/common/tasks/main.yml": "- debug: { msg: common }\n",
+        "roles/app/meta/main.yml": "dependencies:\n  - role: common\n",
+        "roles/app/tasks/main.yml": "- debug: { msg: app }\n"
+      },
+      "expect_passed": true,
+      "expect_cycle": false,
+      "expected_role_count": 2,
+      "expected_collection_count": 2
+    },
+    {
+      "requirements_yaml": "- name: common\n- name: missing_db\n",
+      "role_files": {
+        "roles/common/tasks/main.yml": "- debug: { msg: common }\n"
+      },
+      "expect_passed": false,
+      "expected_missing_roles": ["missing_db"],
+      "expect_cycle": false
+    },
+    {
+      "requirements_yaml": "roles:\n  - name: a\n  - name: b\n",
+      "role_files": {
+        "roles/a/meta/main.yml": "dependencies:\n  - role: b\n",
+        "roles/a/tasks/main.yml": "- debug: { msg: a }\n",
+        "roles/b/meta/main.yml": "dependencies:\n  - role: a\n",
+        "roles/b/tasks/main.yml": "- debug: { msg: b }\n"
+      },
+      "expect_passed": false,
+      "expect_cycle": true
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "allow_commands": true,
+    "check_mode": true
+  },
+  "playbook": "- name: Verify raw skips cleanly in check mode while ping and assert still execute\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Ping runs in check mode\n      ansible.builtin.ping:\n      register: ping_res\n    - name: Raw is skipped in check mode\n      ansible.builtin.raw: echo should_not_run\n      register: raw_res\n    - name: Assert check mode semantics\n      ansible.builtin.assert:\n        that:\n          - ping_res.ping == 'pong'\n          - raw_res.skipped\n          - ansible_check_mode | bool\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": { "ok": 2, "changed": 0, "failed": 0, "skipped": 1 }
+  }
+}

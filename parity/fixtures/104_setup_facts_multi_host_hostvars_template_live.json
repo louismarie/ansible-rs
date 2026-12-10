@@ -1,0 +1,20 @@
+{
+  "inventory": "[cluster]\nnode1 region=eu\nnode2 region=us\n",
+  "preseed_dirs": ["out"],
+  "inline_files": {
+    "cluster_facts.txt.j2": "{% for h in groups['cluster'] | sort %}{{ h }}:region={{ hostvars[h]['region'] }}:os={{ hostvars[h]['ansible_facts']['os_family'] }}:mgr={{ hostvars[h]['ansible_facts']['pkg_mgr'] }}\n{% endfor %}"
+  },
+  "playbook": "- name: Multi-host fact gathering and cross-host hostvars template aggregation\n  hosts: cluster\n  gather_facts: true\n  tasks:\n    - name: Render aggregated cluster facts once\n      ansible.builtin.template:\n        src: cluster_facts.txt.j2\n        dest: /out/cluster_facts.txt\n        mode: \"0644\"\n      run_once: true\n    - name: Verify facts on every node\n      ansible.builtin.assert:\n        that:\n          - ansible_facts.kernel is defined\n          - ansible_facts.pkg_mgr is defined\n          - ansible_facts.user_id is defined\n        quiet: true\n",
+  "expected_recap": {
+    "node1": { "ok": 3, "changed": 1, "failed": 0 },
+    "node2": { "ok": 2, "changed": 0, "failed": 0 }
+  },
+  "expected_files": {
+    "out/cluster_facts.txt": {
+      "exists": true,
+      "contains": ["node1:region=eu:os=", "node2:region=us:os="],
+      "mode": "0644"
+    }
+  },
+  "verify_idempotent": true
+}

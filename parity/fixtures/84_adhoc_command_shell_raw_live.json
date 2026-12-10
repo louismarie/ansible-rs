@@ -1,0 +1,44 @@
+{
+  "inventory": "[app]\napp1\napp2\n[db]\ndb1\n",
+  "adhoc_checks": [
+    {
+      "pattern": "app",
+      "module": "command",
+      "args": "echo adhoc_cmd_ok",
+      "forks": 2,
+      "expected_hosts": ["app1", "app2"],
+      "expect_succeeded": true,
+      "expected_status": "changed",
+      "expected_stdout_contains": ["adhoc_cmd_ok"],
+      "expected_data_keys": ["rc", "stdout"]
+    },
+    {
+      "pattern": "db",
+      "module": "shell",
+      "args": "printf 'a\\nb\\n' | wc -l",
+      "expected_hosts": ["db1"],
+      "expect_succeeded": true,
+      "expected_status": "changed",
+      "expected_stdout_contains": ["2"],
+      "expected_data_keys": ["rc", "stdout"]
+    },
+    {
+      "pattern": "app1,db1",
+      "module": "raw",
+      "args": "echo adhoc_raw_ok",
+      "expected_hosts": ["app1", "db1"],
+      "expect_succeeded": true,
+      "expected_status": "changed",
+      "expected_stdout_contains": ["adhoc_raw_ok"],
+      "expected_data_keys": ["rc", "stdout"]
+    },
+    {
+      "pattern": "app1",
+      "module": "raw",
+      "args": "exit 7",
+      "expected_hosts": ["app1"],
+      "expect_succeeded": false,
+      "expected_status": "failed"
+    }
+  ]
+}

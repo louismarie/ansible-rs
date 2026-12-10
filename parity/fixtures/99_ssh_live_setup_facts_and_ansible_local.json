@@ -1,0 +1,13 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "inline_files": {
+    "remote_facts.txt.j2": "os_family={{ ansible_facts.os_family }}\ndistribution={{ ansible_facts.distribution }}\npkg_mgr={{ ansible_facts.pkg_mgr }}\nuser_id={{ ansible_facts.user_id }}\nkernel={{ ansible_facts.kernel }}\narch={{ ansible_facts.architecture }}\nhostname={{ ansible_facts.hostname }}\nlocal_svc={{ ansible_facts.ansible_local.service.name }}\nlocal_zone={{ ansible_local.node.cluster.zone }}\n"
+  },
+  "playbook": "- name: Live SSH gather_facts and remote custom ansible_local facts\n  hosts: targets\n  gather_facts: true\n  tasks:\n    - name: Create remote facts.d directory\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}/facts.d\"\n        state: directory\n        mode: \"0755\"\n    - name: Deploy remote JSON local fact\n      ansible.builtin.copy:\n        content: '{\"name\":\"edge\",\"port\":8443}'\n        dest: \"{{ ssh_root }}/facts.d/service.fact\"\n        mode: \"0644\"\n    - name: Deploy remote INI local fact\n      ansible.builtin.copy:\n        content: \"[cluster]\\nzone = eu1\\n\"\n        dest: \"{{ ssh_root }}/facts.d/node.fact\"\n        mode: \"0644\"\n    - name: Gather remote custom facts via setup fact_path and filter\n      ansible.builtin.setup:\n        fact_path: \"{{ ssh_root }}/facts.d\"\n        filter: ansible_local\n    - name: Assert remote facts and custom ansible_local\n      ansible.builtin.assert:\n        that:\n          - ansible_facts.os_family is defined\n          - ansible_facts.distribution is defined\n          - ansible_facts.kernel is defined\n          - ansible_facts.pkg_mgr is defined\n          - ansible_facts.user_id is defined\n          - ansible_facts.ansible_local.service.name == 'edge'\n          - ansible_facts.ansible_local.service.port == 8443\n          - ansible_local.node.cluster.zone == 'eu1'\n        quiet: true\n    - name: Render remote gathered facts report\n      ansible.builtin.template:\n        src: remote_facts.txt.j2\n        dest: \"{{ ssh_root }}/facts_report.txt\"\n        mode: \"0644\"\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/facts.d/service.fact",
+    "/srv/app/facts.d/node.fact",
+    "/srv/app/facts_report.txt"
+  ]
+}
