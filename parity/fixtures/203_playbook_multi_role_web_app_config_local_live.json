@@ -1,0 +1,72 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "srv/release",
+    "srv/www",
+    "srv/static_src",
+    "etc/cron.d"
+  ],
+  "preseed_files": {
+    "srv/static_src/logo.svg": "<svg>ok</svg>\n",
+    "srv/www/old_asset.tmp": "prune-me\n"
+  },
+  "preseed_archives": {
+    "files/app_v9.tar.bz2": {
+      "app/server.conf": "workers=4\n",
+      "app/debug.log": "excluded\n"
+    }
+  },
+  "inline_files": {
+    "roles/config/defaults/main.yml": "app_port: 8080\napp_env: production\n",
+    "roles/config/templates/env.conf.j2": "ENV={{ app_env }}\nPORT={{ app_port }}\n",
+    "roles/config/tasks/main.yml": "- name: Render base config\n  ansible.builtin.template:\n    src: env.conf.j2\n    dest: /srv/release/env.conf\n    mode: \"0644\"\n  notify: mark_config_ready\n- name: Flush config handler immediately\n  ansible.builtin.meta: flush_handlers\n",
+    "roles/config/handlers/main.yml": "- name: mark_config_ready\n  ansible.builtin.copy:\n    content: \"config-flushed\n\"\n    dest: /srv/release/config_ready.flag\n    mode: \"0644\"\n",
+    "roles/app/tasks/main.yml": "- name: Extract app tar.bz2 bundle with exclude\n  ansible.builtin.unarchive:\n    src: app_v9.tar.bz2\n    dest: /srv/release\n    exclude:\n      - app/debug.log\n- name: Configure app cron env and job\n  ansible.builtin.cron:\n    name: APP_ENV\n    env: true\n    value: \"{{ app_env }}\"\n    user: root\n    cron_file: /etc/cron.d/stack_app\n- name: Configure app cron heartbeat\n  ansible.builtin.cron:\n    name: app_heartbeat\n    minute: \"*/5\"\n    user: root\n    job: /bin/true\n    cron_file: /etc/cron.d/stack_app\n",
+    "roles/web/tasks/main.yml": "- name: Mirror static assets with delete=true\n  ansible.posix.synchronize:\n    src: /srv/static_src/\n    dest: /srv/www/\n    delete: true\n    recursive: true\n    checksum: true\n- name: Verify web deploy inside resilient block\n  block:\n    - name: Write web marker\n      ansible.builtin.copy:\n        content: \"web-ok:port={{ app_port }}\n\"\n        dest: /srv/release/web_status.txt\n        mode: \"0644\"\n  always:\n    - name: Record deploy complete\n      ansible.builtin.copy:\n        content: \"stack-ready\n\"\n        dest: /srv/release/ready.txt\n        mode: \"0644\"\n"
+  },
+  "playbook": "- name: End-to-end 3-role web+app+config local stack\n  hosts: localhost\n  gather_facts: false\n  roles:\n    - config\n    - app\n    - web\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 8,
+      "changed": 8,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "srv/release/env.conf": {
+      "exists": true,
+      "exact_content": "ENV=production\nPORT=8080\n"
+    },
+    "srv/release/config_ready.flag": {
+      "exists": true,
+      "exact_content": "config-flushed\n"
+    },
+    "srv/release/app/server.conf": {
+      "exists": true,
+      "exact_content": "workers=4\n"
+    },
+    "srv/release/app/debug.log": {
+      "exists": false
+    },
+    "srv/www/logo.svg": {
+      "exists": true,
+      "exact_content": "<svg>ok</svg>\n"
+    },
+    "srv/www/old_asset.tmp": {
+      "exists": false
+    },
+    "srv/release/ready.txt": {
+      "exists": true,
+      "exact_content": "stack-ready\n"
+    },
+    "etc/cron.d/stack_app": {
+      "exists": true,
+      "exact_content": "APP_ENV=\"production\"\n#Ansible: app_heartbeat\n*/5 * * * * root /bin/true\n"
+    },
+    "srv/release/web_status.txt": {
+      "exists": true,
+      "exact_content": "web-ok:port=8080\n"
+    }
+  },
+  "verify_idempotent": true
+}

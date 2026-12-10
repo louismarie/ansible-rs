@@ -1,0 +1,23 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "etc/cron.d"
+  ],
+  "playbook": "- name: Test cron_file schedules, dom/dow aliases, and all special_time values\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Schedule standard numeric cron job with dom/dow aliases\n      ansible.builtin.cron:\n        name: nightly_report\n        minute: \"15\"\n        hour: \"3\"\n        dom: \"1\"\n        month: \"*/2\"\n        dow: \"1-5\"\n        user: root\n        job: /usr/local/bin/report.sh\n        cron_file: /etc/cron.d/schedule_suite\n    - name: Add special_time jobs across all 7 allowed keywords\n      ansible.builtin.cron:\n        name: \"st_{{ item }}\"\n        special_time: \"{{ item }}\"\n        user: root\n        job: \"/usr/local/bin/run_{{ item }}.sh\"\n        cron_file: /etc/cron.d/schedule_suite\n      loop:\n        - reboot\n        - yearly\n        - annually\n        - monthly\n        - weekly\n        - daily\n        - hourly\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/cron.d/schedule_suite": {
+      "exists": true,
+      "mode": "0644",
+      "exact_content": "#Ansible: nightly_report\n15 3 1 */2 1-5 root /usr/local/bin/report.sh\n#Ansible: st_reboot\n@reboot root /usr/local/bin/run_reboot.sh\n#Ansible: st_yearly\n@yearly root /usr/local/bin/run_yearly.sh\n#Ansible: st_annually\n@annually root /usr/local/bin/run_annually.sh\n#Ansible: st_monthly\n@monthly root /usr/local/bin/run_monthly.sh\n#Ansible: st_weekly\n@weekly root /usr/local/bin/run_weekly.sh\n#Ansible: st_daily\n@daily root /usr/local/bin/run_daily.sh\n#Ansible: st_hourly\n@hourly root /usr/local/bin/run_hourly.sh\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

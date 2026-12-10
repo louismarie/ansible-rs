@@ -1,0 +1,33 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "opt/xz_out",
+    "opt/arcs"
+  ],
+  "preseed_archives": {
+    "opt/arcs/release.tar.xz": {
+      "rel/version.txt": "v9.0.0-xz\n",
+      "rel/bin/info.txt": "xz-payload\n"
+    }
+  },
+  "playbook": "- name: Extract tar.xz archive with creates guard\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Extract tar.xz first time\n      ansible.builtin.unarchive:\n        src: /opt/arcs/release.tar.xz\n        dest: /opt/xz_out\n        remote_src: true\n        creates: /opt/xz_out/rel/version.txt\n    - name: Re-run tar.xz with creates guard (must skip)\n      ansible.builtin.unarchive:\n        src: /opt/arcs/release.tar.xz\n        dest: /opt/xz_out\n        remote_src: true\n        creates: /opt/xz_out/rel/version.txt\n      register: xz_skip\n    - name: Assert second extraction skipped\n      ansible.builtin.assert:\n        that:\n          - xz_skip.skipped\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 1,
+      "failed": 0,
+      "skipped": 1
+    }
+  },
+  "expected_files": {
+    "opt/xz_out/rel/version.txt": {
+      "exists": true,
+      "exact_content": "v9.0.0-xz\n"
+    },
+    "opt/xz_out/rel/bin/info.txt": {
+      "exists": true,
+      "exact_content": "xz-payload\n"
+    }
+  },
+  "verify_idempotent": true
+}

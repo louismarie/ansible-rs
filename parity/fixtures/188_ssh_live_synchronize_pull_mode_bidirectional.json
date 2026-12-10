@@ -1,0 +1,9 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "playbook": "- name: Live SSH synchronize pull mode back to controller\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Create remote artifact tree\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}/export/reports\"\n        state: directory\n        mode: \"0755\"\n    - name: Populate remote artifact files\n      ansible.builtin.copy:\n        content: \"{{ item.content }}\"\n        dest: \"{{ ssh_root }}/export/{{ item.path }}\"\n        mode: \"{{ item.mode }}\"\n      loop:\n        - { path: \"manifest.txt\", content: \"release=9.0\n\", mode: \"0644\" }\n        - { path: \"reports/summary.txt\", content: \"status=green\n\", mode: \"0640\" }\n    - name: Pull remote artifact tree back to controller via synchronize\n      ansible.posix.synchronize:\n        mode: pull\n        src: \"{{ ssh_root }}/export/\"\n        dest: \"{{ sync_pull_dir }}/\"\n        delete: true\n        recursive: true\n        checksum: true\n        archive: true\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/export/manifest.txt",
+    "/srv/app/export/reports/summary.txt"
+  ]
+}

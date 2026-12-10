@@ -1,0 +1,30 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "srv/pkg",
+    "srv/out_slash",
+    "srv/out_noslash"
+  ],
+  "preseed_files": {
+    "srv/pkg/info.txt": "pkg-data\n"
+  },
+  "playbook": "- name: Verify rsync trailing-slash vs directory-name semantics\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: With trailing slash copies contents directly into dest\n      ansible.posix.synchronize:\n        src: /srv/pkg/\n        dest: /srv/out_slash/\n        checksum: true\n    - name: Without trailing slash copies directory itself into dest/pkg\n      ansible.posix.synchronize:\n        src: /srv/pkg\n        dest: /srv/out_noslash/\n        checksum: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "srv/out_slash/info.txt": {
+      "exists": true,
+      "exact_content": "pkg-data\n"
+    },
+    "srv/out_noslash/pkg/info.txt": {
+      "exists": true,
+      "exact_content": "pkg-data\n"
+    }
+  },
+  "verify_idempotent": true
+}

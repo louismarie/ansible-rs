@@ -1374,6 +1374,7 @@ pub struct MockSshTransport {
     pub dirs: std::sync::Mutex<BTreeSet<PathBuf>>,
     pub symlinks: std::sync::Mutex<BTreeMap<PathBuf, PathBuf>>,
     pub modes: std::sync::Mutex<BTreeMap<PathBuf, u32>>,
+    pub crontabs: std::sync::Mutex<BTreeMap<String, String>>,
     pub recorded_commands: std::sync::Mutex<Vec<String>>,
 }
 
@@ -1429,7 +1430,34 @@ impl Transport for MockSshTransport {
         self.record(wrapped);
         // Simulate simple `echo <text> > <path>` and `echo <text>` deterministically for mock SSH tests.
         let trimmed = cmd.trim();
-        let stdout = if let Some((lhs, rhs)) = trimmed.split_once('>') {
+        let stdout = if trimmed.contains("crontab ") {
+            // Simulate `crontab -l` and `printf '%s' '<b64>' | base64 -d | (... crontab ...)` in-memory.
+            let target_user = trimmed
+                .split("-u ")
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+                .map(|s| s.trim_matches('\'').trim_matches('"').to_string())
+                .unwrap_or_else(|| "deploy".to_string());
+            if trimmed.contains("base64 -d") {
+                if let Some(after_fmt) = trimmed.strip_prefix("printf '%s' '") {
+                    if let Some((b64, _)) = after_fmt.split_once('\'') {
+                        if let Ok(raw) = BASE64_STD.decode(b64) {
+                            let text = String::from_utf8_lossy(&raw).into_owned();
+                            if let Ok(mut tabs) = self.crontabs.lock() {
+                                tabs.insert(target_user, text);
+                            }
+                        }
+                    }
+                }
+                String::new()
+            } else {
+                self.crontabs
+                    .lock()
+                    .ok()
+                    .and_then(|tabs| tabs.get(&target_user).cloned())
+                    .unwrap_or_default()
+            }
+        } else if let Some((lhs, rhs)) = trimmed.split_once('>') {
             let dest = rhs.trim().trim_matches('\'').trim_matches('"');
             let body = if lhs.trim() == "whoami" {
                 let u = if use_become {

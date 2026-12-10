@@ -1,0 +1,15 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "inline_files": {
+    "sync_src/index.html": "<h1>v9</h1>\n",
+    "sync_src/assets/app.css": "body{margin:0}\n",
+    "sync_src/conf/site.conf": "listen 8080;\n"
+  },
+  "playbook": "- name: Live SSH synchronize push with delete and idempotency\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Ensure remote root and target sync directory\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}/www\"\n        state: directory\n    - name: Push controller sync_src directory over SSH\n      ansible.posix.synchronize:\n        src: \"{{ local_base }}/sync_src/\"\n        dest: \"{{ ssh_root }}/www/\"\n        delete: true\n        recursive: true\n        checksum: true\n        archive: true\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/www/index.html",
+    "/srv/app/www/assets/app.css",
+    "/srv/app/www/conf/site.conf"
+  ]
+}

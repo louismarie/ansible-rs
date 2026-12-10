@@ -1,0 +1,39 @@
+{
+  "inventory": "[nodes]\nh1 ansible_connection=local\nh2 ansible_connection=local\nh3 ansible_connection=local\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Verify run_once + delegate_to + delegate_facts=true vs false\n  hosts: nodes\n  gather_facts: false\n  tasks:\n    - name: Set fact delegated exclusively to h3 with run_once\n      ansible.builtin.set_fact:\n        db_token: \"secret-db-only\"\n      delegate_to: h3\n      delegate_facts: true\n      run_once: true\n      register: del_res\n    - name: Set shared fact with run_once and delegate_facts=false\n      ansible.builtin.set_fact:\n        cluster_epoch: \"epoch-9\"\n      delegate_to: h3\n      delegate_facts: false\n      run_once: true\n    - name: Write observed visibility per host\n      ansible.builtin.copy:\n        content: \"host={{ inventory_hostname }}|own_db_token={{ db_token | default('NONE') }}|hv_h3={{ hostvars['h3'].db_token | default('NONE') }}|epoch={{ cluster_epoch }}|reg={{ del_res.ansible_facts.db_token }}\n\"\n        dest: \"/out/{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "h1": {
+      "ok": 3,
+      "changed": 1,
+      "failed": 0
+    },
+    "h2": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    },
+    "h3": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/h1.txt": {
+      "exists": true,
+      "exact_content": "host=h1|own_db_token=NONE|hv_db1=secret-db-only|epoch=epoch-9|reg=secret-db-only\n"
+    },
+    "out/h2.txt": {
+      "exists": true,
+      "exact_content": "host=h2|own_db_token=NONE|hv_db1=secret-db-only|epoch=epoch-9|reg=secret-db-only\n"
+    },
+    "out/h3.txt": {
+      "exists": true,
+      "exact_content": "host=h3|own_db_token=secret-db-only|hv_db1=secret-db-only|epoch=epoch-9|reg=secret-db-only\n"
+    }
+  },
+  "verify_idempotent": true
+}

@@ -1,0 +1,40 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "opt/ctrl_out",
+    "opt/rem_out",
+    "opt/src_arcs"
+  ],
+  "preseed_archives": {
+    "files/ctrl_pkg.tar.gz": {
+      "ctrl/readme.txt": "controller-gz\n",
+      "ctrl/sub/data.txt": "nested-gz\n"
+    },
+    "opt/src_arcs/rem_pkg.tar.gz": {
+      "rem/app.conf": "mode=prod\n"
+    }
+  },
+  "playbook": "- name: Extract tar.gz from controller and remote_src with idempotency\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Unarchive controller tar.gz\n      ansible.builtin.unarchive:\n        src: ctrl_pkg.tar.gz\n        dest: /opt/ctrl_out\n        list_files: true\n      register: u1\n    - name: Unarchive remote_src tar.gz\n      ansible.builtin.unarchive:\n        src: /opt/src_arcs/rem_pkg.tar.gz\n        dest: /opt/rem_out\n        remote_src: true\n      register: u2\n    - name: Assert files were listed\n      ansible.builtin.assert:\n        that:\n          - u1.files | length >= 2\n          - u2.dest == '/opt/rem_out'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "opt/ctrl_out/ctrl/readme.txt": {
+      "exists": true,
+      "exact_content": "controller-gz\n"
+    },
+    "opt/ctrl_out/ctrl/sub/data.txt": {
+      "exists": true,
+      "exact_content": "nested-gz\n"
+    },
+    "opt/rem_out/rem/app.conf": {
+      "exists": true,
+      "exact_content": "mode=prod\n"
+    }
+  },
+  "verify_idempotent": true
+}

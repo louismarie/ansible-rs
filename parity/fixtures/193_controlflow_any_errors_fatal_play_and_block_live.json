@@ -1,0 +1,36 @@
+{
+  "inventory": "[cluster]\nnode1 ansible_connection=local\nnode2 ansible_connection=local\nnode3 ansible_connection=local\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "expect_nonzero_exit": true,
+  "playbook": "- name: any_errors_fatal stops healthy hosts before task 2\n  hosts: cluster\n  gather_facts: false\n  any_errors_fatal: true\n  tasks:\n    - name: Fail only on node1\n      ansible.builtin.fail:\n        msg: \"node1 died\"\n      when: inventory_hostname == 'node1'\n    - name: Must never execute on node2 or node3 because any_errors_fatal aborted play\n      ansible.builtin.copy:\n        content: \"ran-on-{{ inventory_hostname }}\n\"\n        dest: \"/out/{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "node1": {
+      "ok": 0,
+      "changed": 0,
+      "failed": 1
+    },
+    "node2": {
+      "ok": 0,
+      "changed": 0,
+      "failed": 0,
+      "skipped": 1
+    },
+    "node3": {
+      "ok": 0,
+      "changed": 0,
+      "failed": 0,
+      "skipped": 1
+    }
+  },
+  "expected_files": {
+    "out/node2.txt": {
+      "exists": false
+    },
+    "out/node3.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": false
+}

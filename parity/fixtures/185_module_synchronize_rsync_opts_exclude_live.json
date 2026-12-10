@@ -1,0 +1,37 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "srv/src/cache",
+    "srv/dst"
+  ],
+  "preseed_files": {
+    "srv/src/main.py": "print('ok')\n",
+    "srv/src/scratch.tmp": "do-not-copy\n",
+    "srv/src/cache/warm.bin": "skip-cache\n",
+    "srv/dst/stale.txt": "delete-me\n"
+  },
+  "playbook": "- name: Synchronize with rsync_opts excludes and delete=true\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Mirror src to dst excluding *.tmp and cache\n      ansible.posix.synchronize:\n        src: /srv/src/\n        dest: /srv/dst/\n        delete: true\n        checksum: true\n        rsync_opts:\n          - \"--exclude=*.tmp\"\n          - \"--exclude=cache\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "srv/dst/main.py": {
+      "exists": true,
+      "exact_content": "print('ok')\n"
+    },
+    "srv/dst/scratch.tmp": {
+      "exists": false
+    },
+    "srv/dst/cache/warm.bin": {
+      "exists": false
+    },
+    "srv/dst/stale.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": true
+}

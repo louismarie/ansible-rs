@@ -1,13 +1,14 @@
 use ansible_rs_core::{
     compute_serial_batches, expand_host_range, parse_extra_var, parse_ini_inventory,
     parse_ini_inventory_full, parse_inventory, parse_inventory_file, parse_playbook,
-    parse_yaml_inventory, run_playbook, should_run_tags, validate_archive_entry_path, RunOptions,
-    SerialSpec, TaskStatus, TemplateEngine,
+    parse_yaml_inventory, run_playbook, should_run_tags, validate_archive_entry_path,
+    MockSshTransport, RunOptions, SerialSpec, TaskStatus, TemplateEngine, Transport,
 };
 use proptest::prelude::*;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use tempfile::TempDir;
 
 // =========================================================================
@@ -4185,4 +4186,279 @@ proptest! {
         let _ = eng.eval_expr("v1 is version(v2, '<', version_type='semver')", &vars);
         let _ = eng.eval_expr("u | urlsplit", &vars);
     }
+
+    #[test]
+    fn fuzz_unarchive_corrupt_bytes_never_panic(
+        ext in prop_oneof![Just("zip"), Just("tar.gz"), Just("tar.bz2"), Just("tar.xz"), Just("tar")],
+        payload in proptest::collection::vec(any::<u8>(), 0..256),
+    ) {
+        let tmp = TempDir::new().expect("tmp");
+        let dest = tmp.path().join("out");
+        fs::create_dir_all(&dest).expect("mkdir");
+        let arc = tmp.path().join(format!("fuzz.{ext}"));
+        fs::write(&arc, &payload).expect("write");
+
+        let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+        let pb_yaml = format!(
+            "- hosts: localhost\n  gather_facts: false\n  tasks:\n    - ansible.builtin.unarchive:\n        src: /fuzz.{ext}\n        dest: /out\n        remote_src: true\n"
+        );
+        let pb = parse_playbook(&pb_yaml).expect("pb");
+        let opts = RunOptions {
+            target_root: Some(tmp.path().to_path_buf()),
+            base_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+        // Must never panic on arbitrary corrupt/truncated bytes
+        let _ = run_playbook(&inv, &pb, &opts);
+    }
+
+    #[test]
+    fn fuzz_cron_env_and_job_inputs_never_panic(
+        name in "[A-Za-z][A-Za-z0-9_]{0,12}",
+        val in "[A-Za-z0-9_/:.,-]{1,24}",
+        env_flag in any::<bool>(),
+        disabled in any::<bool>(),
+    ) {
+        let tmp = TempDir::new().expect("tmp");
+        fs::create_dir_all(tmp.path().join("etc/cron.d")).expect("mkdir");
+        let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+        let pb_yaml = if env_flag {
+            format!(
+                "- hosts: localhost\n  gather_facts: false\n  tasks:\n    - ansible.builtin.cron:\n        name: \"{name}\"\n        env: true\n        value: \"{val}\"\n        user: root\n        cron_file: /etc/cron.d/fuzz\n"
+            )
+        } else {
+            format!(
+                "- hosts: localhost\n  gather_facts: false\n  tasks:\n    - ansible.builtin.cron:\n        name: \"{name}\"\n        minute: \"5\"\n        user: root\n        disabled: {disabled}\n        job: \"/bin/echo {val}\"\n        cron_file: /etc/cron.d/fuzz\n"
+            )
+        };
+        let pb = parse_playbook(&pb_yaml).expect("pb");
+        let opts = RunOptions {
+            target_root: Some(tmp.path().to_path_buf()),
+            base_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+        let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+        prop_assert!(r1.succeeded());
+        let r2 = run_playbook(&inv, &pb, &opts).expect("r2");
+        prop_assert!(r2.succeeded());
+        prop_assert_eq!(r2.total_changed(), 0);
+    }
+
+    #[test]
+    fn fuzz_synchronize_delete_always_converges_and_idempotent(
+        files in proptest::collection::btree_map("[a-z]{1,6}\\.txt", "[a-zA-Z0-9 ]{0,40}", 0..6),
+        stale in proptest::collection::btree_map("stale_[a-z]{1,5}\\.txt", "[a-z0-9]{0,20}", 0..4),
+    ) {
+        let tmp = TempDir::new().expect("tmp");
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(&src).expect("src");
+        fs::create_dir_all(&dst).expect("dst");
+        for (k, v) in &files {
+            fs::write(src.join(k), v).expect("write src");
+        }
+        for (k, v) in &stale {
+            fs::write(dst.join(k), v).expect("write stale");
+        }
+
+        let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+        let pb = parse_playbook(
+            "- hosts: localhost\n  gather_facts: false\n  tasks:\n    - ansible.posix.synchronize:\n        src: /src/\n        dest: /dst/\n        delete: true\n        recursive: true\n        checksum: true\n        archive: true\n",
+        ).expect("pb");
+        let opts = RunOptions {
+            target_root: Some(tmp.path().to_path_buf()),
+            base_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+        let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+        prop_assert!(r1.succeeded());
+        for (k, v) in &files {
+            let got = fs::read_to_string(dst.join(k)).ok();
+            prop_assert_eq!(got.as_deref(), Some(v.as_str()));
+        }
+        for k in stale.keys() {
+            prop_assert!(!dst.join(k).exists());
+        }
+        let r2 = run_playbook(&inv, &pb, &opts).expect("r2");
+        prop_assert!(r2.succeeded());
+        prop_assert_eq!(r2.total_changed(), 0);
+    }
+}
+
+#[test]
+fn pass9_cron_extended_env_special_time_disabled_and_validation() {
+    let tmp = TempDir::new().expect("tmp");
+    fs::create_dir_all(tmp.path().join("etc/cron.d")).expect("mkdir");
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.cron:
+        name: PATH
+        env: true
+        value: /usr/bin:/bin
+        user: root
+        cron_file: /etc/cron.d/unit_cron
+    - ansible.builtin.cron:
+        name: MAILTO
+        env: true
+        value: ops@example.org
+        insertafter: PATH
+        user: root
+        cron_file: /etc/cron.d/unit_cron
+    - ansible.builtin.cron:
+        name: daily_job
+        special_time: daily
+        disabled: true
+        user: root
+        job: /bin/true
+        cron_file: /etc/cron.d/unit_cron
+"#,
+    )
+    .expect("pb");
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        diff_mode: true,
+        ..Default::default()
+    };
+    let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+    assert!(r1.succeeded());
+    assert_eq!(r1.total_changed(), 3);
+    let content = fs::read_to_string(tmp.path().join("etc/cron.d/unit_cron")).expect("read");
+    assert_eq!(
+        content,
+        "PATH=\"/usr/bin:/bin\"\nMAILTO=\"ops@example.org\"\n#Ansible: daily_job\n#@daily root /bin/true\n"
+    );
+    let r2 = run_playbook(&inv, &pb, &opts).expect("r2");
+    assert!(r2.succeeded());
+    assert_eq!(r2.total_changed(), 0);
+}
+
+#[test]
+fn pass9_synchronize_mock_ssh_push_and_pull_idempotent() {
+    let tmp = TempDir::new().expect("tmp");
+    let local_src = tmp.path().join("push_src");
+    fs::create_dir_all(local_src.join("sub")).expect("mkdir");
+    fs::write(local_src.join("a.txt"), "alpha\n").expect("a");
+    fs::write(local_src.join("sub/b.txt"), "beta\n").expect("b");
+
+    let mock = std::sync::Arc::new(MockSshTransport::new());
+    mock.mkdir_all(Path::new("/srv/remote"), Some(0o755), false, None)
+        .expect("mkdir");
+    mock.write_file(
+        Path::new("/srv/remote/stale.txt"),
+        b"old\n",
+        Some(0o644),
+        false,
+        None,
+    )
+    .expect("stale");
+
+    let inv = parse_ini_inventory_full("[targets]\nssh1 ansible_host=127.0.0.1\n").expect("inv");
+    let pb = parse_playbook(&format!(
+        r#"
+- hosts: targets
+  gather_facts: false
+  tasks:
+    - ansible.posix.synchronize:
+        src: "{}/"
+        dest: /srv/remote/
+        delete: true
+        recursive: true
+        checksum: true
+    - ansible.posix.synchronize:
+        mode: pull
+        src: /srv/remote/
+        dest: "{}/pulled/"
+        delete: true
+        recursive: true
+        checksum: true
+"#,
+        local_src.display(),
+        tmp.path().display()
+    ))
+    .expect("pb");
+    let opts = RunOptions {
+        base_dir: Some(tmp.path().to_path_buf()),
+        connection: "ssh".to_string(),
+        mock_ssh: Some(std::sync::Arc::clone(&mock)),
+        ..Default::default()
+    };
+    let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+    assert!(r1.succeeded());
+    assert_eq!(r1.total_changed(), 2);
+    let remote_files = mock.file_contents();
+    assert!(!remote_files.contains_key(Path::new("/srv/remote/stale.txt")));
+    assert_eq!(
+        remote_files
+            .get(Path::new("/srv/remote/a.txt"))
+            .map(Vec::as_slice),
+        Some(b"alpha\n".as_slice())
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("pulled/sub/b.txt")).expect("pulled"),
+        "beta\n"
+    );
+    let r2 = run_playbook(&inv, &pb, &opts).expect("r2");
+    assert!(r2.succeeded());
+    assert_eq!(r2.total_changed(), 0);
+}
+
+#[test]
+fn pass9_nested_block_rescue_always_and_meta_clear_facts_end_host() {
+    let tmp = TempDir::new().expect("tmp");
+    fs::create_dir_all(tmp.path().join("out")).expect("mkdir");
+    let inv = parse_ini_inventory_full(
+        "[targets]\nh1 ansible_connection=local\nh2 ansible_connection=local\n",
+    )
+    .expect("inv");
+    let pb = parse_playbook(
+        r#"
+- hosts: targets
+  gather_facts: true
+  tasks:
+    - ansible.builtin.set_fact:
+        keep_me: "yes"
+    - ansible.builtin.meta: clear_facts
+    - block:
+        - ansible.builtin.meta: end_host
+          when: inventory_hostname == 'h1'
+        - block:
+            - name: deep_boom
+              ansible.builtin.fail:
+                msg: "deep-err"
+          always:
+            - ansible.builtin.copy:
+                content: "inner-always\n"
+                dest: /out/inner_always.txt
+      rescue:
+        - ansible.builtin.copy:
+            content: "{{ ansible_failed_task.name }}|{{ ansible_failed_result.msg }}|{{ keep_me }}|{{ ansible_os_family | default('CLEARED') }}\n"
+            dest: /out/rescued.txt
+      always:
+        - ansible.builtin.copy:
+            content: "outer-always-{{ inventory_hostname }}\n"
+            dest: "/out/outer_always_{{ inventory_hostname }}.txt"
+"#,
+    )
+    .expect("pb");
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let rep = run_playbook(&inv, &pb, &opts).expect("rep");
+    assert!(rep.succeeded());
+    assert!(!tmp.path().join("out/outer_always_h1.txt").exists());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("out/rescued.txt")).expect("rescued"),
+        "deep_boom|deep-err|yes|CLEARED\n"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("out/outer_always_h2.txt")).expect("outer"),
+        "outer-always-h2\n"
+    );
 }

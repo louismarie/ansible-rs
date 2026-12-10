@@ -1,0 +1,23 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "etc/cron.d"
+  ],
+  "preseed_files": {
+    "etc/cron.d/ephemeral_cron": "#Ansible: only_job\n0 1 * * * root /bin/true\n"
+  },
+  "playbook": "- name: Remove last cron job so empty cron_file is deleted\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Remove only_job from cron_file\n      ansible.builtin.cron:\n        name: only_job\n        state: absent\n        cron_file: /etc/cron.d/ephemeral_cron\n      register: rm1\n    - name: Re-run absent on deleted cron_file (must be unchanged)\n      ansible.builtin.cron:\n        name: only_job\n        state: absent\n        cron_file: /etc/cron.d/ephemeral_cron\n      register: rm2\n    - name: Assert removal idempotency\n      ansible.builtin.assert:\n        that:\n          - rm1.changed\n          - not rm2.changed\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/cron.d/ephemeral_cron": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": false
+}

@@ -1,0 +1,51 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "check_mode": true
+  },
+  "preseed_dirs": [
+    "opt/c_gz",
+    "opt/c_bz2",
+    "opt/c_xz",
+    "opt/c_zip",
+    "opt/arcs"
+  ],
+  "preseed_archives": {
+    "opt/arcs/a.tar.gz": {
+      "a.txt": "gz\n"
+    },
+    "opt/arcs/b.tar.bz2": {
+      "b.txt": "bz2\n"
+    },
+    "opt/arcs/c.tar.xz": {
+      "c.txt": "xz\n"
+    },
+    "opt/arcs/d.zip": {
+      "d.txt": "zip\n"
+    }
+  },
+  "playbook": "- name: Check mode unarchive across all 4 archive formats\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Check tar.gz\n      ansible.builtin.unarchive:\n        src: /opt/arcs/a.tar.gz\n        dest: /opt/c_gz\n        remote_src: true\n    - name: Check tar.bz2\n      ansible.builtin.unarchive:\n        src: /opt/arcs/b.tar.bz2\n        dest: /opt/c_bz2\n        remote_src: true\n    - name: Check tar.xz\n      ansible.builtin.unarchive:\n        src: /opt/arcs/c.tar.xz\n        dest: /opt/c_xz\n        remote_src: true\n    - name: Check zip\n      ansible.builtin.unarchive:\n        src: /opt/arcs/d.zip\n        dest: /opt/c_zip\n        remote_src: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0,
+      "skipped": 3
+    }
+  },
+  "expected_files": {
+    "opt/c_gz/a.txt": {
+      "exists": false
+    },
+    "opt/c_bz2/b.txt": {
+      "exists": false
+    },
+    "opt/c_xz/c.txt": {
+      "exists": false
+    },
+    "opt/c_zip/d.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": false
+}

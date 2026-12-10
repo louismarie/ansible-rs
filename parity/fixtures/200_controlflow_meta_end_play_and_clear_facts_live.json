@@ -1,0 +1,27 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Verify meta clear_facts preserves set_fact and register then end_play stops\n  hosts: localhost\n  gather_facts: true\n  tasks:\n    - name: Set persistent host fact\n      ansible.builtin.set_fact:\n        custom_keep: \"still-here\"\n    - name: Register command output\n      ansible.builtin.command: echo reg-value\n      register: cmd_reg\n      changed_when: false\n    - name: Clear gathered facts via meta\n      ansible.builtin.meta: clear_facts\n    - name: Write post-clear_facts state\n      ansible.builtin.copy:\n        content: \"os={{ ansible_os_family | default('CLEARED') }}|fact={{ custom_keep }}|reg={{ cmd_reg.stdout }}\n\"\n        dest: /out/clear_facts.txt\n        mode: \"0644\"\n    - name: End play cleanly\n      ansible.builtin.meta: end_play\n    - name: Must never run after end_play\n      ansible.builtin.copy:\n        content: \"BAD\n\"\n        dest: /out/after_end.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/clear_facts.txt": {
+      "exists": true,
+      "exact_content": "os=CLEARED|fact=still-here|reg=reg-value\n"
+    },
+    "out/after_end.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": true,
+  "options": {
+    "allow_commands": true
+  }
+}

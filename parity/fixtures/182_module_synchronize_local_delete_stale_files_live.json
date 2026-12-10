@@ -1,0 +1,46 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "srv/src",
+    "srv/dst_keep/old",
+    "srv/dst_del/old"
+  ],
+  "preseed_files": {
+    "srv/src/fresh.txt": "v2\n",
+    "srv/dst_keep/fresh.txt": "v1\n",
+    "srv/dst_keep/old/legacy.txt": "keep-me\n",
+    "srv/dst_del/fresh.txt": "v1\n",
+    "srv/dst_del/stale_root.txt": "remove-me\n",
+    "srv/dst_del/old/stale_nested.txt": "remove-dir\n"
+  },
+  "playbook": "- name: Compare synchronize delete=false vs delete=true\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Sync without delete (preserves extraneous files)\n      ansible.posix.synchronize:\n        src: /srv/src/\n        dest: /srv/dst_keep/\n        delete: false\n        checksum: true\n    - name: Sync with delete=true (prunes extraneous files and dirs)\n      ansible.posix.synchronize:\n        src: /srv/src/\n        dest: /srv/dst_del/\n        delete: true\n        recursive: true\n        checksum: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "srv/dst_keep/fresh.txt": {
+      "exists": true,
+      "exact_content": "v2\n"
+    },
+    "srv/dst_keep/old/legacy.txt": {
+      "exists": true,
+      "exact_content": "keep-me\n"
+    },
+    "srv/dst_del/fresh.txt": {
+      "exists": true,
+      "exact_content": "v2\n"
+    },
+    "srv/dst_del/stale_root.txt": {
+      "exists": false
+    },
+    "srv/dst_del/old/stale_nested.txt": {
+      "exists": false
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

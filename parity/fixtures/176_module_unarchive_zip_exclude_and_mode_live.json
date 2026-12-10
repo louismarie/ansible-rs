@@ -1,0 +1,38 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "opt/zip_out",
+    "opt/arcs"
+  ],
+  "preseed_archives": {
+    "opt/arcs/tools.zip": {
+      "run.sh": "#!/bin/sh\necho ok\n",
+      "debug.tmp": "exclude-me\n",
+      "lib/helper.sh": "echo helper\n"
+    }
+  },
+  "playbook": "- name: Extract zip with exclude and explicit 0755 mode\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Pure-Rust zip extract with exclude and mode\n      ansible.builtin.unarchive:\n        src: /opt/arcs/tools.zip\n        dest: /opt/zip_out\n        remote_src: true\n        mode: \"0755\"\n        exclude:\n          - debug.tmp\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "opt/zip_out/run.sh": {
+      "exists": true,
+      "mode": "0755",
+      "exact_content": "#!/bin/sh\necho ok\n"
+    },
+    "opt/zip_out/lib/helper.sh": {
+      "exists": true,
+      "mode": "0755",
+      "exact_content": "echo helper\n"
+    },
+    "opt/zip_out/debug.tmp": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": true
+}

@@ -1,0 +1,26 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "expect_nonzero_exit": true,
+  "playbook": "- name: Rescue fails but always still runs\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - block:\n        - name: primary_fail\n          ansible.builtin.fail:\n            msg: \"first\"\n      rescue:\n        - name: rescue_also_fails\n          ansible.builtin.fail:\n            msg: \"second\"\n      always:\n        - name: always_cleanup_still_executes\n          ansible.builtin.copy:\n            content: \"cleaned-up\n\"\n            dest: /out/cleanup.txt\n            mode: \"0644\"\n    - name: must_not_run_after_failed_rescue\n      ansible.builtin.copy:\n        content: \"BAD\n\"\n        dest: /out/never.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 1,
+      "rescued": 1
+    }
+  },
+  "expected_files": {
+    "out/cleanup.txt": {
+      "exists": true,
+      "exact_content": "cleaned-up\n"
+    },
+    "out/never.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": false
+}

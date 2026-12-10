@@ -1,0 +1,34 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "opt/mode_out",
+    "opt/arcs"
+  ],
+  "preseed_archives": {
+    "opt/arcs/secrets.tar.gz": {
+      "token.conf": "token=abc123\n",
+      "key.conf": "key=xyz789\n"
+    }
+  },
+  "playbook": "- name: Unarchive flat tar.gz with explicit 0640 mode\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Extract secrets with mode 0640\n      ansible.builtin.unarchive:\n        src: /opt/arcs/secrets.tar.gz\n        dest: /opt/mode_out\n        remote_src: true\n        mode: \"0640\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "opt/mode_out/token.conf": {
+      "exists": true,
+      "mode": "0640",
+      "exact_content": "token=abc123\n"
+    },
+    "opt/mode_out/key.conf": {
+      "exists": true,
+      "mode": "0640",
+      "exact_content": "key=xyz789\n"
+    }
+  },
+  "verify_idempotent": true
+}

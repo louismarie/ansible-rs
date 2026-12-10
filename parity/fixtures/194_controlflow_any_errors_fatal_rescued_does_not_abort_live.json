@@ -1,0 +1,41 @@
+{
+  "inventory": "[cluster]\nnode1 ansible_connection=local\nnode2 ansible_connection=local\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Rescued error under any_errors_fatal allows play to finish\n  hosts: cluster\n  gather_facts: false\n  any_errors_fatal: true\n  tasks:\n    - block:\n        - name: Fail on node1 inside block\n          ansible.builtin.fail:\n            msg: \"transient\"\n          when: inventory_hostname == 'node1'\n      rescue:\n        - name: Rescue host inside block\n          ansible.builtin.copy:\n            content: \"rescued-{{ inventory_hostname }}\\n\"\n            dest: \"/out/{{ inventory_hostname }}_rescued.txt\"\n            mode: \"0644\"\n    - name: Post-block task runs on all hosts\n      ansible.builtin.copy:\n        content: \"ok-{{ inventory_hostname }}\\n\"\n        dest: \"/out/final_{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "node1": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0,
+      "rescued": 1
+    },
+    "node2": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0,
+      "skipped": 1,
+      "rescued": 0
+    }
+  },
+  "expected_files": {
+    "out/node1_rescued.txt": {
+      "exists": true,
+      "exact_content": "rescued-node1\n"
+    },
+    "out/node2_rescued.txt": {
+      "exists": true,
+      "exact_content": "rescued-node2\n"
+    },
+    "out/final_node1.txt": {
+      "exists": true,
+      "exact_content": "ok-node1\n"
+    },
+    "out/final_node2.txt": {
+      "exists": true,
+      "exact_content": "ok-node2\n"
+    }
+  },
+  "verify_idempotent": false
+}

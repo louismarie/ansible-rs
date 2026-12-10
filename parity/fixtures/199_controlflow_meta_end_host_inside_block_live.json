@@ -1,0 +1,35 @@
+{
+  "inventory": "[targets]\nh1 ansible_connection=local\nh2 ansible_connection=local\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Verify meta end_host inside block skips rescue and always on ended host\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - block:\n        - name: End h1 early\n          ansible.builtin.meta: end_host\n          when: inventory_hostname == 'h1'\n        - name: Block body after end_host\n          ansible.builtin.copy:\n            content: \"body-{{ inventory_hostname }}\n\"\n            dest: \"/out/body_{{ inventory_hostname }}.txt\"\n            mode: \"0644\"\n      rescue:\n        - name: Rescue must NEVER run for end_host\n          ansible.builtin.copy:\n            content: \"BAD-RESCUE\n\"\n            dest: \"/out/rescue_{{ inventory_hostname }}.txt\"\n            mode: \"0644\"\n      always:\n        - name: Always runs only for active host h2\n          ansible.builtin.copy:\n            content: \"always-{{ inventory_hostname }}\n\"\n            dest: \"/out/always_{{ inventory_hostname }}.txt\"\n            mode: \"0644\"\n",
+  "expected_recap": {
+    "h2": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "skip_live_oracle_recap": true,
+  "expected_files": {
+    "out/body_h1.txt": {
+      "exists": false
+    },
+    "out/rescue_h1.txt": {
+      "exists": false
+    },
+    "out/always_h1.txt": {
+      "exists": false
+    },
+    "out/body_h2.txt": {
+      "exists": true,
+      "exact_content": "body-h2\n"
+    },
+    "out/always_h2.txt": {
+      "exists": true,
+      "exact_content": "always-h2\n"
+    }
+  },
+  "verify_idempotent": true
+}

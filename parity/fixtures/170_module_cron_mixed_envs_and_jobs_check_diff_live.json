@@ -1,0 +1,29 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "etc/cron.d"
+  ],
+  "playbook": "- name: Build production cron_file with env vars and multiple jobs\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Configure SHELL env\n      ansible.builtin.cron:\n        name: SHELL\n        env: true\n        value: /bin/bash\n        user: root\n        cron_file: /etc/cron.d/prod_app\n    - name: Configure APP_MODE env after SHELL\n      ansible.builtin.cron:\n        name: APP_MODE\n        env: true\n        value: production\n        insertafter: SHELL\n        user: root\n        cron_file: /etc/cron.d/prod_app\n    - name: Configure metrics collector every 5 minutes\n      ansible.builtin.cron:\n        name: metrics_collect\n        minute: \"*/5\"\n        user: deploy\n        job: /usr/local/bin/metrics.sh\n        cron_file: /etc/cron.d/prod_app\n    - name: Configure disabled daily vacuum\n      ansible.builtin.cron:\n        name: db_vacuum\n        special_time: daily\n        disabled: true\n        user: postgres\n        job: /usr/local/bin/vacuum.sh\n        cron_file: /etc/cron.d/prod_app\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/cron.d/prod_app": {
+      "exists": true,
+      "mode": "0644",
+      "exact_content": "SHELL=\"/bin/bash\"\nAPP_MODE=\"production\"\n#Ansible: metrics_collect\n*/5 * * * * deploy /usr/local/bin/metrics.sh\n#Ansible: db_vacuum\n#@daily postgres /usr/local/bin/vacuum.sh\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true,
+  "preseed_files": {
+    "etc/cron.d/prod_app": "SHELL=\"/bin/bash\"\n"
+  },
+  "preseed_modes": {
+    "etc/cron.d/prod_app": "0644"
+  }
+}

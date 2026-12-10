@@ -1,0 +1,40 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "opt/bz2_out",
+    "opt/arcs"
+  ],
+  "preseed_archives": {
+    "opt/arcs/bundle.tar.bz2": {
+      "keep.txt": "kept-bz2\n",
+      "ignore.log": "excluded-log\n",
+      "sub/config.ini": "[core]\nok=1\n",
+      "skipdir/secret.txt": "excluded-dir\n"
+    }
+  },
+  "playbook": "- name: Extract tar.bz2 with exclude patterns\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Pure-Rust bzip2 tar extraction with exclude\n      ansible.builtin.unarchive:\n        src: /opt/arcs/bundle.tar.bz2\n        dest: /opt/bz2_out\n        remote_src: true\n        exclude:\n          - ignore.log\n          - skipdir\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "opt/bz2_out/keep.txt": {
+      "exists": true,
+      "exact_content": "kept-bz2\n"
+    },
+    "opt/bz2_out/sub/config.ini": {
+      "exists": true,
+      "exact_content": "[core]\nok=1\n"
+    },
+    "opt/bz2_out/ignore.log": {
+      "exists": false
+    },
+    "opt/bz2_out/skipdir/secret.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": true
+}

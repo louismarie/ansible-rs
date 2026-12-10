@@ -1,0 +1,24 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Evaluate changed_when and failed_when over loop and inspect registered results\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Run looped commands with custom changed_when and failed_when\n      ansible.builtin.shell: \"echo status={{ item.status }}; exit {{ item.rc }}\"\n      loop:\n        - { name: \"a\", status: \"unchanged\", rc: 0 }\n        - { name: \"b\", status: \"updated\", rc: 2 }\n        - { name: \"c\", status: \"unchanged\", rc: 0 }\n      register: loop_res\n      changed_when: \"'updated' in loop_res.stdout\"\n      failed_when: \"loop_res.rc not in [0, 2]\"\n    - name: Summarize registered loop results\n      ansible.builtin.copy:\n        content: \"overall_changed={{ loop_res.changed }}|count={{ loop_res.results | length }}|changed_items={{ loop_res.results | selectattr('changed') | map(attribute='item.name') | join(',') }}|rcs={{ loop_res.results | map(attribute='rc') | join(',') }}\n\"\n        dest: /out/loop_summary.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/loop_summary.txt": {
+      "exists": true,
+      "exact_content": "overall_changed=True|count=3|changed_items=b|rcs=0,2,0\n"
+    }
+  },
+  "verify_idempotent": false,
+  "options": {
+    "allow_commands": true
+  }
+}

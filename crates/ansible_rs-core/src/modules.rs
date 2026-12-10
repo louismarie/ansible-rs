@@ -7,19 +7,23 @@ use crate::value::{split_tokens, to_ansible_bool, value_to_string};
 use crate::vault::{self, VaultKeyring};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
+use bzip2_rs::DecoderReader as Bzip2Decoder;
+use flate2::read::GzDecoder;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use similar::TextDiff;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tar::Archive as TarArchive;
+use zip::ZipArchive;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -250,6 +254,10 @@ pub fn execute_module(
         "systemd_service" | "systemd" => {
             let args = normalize_args_map(raw_args);
             mod_systemd_service(&args, ctx)
+        }
+        "synchronize" => {
+            let args = normalize_args_map(raw_args);
+            mod_synchronize(&args, ctx)
         }
         other => Ok(ModuleOutput::failed(format!(
             "unsupported module '{other}'"
@@ -3967,17 +3975,10 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 }
 
 /// Pure-Rust ZIP Central Directory + Local File Header inspector to block zip-slip before extraction.
-fn inspect_zip_archive_safe(archive_path: &Path) -> Result<(), String> {
-    let data = fs::read(archive_path).map_err(|e| {
-        format!(
-            "failed to read zip archive '{}': {e}",
-            archive_path.display()
-        )
-    })?;
+fn inspect_zip_bytes_safe(data: &[u8], label: &str) -> Result<(), String> {
     if data.len() < 22 {
         return Err(format!(
-            "archive '{}' is too small to be a valid zip archive",
-            archive_path.display()
+            "archive '{label}' is too small to be a valid zip archive"
         ));
     }
 
@@ -3998,14 +3999,13 @@ fn inspect_zip_archive_safe(archive_path: &Path) -> Result<(), String> {
 
     let Some(eocd) = eocd_pos else {
         return Err(format!(
-            "archive '{}' is missing ZIP End of Central Directory header",
-            archive_path.display()
+            "archive '{label}' is missing ZIP End of Central Directory header"
         ));
     };
 
-    let entry_count = read_u16_le(&data, eocd + 10).unwrap_or(0) as usize;
-    let cd_size = read_u32_le(&data, eocd + 12).unwrap_or(0) as usize;
-    let cd_offset = read_u32_le(&data, eocd + 16).unwrap_or(0) as usize;
+    let entry_count = read_u16_le(data, eocd + 10).unwrap_or(0) as usize;
+    let cd_size = read_u32_le(data, eocd + 12).unwrap_or(0) as usize;
+    let cd_offset = read_u32_le(data, eocd + 16).unwrap_or(0) as usize;
     let cd_end = cd_offset
         .checked_add(cd_size)
         .filter(|&end| end <= data.len())
@@ -4016,11 +4016,11 @@ fn inspect_zip_archive_safe(archive_path: &Path) -> Result<(), String> {
         if cursor + 46 > cd_end || data.get(cursor..cursor + 4) != Some(b"PK\x01\x02") {
             return Err("corrupt ZIP central directory file header".to_string());
         }
-        let name_len = read_u16_le(&data, cursor + 28).unwrap_or(0) as usize;
-        let extra_len = read_u16_le(&data, cursor + 30).unwrap_or(0) as usize;
-        let comment_len = read_u16_le(&data, cursor + 32).unwrap_or(0) as usize;
-        let ext_attrs = read_u32_le(&data, cursor + 38).unwrap_or(0);
-        let local_offset = read_u32_le(&data, cursor + 42).unwrap_or(0) as usize;
+        let name_len = read_u16_le(data, cursor + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16_le(data, cursor + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16_le(data, cursor + 32).unwrap_or(0) as usize;
+        let ext_attrs = read_u32_le(data, cursor + 38).unwrap_or(0);
+        let local_offset = read_u32_le(data, cursor + 42).unwrap_or(0) as usize;
 
         let name_end = cursor + 46 + name_len;
         let Some(name_bytes) = data.get(cursor + 46..name_end) else {
@@ -4031,10 +4031,10 @@ fn inspect_zip_archive_safe(archive_path: &Path) -> Result<(), String> {
 
         // Also validate matching local file header filename to prevent CD/LFH spoofing.
         if data.get(local_offset..local_offset + 4) == Some(b"PK\x03\x04") {
-            let lh_name_len = read_u16_le(&data, local_offset + 26).unwrap_or(0) as usize;
-            let lh_extra_len = read_u16_le(&data, local_offset + 28).unwrap_or(0) as usize;
-            let lh_method = read_u16_le(&data, local_offset + 8).unwrap_or(0);
-            let lh_comp_size = read_u32_le(&data, local_offset + 18).unwrap_or(0) as usize;
+            let lh_name_len = read_u16_le(data, local_offset + 26).unwrap_or(0) as usize;
+            let lh_extra_len = read_u16_le(data, local_offset + 28).unwrap_or(0) as usize;
+            let lh_method = read_u16_le(data, local_offset + 8).unwrap_or(0);
+            let lh_comp_size = read_u32_le(data, local_offset + 18).unwrap_or(0) as usize;
             if let Some(lh_name_bytes) =
                 data.get(local_offset + 30..local_offset + 30 + lh_name_len)
             {
@@ -4069,50 +4069,218 @@ fn inspect_zip_archive_safe(archive_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Inspect TAR / TAR.GZ archive entries before extraction to reject zip-slip / path traversal and escaping symlinks.
-fn inspect_tar_archive_safe(archive_path: &Path) -> Result<(), String> {
-    let list_out = Command::new("tar")
-        .arg("-tf")
-        .arg(archive_path)
-        .output()
-        .map_err(|e| {
-            format!(
-                "failed to list tar archive '{}': {e}",
-                archive_path.display()
-            )
-        })?;
-    if !list_out.status.success() {
-        return Err(format!(
-            "failed to inspect tar archive '{}': {}",
-            archive_path.display(),
-            String::from_utf8_lossy(&list_out.stderr).trim()
-        ));
+#[derive(Debug, Clone)]
+enum DecodedEntryKind {
+    Dir,
+    File(Vec<u8>),
+    Symlink(String),
+}
+
+#[derive(Debug, Clone)]
+struct DecodedArchiveEntry {
+    rel_path: String,
+    kind: DecodedEntryKind,
+    unix_mode: Option<u32>,
+    is_zip: bool,
+}
+
+fn normalize_archive_rel_path(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped;
     }
-    let stdout = String::from_utf8_lossy(&list_out.stdout);
-    for line in stdout.lines() {
-        if !line.is_empty() {
-            validate_archive_entry_path(line)?;
+    s = s.trim_end_matches('/');
+    s.to_string()
+}
+
+fn decode_tar_bytes(tar_bytes: &[u8], label: &str) -> Result<Vec<DecodedArchiveEntry>, String> {
+    let mut archive = TarArchive::new(Cursor::new(tar_bytes));
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("failed to read tar entries from '{label}': {e}"))?;
+    let mut out = Vec::new();
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("corrupt tar entry in '{label}': {e}"))?;
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("invalid tar entry path in '{label}': {e}"))?
+            .to_string_lossy()
+            .into_owned();
+        if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
+            continue;
+        }
+        validate_archive_entry_path(&raw_path)?;
+        let rel_path = normalize_archive_rel_path(&raw_path);
+        if rel_path.is_empty() || rel_path == "." {
+            continue;
+        }
+        let header_mode = entry.header().mode().ok().map(|m| m & 0o7777);
+        let etype = entry.header().entry_type();
+        if etype.is_dir() {
+            out.push(DecodedArchiveEntry {
+                rel_path,
+                kind: DecodedEntryKind::Dir,
+                unix_mode: header_mode,
+                is_zip: false,
+            });
+        } else if etype.is_symlink() || etype.is_hard_link() {
+            let link_name = entry
+                .link_name()
+                .map_err(|e| format!("invalid tar link target in '{label}': {e}"))?
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            validate_archive_symlink_target(&raw_path, &link_name)?;
+            out.push(DecodedArchiveEntry {
+                rel_path,
+                kind: DecodedEntryKind::Symlink(link_name),
+                unix_mode: header_mode,
+                is_zip: false,
+            });
+        } else if etype.is_file() {
+            let mut buf = Vec::new();
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("failed to read tar entry '{rel_path}': {e}"))?;
+            out.push(DecodedArchiveEntry {
+                rel_path,
+                kind: DecodedEntryKind::File(buf),
+                unix_mode: header_mode,
+                is_zip: false,
+            });
         }
     }
+    Ok(out)
+}
 
-    let verbose_out = Command::new("tar")
-        .arg("-tvf")
-        .arg(archive_path)
-        .output()
-        .map_err(|e| format!("failed to inspect tar metadata: {e}"))?;
-    if verbose_out.status.success() {
-        let vstdout = String::from_utf8_lossy(&verbose_out.stdout);
-        for line in vstdout.lines() {
-            if line.starts_with('l') || line.starts_with('h') {
-                if let Some((left, target)) = line.split_once(" -> ") {
-                    let entry = left.split_whitespace().last().unwrap_or("");
-                    validate_archive_entry_path(entry)?;
-                    validate_archive_symlink_target(entry, target.trim())?;
-                }
+fn decode_zip_bytes(data: &[u8], label: &str) -> Result<Vec<DecodedArchiveEntry>, String> {
+    inspect_zip_bytes_safe(data, label)?;
+    let mut zf = ZipArchive::new(Cursor::new(data))
+        .map_err(|e| format!("failed to open zip archive '{label}': {e}"))?;
+    let mut out = Vec::new();
+    for i in 0..zf.len() {
+        let mut entry = zf
+            .by_index(i)
+            .map_err(|e| format!("corrupt zip entry #{i} in '{label}': {e}"))?;
+        let raw_name = entry.name().to_string();
+        if raw_name.is_empty() || raw_name == "." || raw_name == "./" {
+            continue;
+        }
+        validate_archive_entry_path(&raw_name)?;
+        let rel_path = normalize_archive_rel_path(&raw_name);
+        if rel_path.is_empty() || rel_path == "." {
+            continue;
+        }
+        let raw_unix_mode = entry.unix_mode();
+        let file_type_bits = raw_unix_mode.map(|m| m & 0o170000).unwrap_or(0);
+        let perm_bits = raw_unix_mode.map(|m| m & 0o7777).filter(|&m| m != 0);
+        if entry.is_dir() || raw_name.ends_with('/') {
+            out.push(DecodedArchiveEntry {
+                rel_path,
+                kind: DecodedEntryKind::Dir,
+                unix_mode: perm_bits,
+                is_zip: true,
+            });
+        } else if file_type_bits == 0o120000 {
+            let mut target_bytes = Vec::new();
+            entry
+                .read_to_end(&mut target_bytes)
+                .map_err(|e| format!("failed to read zip symlink '{rel_path}': {e}"))?;
+            let target = String::from_utf8_lossy(&target_bytes).into_owned();
+            validate_archive_symlink_target(&raw_name, &target)?;
+            out.push(DecodedArchiveEntry {
+                rel_path,
+                kind: DecodedEntryKind::Symlink(target),
+                unix_mode: perm_bits,
+                is_zip: true,
+            });
+        } else {
+            let mut buf = Vec::new();
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("failed to read zip entry '{rel_path}': {e}"))?;
+            out.push(DecodedArchiveEntry {
+                rel_path,
+                kind: DecodedEntryKind::File(buf),
+                unix_mode: perm_bits,
+                is_zip: true,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn is_zip_archive(data: &[u8], label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    data.starts_with(b"PK\x03\x04")
+        || data.starts_with(b"PK\x05\x06")
+        || data.starts_with(b"PK\x07\x08")
+        || lower.ends_with(".zip")
+}
+
+/// Pure-Rust decoder supporting `.zip`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`, `.tar.xz`/`.txz`, and `.tar`.
+fn decode_archive_entries(data: &[u8], label: &str) -> Result<Vec<DecodedArchiveEntry>, String> {
+    let lower = label.to_ascii_lowercase();
+    if is_zip_archive(data, label) {
+        return decode_zip_bytes(data, label);
+    }
+
+    let is_gzip =
+        data.starts_with(&[0x1f, 0x8b]) || lower.ends_with(".tar.gz") || lower.ends_with(".tgz");
+    if is_gzip {
+        let mut decoder = GzDecoder::new(Cursor::new(data));
+        let mut tar_bytes = Vec::new();
+        decoder
+            .read_to_end(&mut tar_bytes)
+            .map_err(|e| format!("failed to decompress gzip archive '{label}': {e}"))?;
+        return decode_tar_bytes(&tar_bytes, label);
+    }
+
+    let is_bzip2 = data.starts_with(b"BZh")
+        || lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+        || lower.ends_with(".tbz");
+    if is_bzip2 {
+        let mut decoder = Bzip2Decoder::new(Cursor::new(data));
+        let mut tar_bytes = Vec::new();
+        decoder
+            .read_to_end(&mut tar_bytes)
+            .map_err(|e| format!("failed to decompress bzip2 archive '{label}': {e}"))?;
+        return decode_tar_bytes(&tar_bytes, label);
+    }
+
+    let is_xz = data.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".txz");
+    if is_xz {
+        let mut reader = BufReader::new(Cursor::new(data));
+        let mut tar_bytes = Vec::new();
+        lzma_rs::xz_decompress(&mut reader, &mut tar_bytes)
+            .map_err(|e| format!("failed to decompress xz archive '{label}': {e}"))?;
+        return decode_tar_bytes(&tar_bytes, label);
+    }
+
+    decode_tar_bytes(data, label)
+}
+
+fn archive_entry_matches_patterns(rel_path: &str, patterns: &[String]) -> bool {
+    for raw_pat in patterns {
+        let pat = normalize_archive_rel_path(raw_pat);
+        if pat.is_empty() {
+            continue;
+        }
+        if rel_path == pat || rel_path.starts_with(&format!("{pat}/")) {
+            return true;
+        }
+        if let Ok(re) = compile_find_pattern(&pat, false) {
+            if re.is_match(rel_path) {
+                return true;
+            }
+            if !pat.contains('/') && rel_path.split('/').any(|seg| re.is_match(seg)) {
+                return true;
             }
         }
     }
-    Ok(())
+    false
 }
 
 fn mod_unarchive(
@@ -4128,6 +4296,12 @@ fn mod_unarchive(
     let remote_src = get_bool_arg(args, "remote_src", false);
     let list_files = get_bool_arg(args, "list_files", false);
     let creates = get_str_arg(args, &["creates"]);
+    let excludes = extract_find_str_list(args.get("exclude"), false);
+    let includes = extract_find_str_list(args.get("include"), false);
+    let explicit_mode = match args.get("mode") {
+        Some(v) if !v.is_null() => Some(parse_mode(v)?),
+        _ => None,
+    };
 
     if let Some(c) = creates {
         if target_path_exists(&c, ctx)? {
@@ -4137,10 +4311,8 @@ fn mod_unarchive(
         }
     }
 
-    let is_zip_name = raw_src.to_ascii_lowercase().ends_with(".zip");
-
-    // Remote SSH unarchive support
-    if let Some(transport) = ctx.transport {
+    // Load archive bytes (pure Rust supports .tar, .tar.gz, .tar.bz2, .tar.xz, .zip for both local & SSH).
+    let archive_bytes: Vec<u8> = if let Some(transport) = ctx.transport {
         let dest_st =
             transport.stat_path(Path::new(&raw_dest), false, ctx.use_become, ctx.become_user)?;
         if !dest_st.isdir {
@@ -4148,31 +4320,15 @@ fn mod_unarchive(
                 "dest '{raw_dest}' does not exist or is not a directory"
             )));
         }
-        let remote_archive = if remote_src {
-            let p = PathBuf::from(&raw_src);
-            // Inspect remote archive entries before extraction to prevent zip-slip on remote target.
-            let esc_src = shell_escape(&raw_src);
-            let inspect_cmd = if is_zip_name {
-                format!("unzip -Z1 -- {esc_src} 2>/dev/null || python3 -c \"import sys,zipfile; print('\\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))\" {esc_src}")
-            } else {
-                format!("tar -tf {esc_src}")
-            };
-            let insp =
-                transport.exec_command(&inspect_cmd, None, ctx.use_become, ctx.become_user)?;
-            if insp.rc != 0 {
-                return Ok(ModuleOutput::failed(format!(
-                    "failed to inspect remote archive '{raw_src}': {}",
-                    insp.stderr.trim()
-                )));
-            }
-            for entry in insp.stdout.lines() {
-                if !entry.is_empty() {
-                    if let Err(reason) = validate_archive_entry_path(entry) {
-                        return Ok(ModuleOutput::failed(reason));
-                    }
+        if remote_src {
+            match transport.read_file(Path::new(&raw_src), ctx.use_become, ctx.become_user)? {
+                Some(b) => b,
+                None => {
+                    return Ok(ModuleOutput::failed(format!(
+                        "archive '{raw_src}' not found"
+                    )));
                 }
             }
-            p
         } else {
             let local_src = resolve_controller_archive(&raw_src, ctx)?;
             if !local_src.is_file() {
@@ -4180,124 +4336,313 @@ fn mod_unarchive(
                     "archive '{raw_src}' not found"
                 )));
             }
-            let guard_res = if is_zip_name {
-                inspect_zip_archive_safe(&local_src)
-            } else {
-                inspect_tar_archive_safe(&local_src)
-            };
-            if let Err(reason) = guard_res {
-                return Ok(ModuleOutput::failed(reason));
-            }
-            let bytes = fs::read(&local_src)
-                .map_err(|e| AnsibleError::io(local_src.display().to_string(), e))?;
-            let seq = TEMPFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let ext = if is_zip_name { "zip" } else { "tar.gz" };
-            let remote_tmp = PathBuf::from(format!("/tmp/ansible_rs_unarchive_{seq}.{ext}"));
-            transport.write_file(&remote_tmp, &bytes, None, ctx.use_become, ctx.become_user)?;
-            remote_tmp
-        };
-        let mut out = ModuleOutput::ok();
-        out.changed = true;
-        out.data
-            .insert("dest".to_string(), Value::String(raw_dest.clone()));
-        out.data
-            .insert("src".to_string(), Value::String(raw_src.clone()));
-        if !ctx.check_mode {
-            let esc_src = shell_escape(&remote_archive.display().to_string());
-            let esc_dest = shell_escape(&raw_dest);
-            let cmd = if is_zip_name {
-                format!("unzip -o -q -d {esc_dest} -- {esc_src}")
-            } else {
-                format!("tar -C {esc_dest} -xf {esc_src}")
-            };
-            let res = transport.exec_command(&cmd, None, ctx.use_become, ctx.become_user)?;
-            if !remote_src {
-                let _ = transport.remove_path(&remote_archive, ctx.use_become, ctx.become_user);
-            }
-            if res.rc != 0 {
-                return Ok(ModuleOutput::failed(format!(
-                    "remote unarchive failed (rc={}): {}",
-                    res.rc,
-                    res.stderr.trim()
-                )));
-            }
-        } else if !remote_src {
-            let _ = transport.remove_path(&remote_archive, ctx.use_become, ctx.become_user);
+            fs::read(&local_src)
+                .map_err(|e| AnsibleError::io(local_src.display().to_string(), e))?
         }
-        return Ok(out);
-    }
-
-    let dest_dir = resolve_target_path(&raw_dest, ctx.target_root, ctx.base_dir)?;
-    if !dest_dir.is_dir() {
-        return Ok(ModuleOutput::failed(format!(
-            "dest '{raw_dest}' does not exist or is not a directory"
-        )));
-    }
-
-    let archive_path = if remote_src {
-        resolve_target_path(&raw_src, ctx.target_root, ctx.base_dir)?
     } else {
-        resolve_controller_archive(&raw_src, ctx)?
-    };
-    if !archive_path.is_file() {
-        return Ok(ModuleOutput::failed(format!(
-            "archive '{raw_src}' not found"
-        )));
-    }
-
-    let is_zip = is_zip_name
-        || archive_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-
-    // Mandatory pre-extraction zip-slip / path-traversal validation!
-    let guard_res = if is_zip {
-        inspect_zip_archive_safe(&archive_path)
-    } else {
-        inspect_tar_archive_safe(&archive_path)
-    };
-    if let Err(reason) = guard_res {
-        return Ok(ModuleOutput::failed(reason));
-    }
-
-    let stage = EphemeralDir::create("ansible-rs-unarchive")?;
-
-    let extract_out = if is_zip {
-        Command::new("unzip")
-            .args(["-o", "-q"])
-            .arg(&archive_path)
-            .arg("-d")
-            .arg(&stage.path)
-            .output()
-            .map_err(|e| AnsibleError::module("unarchive", format!("failed to run unzip: {e}")))?
-    } else {
-        Command::new("tar")
-            .arg("-xf")
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(&stage.path)
-            .output()
-            .map_err(|e| AnsibleError::module("unarchive", format!("failed to run tar: {e}")))?
+        let dest_dir = resolve_target_path(&raw_dest, ctx.target_root, ctx.base_dir)?;
+        if !dest_dir.is_dir() {
+            return Ok(ModuleOutput::failed(format!(
+                "dest '{raw_dest}' does not exist or is not a directory"
+            )));
+        }
+        let archive_path = if remote_src {
+            resolve_target_path(&raw_src, ctx.target_root, ctx.base_dir)?
+        } else {
+            resolve_controller_archive(&raw_src, ctx)?
+        };
+        if !archive_path.is_file() {
+            return Ok(ModuleOutput::failed(format!(
+                "archive '{raw_src}' not found"
+            )));
+        }
+        fs::read(&archive_path)
+            .map_err(|e| AnsibleError::io(archive_path.display().to_string(), e))?
     };
 
-    if !extract_out.status.success() {
-        return Ok(ModuleOutput::failed(format!(
-            "failed to extract archive '{raw_src}': {}",
-            String::from_utf8_lossy(&extract_out.stderr).trim()
-        )));
+    // Upstream `ansible.builtin.unarchive` only supports check_mode for `.zip` archives;
+    // tar-based archives skip in check_mode with the gtar message.
+    if ctx.check_mode && !is_zip_archive(&archive_bytes, &raw_src) {
+        return Ok(ModuleOutput::skipped(
+            "remote module (ansible.builtin.unarchive) does not support check mode when using gtar",
+        ));
     }
+
+    let mut entries = match decode_archive_entries(&archive_bytes, &raw_src) {
+        Ok(e) => e,
+        Err(reason) => return Ok(ModuleOutput::failed(reason)),
+    };
+
+    // Apply `exclude` / `include` filters deterministically.
+    entries.retain(|e| {
+        if !excludes.is_empty() && archive_entry_matches_patterns(&e.rel_path, &excludes) {
+            return false;
+        }
+        if !includes.is_empty() && !archive_entry_matches_patterns(&e.rel_path, &includes) {
+            return false;
+        }
+        true
+    });
+    entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let mut listed: Vec<String> = Vec::new();
     let mut changed = false;
-    sync_staged_tree(
-        &stage.path,
-        &stage.path,
-        &dest_dir,
-        ctx.check_mode,
-        &mut listed,
-        &mut changed,
-    )?;
+
+    if let Some(transport) = ctx.transport {
+        let dest_base = PathBuf::from(&raw_dest);
+        for entry in &entries {
+            let target = dest_base.join(&entry.rel_path);
+            match &entry.kind {
+                DecodedEntryKind::Dir => {
+                    listed.push(format!("{}/", entry.rel_path));
+                    let desired_dir_mode = explicit_mode.or_else(|| {
+                        if entry.is_zip {
+                            entry.unix_mode
+                        } else {
+                            entry
+                                .unix_mode
+                                .filter(|&m| m != 0)
+                                .map(|m| (m & 0o7777) & !0o022)
+                        }
+                    });
+                    let st =
+                        transport.stat_path(&target, false, ctx.use_become, ctx.become_user)?;
+                    if !st.isdir {
+                        changed = true;
+                        if !ctx.check_mode {
+                            transport.mkdir_all(
+                                &target,
+                                desired_dir_mode,
+                                ctx.use_become,
+                                ctx.become_user,
+                            )?;
+                        }
+                    } else if let Some(m) = explicit_mode {
+                        let desired_oct = format!("{:04o}", m & 0o7777);
+                        if st.mode.as_deref() != Some(desired_oct.as_str()) {
+                            changed = true;
+                            if !ctx.check_mode {
+                                transport.set_mode(&target, m, ctx.use_become, ctx.become_user)?;
+                            }
+                        }
+                    }
+                }
+                DecodedEntryKind::Symlink(link_target) => {
+                    listed.push(entry.rel_path.clone());
+                    let st =
+                        transport.stat_path(&target, false, ctx.use_become, ctx.become_user)?;
+                    if !st.islnk || st.link_target.as_deref() != Some(link_target.as_str()) {
+                        changed = true;
+                        if !ctx.check_mode {
+                            transport.symlink(
+                                Path::new(link_target),
+                                &target,
+                                ctx.use_become,
+                                ctx.become_user,
+                            )?;
+                        }
+                    }
+                }
+                DecodedEntryKind::File(bytes) => {
+                    listed.push(entry.rel_path.clone());
+                    let want_sum = sha256_hex(bytes);
+                    let st = transport.stat_path(&target, true, ctx.use_become, ctx.become_user)?;
+                    let desired_file_mode = if let Some(m) = explicit_mode {
+                        Some(m & 0o7777)
+                    } else if entry.is_zip {
+                        entry.unix_mode
+                    } else {
+                        entry
+                            .unix_mode
+                            .filter(|&m| m != 0)
+                            .map(|m| (m & 0o7777) & !0o022)
+                    };
+                    if let Some(parent) = target.parent() {
+                        if parent != dest_base.as_path() && parent.starts_with(&dest_base) {
+                            if let Some(m) = explicit_mode {
+                                let pst = transport.stat_path(
+                                    parent,
+                                    false,
+                                    ctx.use_become,
+                                    ctx.become_user,
+                                )?;
+                                if !pst.isdir {
+                                    changed = true;
+                                    if !ctx.check_mode {
+                                        transport.mkdir_all(
+                                            parent,
+                                            Some(m),
+                                            ctx.use_become,
+                                            ctx.become_user,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let content_differs =
+                        !st.isreg || st.checksum.as_deref() != Some(want_sum.as_str());
+                    let mode_differs = desired_file_mode.is_some_and(|m| {
+                        let oct = format!("{:04o}", m & 0o7777);
+                        st.mode.as_deref() != Some(oct.as_str())
+                    });
+                    if content_differs || mode_differs {
+                        changed = true;
+                        if !ctx.check_mode {
+                            if content_differs {
+                                transport.write_file(
+                                    &target,
+                                    bytes,
+                                    desired_file_mode,
+                                    ctx.use_become,
+                                    ctx.become_user,
+                                )?;
+                            } else if let Some(m) = desired_file_mode {
+                                transport.set_mode(&target, m, ctx.use_become, ctx.become_user)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let dest_dir = resolve_target_path(&raw_dest, ctx.target_root, ctx.base_dir)?;
+        for entry in &entries {
+            let target = dest_dir.join(&entry.rel_path);
+            match &entry.kind {
+                DecodedEntryKind::Dir => {
+                    listed.push(format!("{}/", entry.rel_path));
+                    let desired_dir_mode = explicit_mode.or_else(|| {
+                        if entry.is_zip {
+                            entry.unix_mode
+                        } else {
+                            entry.unix_mode.filter(|&m| m != 0).map(|m| m & 0o7777)
+                        }
+                    });
+                    if !target.is_dir() {
+                        changed = true;
+                        if !ctx.check_mode {
+                            fs::create_dir_all(&target)
+                                .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
+                            if let Some(m) = desired_dir_mode {
+                                #[cfg(unix)]
+                                {
+                                    fs::set_permissions(&target, fs::Permissions::from_mode(m))
+                                        .map_err(|e| {
+                                            AnsibleError::io(target.display().to_string(), e)
+                                        })?;
+                                }
+                            }
+                        }
+                    } else if let Some(m) = explicit_mode {
+                        #[cfg(unix)]
+                        {
+                            let cur_mode = fs::metadata(&target)
+                                .map(|md| md.permissions().mode() & 0o7777)
+                                .unwrap_or(0);
+                            if cur_mode != (m & 0o7777) {
+                                changed = true;
+                                if !ctx.check_mode {
+                                    fs::set_permissions(&target, fs::Permissions::from_mode(m))
+                                        .map_err(|e| {
+                                            AnsibleError::io(target.display().to_string(), e)
+                                        })?;
+                                }
+                            }
+                        }
+                    }
+                }
+                DecodedEntryKind::Symlink(link_target) => {
+                    listed.push(entry.rel_path.clone());
+                    let existing_target = fs::read_link(&target).ok();
+                    let want_path = PathBuf::from(link_target);
+                    if existing_target.as_ref() != Some(&want_path) {
+                        changed = true;
+                        if !ctx.check_mode {
+                            if target.exists() || fs::symlink_metadata(&target).is_ok() {
+                                let _ = fs::remove_file(&target);
+                            }
+                            if let Some(parent) = target.parent() {
+                                if !parent.exists() {
+                                    fs::create_dir_all(parent).map_err(|e| {
+                                        AnsibleError::io(parent.display().to_string(), e)
+                                    })?;
+                                }
+                            }
+                            create_symlink(&want_path, &target)?;
+                        }
+                    }
+                }
+                DecodedEntryKind::File(bytes) => {
+                    listed.push(entry.rel_path.clone());
+                    let existing_bytes = fs::read(&target).ok();
+                    let desired_file_mode = if let Some(m) = explicit_mode {
+                        Some(m & 0o7777)
+                    } else if entry.is_zip {
+                        entry.unix_mode
+                    } else {
+                        entry.unix_mode.filter(|&m| m != 0).map(|m| m & 0o7777)
+                    };
+                    let content_differs = existing_bytes.as_deref() != Some(bytes.as_slice());
+                    #[cfg(unix)]
+                    let mode_differs = if !content_differs {
+                        desired_file_mode.is_some_and(|m| {
+                            let cur = fs::metadata(&target)
+                                .map(|md| md.permissions().mode() & 0o7777)
+                                .unwrap_or(0);
+                            cur != (m & 0o7777)
+                        })
+                    } else {
+                        false
+                    };
+                    #[cfg(not(unix))]
+                    let mode_differs = false;
+
+                    if content_differs || mode_differs {
+                        changed = true;
+                        if !ctx.check_mode {
+                            if content_differs {
+                                if let Some(parent) = target.parent() {
+                                    if !parent.exists() {
+                                        fs::create_dir_all(parent).map_err(|e| {
+                                            AnsibleError::io(parent.display().to_string(), e)
+                                        })?;
+                                    }
+                                    #[cfg(unix)]
+                                    if let Some(m) = explicit_mode {
+                                        let mut cur = parent;
+                                        while cur != dest_dir.as_path()
+                                            && cur.starts_with(&dest_dir)
+                                        {
+                                            fs::set_permissions(cur, fs::Permissions::from_mode(m))
+                                                .map_err(|e| {
+                                                    AnsibleError::io(cur.display().to_string(), e)
+                                                })?;
+                                            let Some(next) = cur.parent() else {
+                                                break;
+                                            };
+                                            cur = next;
+                                        }
+                                    }
+                                }
+                                fs::write(&target, bytes).map_err(|e| {
+                                    AnsibleError::io(target.display().to_string(), e)
+                                })?;
+                            }
+                            #[cfg(unix)]
+                            if let Some(m) = desired_file_mode {
+                                fs::set_permissions(&target, fs::Permissions::from_mode(m))
+                                    .map_err(|e| {
+                                        AnsibleError::io(target.display().to_string(), e)
+                                    })?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     listed.sort();
 
     let mut out = ModuleOutput::ok();
@@ -4343,96 +4688,6 @@ fn resolve_controller_archive(src: &str, ctx: &ModuleContext<'_>) -> Result<Path
         }
     }
     Ok(p.to_path_buf())
-}
-
-fn sync_staged_tree(
-    stage_root: &Path,
-    cur_dir: &Path,
-    dest_root: &Path,
-    check_mode: bool,
-    listed: &mut Vec<String>,
-    changed: &mut bool,
-) -> Result<(), AnsibleError> {
-    let entries =
-        fs::read_dir(cur_dir).map_err(|e| AnsibleError::io(cur_dir.display().to_string(), e))?;
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for e in entries.flatten() {
-        paths.push(e.path());
-    }
-    paths.sort();
-
-    for p in paths {
-        let Ok(rel) = p.strip_prefix(stage_root) else {
-            continue;
-        };
-        let rel_str = rel.display().to_string();
-        if let Err(reason) = validate_archive_entry_path(&rel_str) {
-            return Err(AnsibleError::module("unarchive", reason));
-        }
-        let target = dest_root.join(rel);
-        let meta =
-            fs::symlink_metadata(&p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
-        if meta.file_type().is_symlink() {
-            let link_target =
-                fs::read_link(&p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
-            if let Err(reason) =
-                validate_archive_symlink_target(&rel_str, &link_target.display().to_string())
-            {
-                return Err(AnsibleError::module("unarchive", reason));
-            }
-            listed.push(rel_str);
-            let existing_target = fs::read_link(&target).ok();
-            if existing_target.as_ref() != Some(&link_target) {
-                *changed = true;
-                if !check_mode {
-                    if target.exists() || fs::symlink_metadata(&target).is_ok() {
-                        let _ = fs::remove_file(&target);
-                    }
-                    if let Some(parent) = target.parent() {
-                        if !parent.exists() {
-                            fs::create_dir_all(parent)
-                                .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
-                        }
-                    }
-                    create_symlink(&link_target, &target)?;
-                }
-            }
-        } else if meta.file_type().is_dir() {
-            listed.push(format!("{rel_str}/"));
-            if !target.is_dir() {
-                *changed = true;
-                if !check_mode {
-                    fs::create_dir_all(&target)
-                        .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
-                }
-            }
-            sync_staged_tree(stage_root, &p, dest_root, check_mode, listed, changed)?;
-        } else if meta.file_type().is_file() {
-            listed.push(rel_str);
-            let src_bytes =
-                fs::read(&p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
-            let existing_bytes = fs::read(&target).ok();
-            if existing_bytes.as_deref() != Some(src_bytes.as_slice()) {
-                *changed = true;
-                if !check_mode {
-                    if let Some(parent) = target.parent() {
-                        if !parent.exists() {
-                            fs::create_dir_all(parent)
-                                .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
-                        }
-                    }
-                    fs::write(&target, &src_bytes)
-                        .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
-                    #[cfg(unix)]
-                    {
-                        let mode = meta.permissions().mode() & 0o7777;
-                        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 // ---------- Module: get_url ----------
@@ -4884,10 +5139,27 @@ fn remove_target_file(raw_path: &str, ctx: &ModuleContext<'_>) -> Result<(), Ans
     Ok(())
 }
 
+fn current_local_username() -> Option<String> {
+    if let Ok(out) = Command::new("id").arg("-un").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    std::env::var("USER").ok().filter(|s| !s.is_empty())
+}
+
 fn read_user_crontab(user: Option<&str>, ctx: &ModuleContext<'_>) -> Result<String, AnsibleError> {
     if let Some(transport) = ctx.transport {
         let cmd = match user.filter(|u| !u.is_empty()) {
-            Some(u) => format!("crontab -u {} -l", shell_escape(u)),
+            Some(u) => {
+                let esc = shell_escape(u);
+                format!(
+                    "if [ \"$(id -un 2>/dev/null)\" = {esc} ]; then crontab -l; else crontab -u {esc} -l; fi"
+                )
+            }
             None => "crontab -l".to_string(),
         };
         let res = transport.exec_command(&cmd, None, ctx.use_become, ctx.become_user)?;
@@ -4897,6 +5169,7 @@ fn read_user_crontab(user: Option<&str>, ctx: &ModuleContext<'_>) -> Result<Stri
             Ok(String::new())
         }
     } else {
+        let cur_user = current_local_username();
         let mut c = if ctx.use_become {
             let mut cmd = Command::new("sudo");
             cmd.arg("-n");
@@ -4909,7 +5182,9 @@ fn read_user_crontab(user: Option<&str>, ctx: &ModuleContext<'_>) -> Result<Stri
             Command::new("crontab")
         };
         if let Some(u) = user.filter(|u| !u.is_empty()) {
-            c.arg("-u").arg(u);
+            if ctx.use_become || cur_user.as_deref() != Some(u) {
+                c.arg("-u").arg(u);
+            }
         }
         c.arg("-l");
         let out = c
@@ -4931,10 +5206,15 @@ fn write_user_crontab(
     if let Some(transport) = ctx.transport {
         let b64 = BASE64_STD.encode(content.as_bytes());
         let target_cmd = match user.filter(|u| !u.is_empty()) {
-            Some(u) => format!("crontab -u {} -", shell_escape(u)),
+            Some(u) => {
+                let esc = shell_escape(u);
+                format!(
+                    "if [ \"$(id -un 2>/dev/null)\" = {esc} ]; then crontab -; else crontab -u {esc} -; fi"
+                )
+            }
             None => "crontab -".to_string(),
         };
-        let cmd = format!("printf '%s' '{}' | base64 -d | {target_cmd}", b64);
+        let cmd = format!("printf '%s' '{}' | base64 -d | ({target_cmd})", b64);
         let res = transport.exec_command(&cmd, None, ctx.use_become, ctx.become_user)?;
         if res.rc != 0 {
             return Err(AnsibleError::module(
@@ -4948,6 +5228,7 @@ fn write_user_crontab(
         }
         Ok(())
     } else {
+        let cur_user = current_local_username();
         let mut c = if ctx.use_become {
             let mut cmd = Command::new("sudo");
             cmd.arg("-n");
@@ -4960,7 +5241,9 @@ fn write_user_crontab(
             Command::new("crontab")
         };
         if let Some(u) = user.filter(|u| !u.is_empty()) {
-            c.arg("-u").arg(u);
+            if ctx.use_become || cur_user.as_deref() != Some(u) {
+                c.arg("-u").arg(u);
+            }
         }
         c.arg("-")
             .stdin(Stdio::piped())
@@ -4990,6 +5273,28 @@ fn write_user_crontab(
     }
 }
 
+fn cron_collect_jobnames(lines: &[String]) -> Vec<Value> {
+    lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("#Ansible: "))
+        .map(|n| Value::String(n.to_string()))
+        .collect()
+}
+
+fn cron_collect_envnames(lines: &[String]) -> Vec<Value> {
+    lines
+        .iter()
+        .filter_map(|l| {
+            let (k, _) = l.split_once('=')?;
+            if !k.is_empty() && !k.starts_with('#') && !k.chars().any(char::is_whitespace) {
+                Some(Value::String(k.to_string()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn mod_cron(
     args: &Map<String, Value>,
     ctx: &ModuleContext<'_>,
@@ -5001,18 +5306,26 @@ fn mod_cron(
         )));
     }
     let name = get_str_arg(args, &["name"]);
-    let job = get_str_arg(args, &["job"]);
+    let job = get_str_arg(args, &["job", "value"]);
     let env_mode = get_bool_arg(args, "env", false);
     let disabled = get_bool_arg(args, "disabled", false);
     let backup = get_bool_arg(args, "backup", false);
     let cron_file_arg = get_str_arg(args, &["cron_file"]);
     let user_arg = get_str_arg(args, &["user"]);
+    let insertafter = get_str_arg(args, &["insertafter"]);
+    let insertbefore = get_str_arg(args, &["insertbefore"]);
+
+    if insertafter.is_some() && insertbefore.is_some() {
+        return Ok(ModuleOutput::failed(
+            "cron: parameters are mutually exclusive: insertafter|insertbefore",
+        ));
+    }
 
     let minute = get_str_arg(args, &["minute"]).unwrap_or_else(|| "*".to_string());
     let hour = get_str_arg(args, &["hour"]).unwrap_or_else(|| "*".to_string());
-    let day = get_str_arg(args, &["day"]).unwrap_or_else(|| "*".to_string());
+    let day = get_str_arg(args, &["day", "dom"]).unwrap_or_else(|| "*".to_string());
     let month = get_str_arg(args, &["month"]).unwrap_or_else(|| "*".to_string());
-    let weekday = get_str_arg(args, &["weekday"]).unwrap_or_else(|| "*".to_string());
+    let weekday = get_str_arg(args, &["weekday", "dow"]).unwrap_or_else(|| "*".to_string());
     let special_time = get_str_arg(args, &["special_time"]);
 
     if let Some(st) = &special_time {
@@ -5024,11 +5337,22 @@ fn mod_cron(
                 "cron: invalid special_time '{st}'"
             )));
         }
+        if minute != "*" || hour != "*" || day != "*" || month != "*" || weekday != "*" {
+            return Ok(ModuleOutput::failed(
+                "You cannot combine special_time with any of the time or day/date parameters.",
+            ));
+        }
     }
 
-    let cron_file_path: Option<String> = cron_file_arg.map(|cf| {
+    if cron_file_arg.as_deref() == Some("/etc/crontab") {
+        return Ok(ModuleOutput::failed(
+            "Will not manage /etc/crontab via cron_file, see documentation.",
+        ));
+    }
+
+    let cron_file_path: Option<String> = cron_file_arg.as_ref().map(|cf| {
         if cf.starts_with('/') {
-            cf
+            cf.clone()
         } else {
             format!("/etc/cron.d/{cf}")
         }
@@ -5058,10 +5382,22 @@ fn mod_cron(
         return Ok(ModuleOutput::failed("cron: 'name' is required"));
     };
 
-    if state == "present" && job.is_none() {
-        return Ok(ModuleOutput::failed(
-            "cron: 'job' is required when state=present",
-        ));
+    if state == "present" {
+        if cron_file_path.is_some() && user_arg.as_deref().is_none_or(str::is_empty) {
+            return Ok(ModuleOutput::failed(
+                "To use cron_file=... parameter you must specify user=... as well",
+            ));
+        }
+        if job.is_none() {
+            return Ok(ModuleOutput::failed(
+                "You must specify 'job' to install a new cron job or variable",
+            ));
+        }
+        if (insertafter.is_some() || insertbefore.is_some()) && !env_mode {
+            return Ok(ModuleOutput::failed(
+                "Insertafter and insertbefore parameters are valid only with env=yes",
+            ));
+        }
     }
 
     // Read existing crontab / cron_file text.
@@ -5075,30 +5411,54 @@ fn mod_cron(
     };
 
     let mut lines: Vec<String> = before_text.lines().map(String::from).collect();
+    let mut removed_empty_cron_file = false;
 
     if env_mode {
-        // Manage environment variable assignment `NAME=VALUE`
+        if entry_name.contains(' ') {
+            return Ok(ModuleOutput::failed(
+                "Invalid name for environment variable",
+            ));
+        }
+        // Manage environment variable assignment `NAME="VALUE"` (matching upstream ansible.builtin.cron).
         let prefix = format!("{entry_name}=");
-        let existing_idx = lines.iter().position(|l| {
-            l.starts_with(&prefix) || l.strip_prefix('#').is_some_and(|r| r.starts_with(&prefix))
-        });
+        let existing_idx = lines.iter().position(|l| l.starts_with(&prefix));
         if state == "present" {
             let val = job.unwrap_or_default();
-            let desired_line = if disabled {
-                format!("#{entry_name}={val}")
-            } else {
-                format!("{entry_name}={val}")
-            };
+            let desired_line = format!("{entry_name}=\"{val}\"");
             match existing_idx {
                 Some(idx) => {
                     if let Some(slot) = lines.get_mut(idx) {
                         *slot = desired_line;
                     }
                 }
-                None => lines.insert(0, desired_line),
+                None => {
+                    if let Some(ref after_name) = insertafter {
+                        let target_prefix = format!("{after_name}=");
+                        if let Some(pos) = lines.iter().position(|l| l.starts_with(&target_prefix))
+                        {
+                            lines.insert(pos + 1, desired_line);
+                        } else {
+                            return Ok(ModuleOutput::failed(format!(
+                                "Variable named '{after_name}' not found."
+                            )));
+                        }
+                    } else if let Some(ref before_name) = insertbefore {
+                        let target_prefix = format!("{before_name}=");
+                        if let Some(pos) = lines.iter().position(|l| l.starts_with(&target_prefix))
+                        {
+                            lines.insert(pos, desired_line);
+                        } else {
+                            return Ok(ModuleOutput::failed(format!(
+                                "Variable named '{before_name}' not found."
+                            )));
+                        }
+                    } else {
+                        lines.insert(0, desired_line);
+                    }
+                }
             }
-        } else if let Some(idx) = existing_idx {
-            lines.remove(idx);
+        } else if existing_idx.is_some() {
+            lines.retain(|l| !l.starts_with(&prefix));
         }
     } else {
         // Manage `#Ansible: <name>` block + job line.
@@ -5107,6 +5467,7 @@ fn mod_cron(
 
         if state == "present" {
             let job_cmd = job.unwrap_or_default();
+            let job_clean = job_cmd.trim_matches(|c| c == '\r' || c == '\n');
             let schedule = match &special_time {
                 Some(st) => format!("@{st}"),
                 None => format!("{minute} {hour} {day} {month} {weekday}"),
@@ -5118,7 +5479,7 @@ fn mod_cron(
                 String::new()
             };
             let prefix = if disabled { "#" } else { "" };
-            let desired_job_line = format!("{prefix}{schedule}{user_part} {job_cmd}");
+            let desired_job_line = format!("{prefix}{schedule}{user_part} {job_clean}");
 
             match existing_idx {
                 Some(idx) => {
@@ -5134,8 +5495,22 @@ fn mod_cron(
                     }
                 }
                 None => {
-                    lines.push(marker);
-                    lines.push(desired_job_line);
+                    // Upstream adoption: if an identical unmanaged job line exists, insert `#Ansible: <name>` above it.
+                    if let Some(raw_idx) = lines.iter().position(|l| l == &desired_job_line) {
+                        let has_prev_ansible = raw_idx > 0
+                            && lines
+                                .get(raw_idx - 1)
+                                .is_some_and(|prev| prev.starts_with("#Ansible:"));
+                        if !has_prev_ansible {
+                            lines.insert(raw_idx, marker);
+                        } else {
+                            lines.push(marker);
+                            lines.push(desired_job_line);
+                        }
+                    } else {
+                        lines.push(marker);
+                        lines.push(desired_job_line);
+                    }
                 }
             }
         } else if let Some(idx) = existing_idx {
@@ -5146,6 +5521,9 @@ fn mod_cron(
                     .is_some_and(|l| !l.trim_start().starts_with("#Ansible:"))
             {
                 lines.remove(idx);
+            }
+            if cron_file_path.is_some() && lines.iter().all(|l| l.trim().is_empty()) {
+                removed_empty_cron_file = true;
             }
         }
     }
@@ -5161,9 +5539,17 @@ fn mod_cron(
     let mut out = ModuleOutput::ok();
     out.data
         .insert("name".to_string(), Value::String(entry_name));
-    if let Some(cf_path) = &cron_file_path {
+    out.data.insert(
+        "jobs".to_string(),
+        Value::Array(cron_collect_jobnames(&lines)),
+    );
+    out.data.insert(
+        "envs".to_string(),
+        Value::Array(cron_collect_envnames(&lines)),
+    );
+    if let Some(cf_arg) = &cron_file_arg {
         out.data
-            .insert("cron_file".to_string(), Value::String(cf_path.clone()));
+            .insert("cron_file".to_string(), Value::String(cf_arg.clone()));
     }
 
     if after_text != before_text {
@@ -5181,14 +5567,16 @@ fn mod_cron(
             if let Some(cf_path) = &cron_file_path {
                 if backup && !before_text.is_empty() {
                     let backup_path = format_backup_path(cf_path);
-                    write_target_bytes(&backup_path, before_text.as_bytes(), None, ctx)?;
+                    write_target_bytes(&backup_path, before_text.as_bytes(), Some(0o644), ctx)?;
                     out.data
                         .insert("backup_file".to_string(), Value::String(backup_path));
                 }
-                if after_text.trim().is_empty() && state == "absent" {
+                if removed_empty_cron_file {
                     remove_target_file(cf_path, ctx)?;
                 } else {
-                    write_target_bytes(cf_path, after_text.as_bytes(), None, ctx)?;
+                    let file_existed = target_path_exists(cf_path, ctx)?;
+                    let write_mode = if file_existed { None } else { Some(0o644) };
+                    write_target_bytes(cf_path, after_text.as_bytes(), write_mode, ctx)?;
                 }
             } else {
                 write_user_crontab(user_arg.as_deref(), &after_text, ctx)?;
@@ -9295,5 +9683,1094 @@ fn mod_systemd_service(
         }
     }
 
+    Ok(out)
+}
+
+// ---------- Module: ansible.posix.synchronize (Pure-Rust Directory Mirror) ----------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncEntryKind {
+    Dir,
+    File { sha256: String },
+    Symlink { target: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncTreeEntry {
+    kind: SyncEntryKind,
+    mode: u32,
+}
+
+#[derive(Debug, Clone)]
+struct SyncTreeSnapshot {
+    exists: bool,
+    isdir: bool,
+    isreg: bool,
+    islnk: bool,
+    mode: u32,
+    sha256: Option<String>,
+    link_target: Option<String>,
+    entries: BTreeMap<String, SyncTreeEntry>,
+}
+
+fn extract_sync_excludes(args: &Map<String, Value>) -> Vec<String> {
+    let mut excludes = Vec::new();
+    let opts = extract_find_str_list(args.get("rsync_opts"), false);
+    let mut i = 0;
+    while i < opts.len() {
+        let Some(opt) = opts.get(i) else {
+            break;
+        };
+        if let Some(pat) = opt.strip_prefix("--exclude=") {
+            let clean = pat.trim_matches('\'').trim_matches('"');
+            if !clean.is_empty() {
+                excludes.push(clean.to_string());
+            }
+        } else if opt == "--exclude" {
+            if let Some(next) = opts.get(i + 1) {
+                let clean = next.trim_matches('\'').trim_matches('"');
+                if !clean.is_empty() {
+                    excludes.push(clean.to_string());
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    excludes
+}
+
+fn resolve_sync_controller_path(raw: &str, ctx: &ModuleContext<'_>) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    if let Some(role) = ctx.role_name {
+        for rdir in ctx.roles_paths {
+            let rp = rdir.join(role).join("files").join(p);
+            if rp.exists() {
+                return rp;
+            }
+        }
+    }
+    if let Some(base) = ctx.base_dir {
+        if let Some(role) = ctx.role_name {
+            let rp = base.join("roles").join(role).join("files").join(p);
+            if rp.exists() {
+                return rp;
+            }
+        }
+        let direct = base.join(p);
+        if direct.exists() {
+            return direct;
+        }
+        let in_files = base.join("files").join(p);
+        if in_files.exists() {
+            return in_files;
+        }
+        return direct;
+    }
+    p.to_path_buf()
+}
+
+fn collect_local_sync_tree(
+    root: &Path,
+    recursive: bool,
+    links: bool,
+    copy_links: bool,
+    excludes: &[String],
+) -> Result<SyncTreeSnapshot, AnsibleError> {
+    let meta = if copy_links {
+        fs::metadata(root).ok()
+    } else {
+        fs::symlink_metadata(root).ok()
+    };
+    let Some(root_meta) = meta else {
+        return Ok(SyncTreeSnapshot {
+            exists: false,
+            isdir: false,
+            isreg: false,
+            islnk: false,
+            mode: 0o755,
+            sha256: None,
+            link_target: None,
+            entries: BTreeMap::new(),
+        });
+    };
+    #[cfg(unix)]
+    let root_mode = root_meta.permissions().mode() & 0o7777;
+    #[cfg(not(unix))]
+    let root_mode = if root_meta.is_dir() { 0o755 } else { 0o644 };
+
+    if root_meta.file_type().is_symlink() {
+        let target = fs::read_link(root)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        return Ok(SyncTreeSnapshot {
+            exists: true,
+            isdir: false,
+            isreg: false,
+            islnk: true,
+            mode: root_mode,
+            sha256: None,
+            link_target: Some(target),
+            entries: BTreeMap::new(),
+        });
+    }
+    if root_meta.is_file() {
+        let bytes = fs::read(root).map_err(|e| AnsibleError::io(root.display().to_string(), e))?;
+        return Ok(SyncTreeSnapshot {
+            exists: true,
+            isdir: false,
+            isreg: true,
+            islnk: false,
+            mode: root_mode,
+            sha256: Some(sha256_hex(&bytes)),
+            link_target: None,
+            entries: BTreeMap::new(),
+        });
+    }
+
+    let mut entries = BTreeMap::new();
+    if root_meta.is_dir() && recursive {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let rd =
+                fs::read_dir(&dir).map_err(|e| AnsibleError::io(dir.display().to_string(), e))?;
+            let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            children.sort();
+            for child in children {
+                let Ok(rel_path) = child.strip_prefix(root) else {
+                    continue;
+                };
+                let rel = rel_path
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if rel.is_empty() {
+                    continue;
+                }
+                if !excludes.is_empty() && archive_entry_matches_patterns(&rel, excludes) {
+                    continue;
+                }
+                let md = if copy_links {
+                    fs::metadata(&child)
+                } else {
+                    fs::symlink_metadata(&child)
+                }
+                .map_err(|e| AnsibleError::io(child.display().to_string(), e))?;
+                #[cfg(unix)]
+                let m = md.permissions().mode() & 0o7777;
+                #[cfg(not(unix))]
+                let m = if md.is_dir() { 0o755 } else { 0o644 };
+
+                if md.file_type().is_symlink() {
+                    if links {
+                        let target = fs::read_link(&child)
+                            .map_err(|e| AnsibleError::io(child.display().to_string(), e))?
+                            .display()
+                            .to_string();
+                        entries.insert(
+                            rel,
+                            SyncTreeEntry {
+                                kind: SyncEntryKind::Symlink { target },
+                                mode: m,
+                            },
+                        );
+                    }
+                } else if md.is_dir() {
+                    entries.insert(
+                        rel,
+                        SyncTreeEntry {
+                            kind: SyncEntryKind::Dir,
+                            mode: m,
+                        },
+                    );
+                    stack.push(child);
+                } else if md.is_file() {
+                    let bytes = fs::read(&child)
+                        .map_err(|e| AnsibleError::io(child.display().to_string(), e))?;
+                    entries.insert(
+                        rel,
+                        SyncTreeEntry {
+                            kind: SyncEntryKind::File {
+                                sha256: sha256_hex(&bytes),
+                            },
+                            mode: m,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(SyncTreeSnapshot {
+        exists: true,
+        isdir: root_meta.is_dir(),
+        isreg: false,
+        islnk: false,
+        mode: root_mode,
+        sha256: None,
+        link_target: None,
+        entries,
+    })
+}
+
+fn collect_remote_sync_tree(
+    transport: &dyn Transport,
+    root: &Path,
+    recursive: bool,
+    links: bool,
+    copy_links: bool,
+    excludes: &[String],
+    ctx: &ModuleContext<'_>,
+) -> Result<SyncTreeSnapshot, AnsibleError> {
+    let py_code = "\
+import os, sys, stat, json, hashlib
+root = sys.argv[1]
+recursive = sys.argv[2] == '1'
+links = sys.argv[3] == '1'
+copy_links = sys.argv[4] == '1'
+def stat_fn(p):
+    return os.stat(p) if copy_links else os.lstat(p)
+try:
+    st = stat_fn(root)
+except OSError:
+    print(json.dumps({'exists': False}))
+    sys.exit(0)
+res = {
+    'exists': True,
+    'isdir': stat.S_ISDIR(st.st_mode),
+    'isreg': stat.S_ISREG(st.st_mode),
+    'islnk': stat.S_ISLNK(st.st_mode),
+    'mode': stat.S_IMODE(st.st_mode),
+    'entries': {}
+}
+if res['islnk']:
+    res['link_target'] = os.readlink(root)
+elif res['isreg']:
+    h = hashlib.sha256()
+    with open(root, 'rb') as f:
+        for b in iter(lambda: f.read(65536), b''):
+            h.update(b)
+    res['sha256'] = h.hexdigest()
+elif res['isdir'] and recursive:
+    for dp, dns, fns in os.walk(root, followlinks=copy_links):
+        dns.sort()
+        fns.sort()
+        for d in list(dns):
+            fp = os.path.join(dp, d)
+            rel = os.path.relpath(fp, root).replace(os.sep, '/')
+            mst = stat_fn(fp)
+            if stat.S_ISLNK(mst.st_mode):
+                if links:
+                    res['entries'][rel] = {'kind': 'symlink', 'target': os.readlink(fp), 'mode': stat.S_IMODE(mst.st_mode)}
+                dns.remove(d)
+            else:
+                res['entries'][rel] = {'kind': 'dir', 'mode': stat.S_IMODE(mst.st_mode)}
+        for fn in fns:
+            fp = os.path.join(dp, fn)
+            rel = os.path.relpath(fp, root).replace(os.sep, '/')
+            mst = stat_fn(fp)
+            if stat.S_ISLNK(mst.st_mode):
+                if links:
+                    res['entries'][rel] = {'kind': 'symlink', 'target': os.readlink(fp), 'mode': stat.S_IMODE(mst.st_mode)}
+            elif stat.S_ISREG(mst.st_mode):
+                h = hashlib.sha256()
+                with open(fp, 'rb') as f:
+                    for b in iter(lambda: f.read(65536), b''):
+                        h.update(b)
+                res['entries'][rel] = {'kind': 'file', 'sha256': h.hexdigest(), 'mode': stat.S_IMODE(mst.st_mode)}
+print(json.dumps(res, sort_keys=True))
+";
+    let argv = vec![
+        "python3".to_string(),
+        "-c".to_string(),
+        py_code.to_string(),
+        root.display().to_string(),
+        if recursive { "1" } else { "0" }.to_string(),
+        if links { "1" } else { "0" }.to_string(),
+        if copy_links { "1" } else { "0" }.to_string(),
+    ];
+    if let Ok(cmd_res) = transport.exec_argv(&argv, None, ctx.use_become, ctx.become_user) {
+        if cmd_res.rc == 0 {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(cmd_res.stdout.trim()) {
+                let exists = map.get("exists").and_then(Value::as_bool).unwrap_or(false);
+                if !exists {
+                    return Ok(SyncTreeSnapshot {
+                        exists: false,
+                        isdir: false,
+                        isreg: false,
+                        islnk: false,
+                        mode: 0o755,
+                        sha256: None,
+                        link_target: None,
+                        entries: BTreeMap::new(),
+                    });
+                }
+                let isdir = map.get("isdir").and_then(Value::as_bool).unwrap_or(false);
+                let isreg = map.get("isreg").and_then(Value::as_bool).unwrap_or(false);
+                let islnk = map.get("islnk").and_then(Value::as_bool).unwrap_or(false);
+                let mode = map
+                    .get("mode")
+                    .and_then(Value::as_u64)
+                    .map(|m| (m as u32) & 0o7777)
+                    .unwrap_or(if isdir { 0o755 } else { 0o644 });
+                let sha256 = map.get("sha256").and_then(Value::as_str).map(String::from);
+                let link_target = map
+                    .get("link_target")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let mut entries = BTreeMap::new();
+                if let Some(Value::Object(em)) = map.get("entries") {
+                    for (rel, ev) in em {
+                        if !excludes.is_empty() && archive_entry_matches_patterns(rel, excludes) {
+                            continue;
+                        }
+                        let Some(obj) = ev.as_object() else {
+                            continue;
+                        };
+                        let k = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+                        let emode = obj
+                            .get("mode")
+                            .and_then(Value::as_u64)
+                            .map(|m| (m as u32) & 0o7777)
+                            .unwrap_or(0o644);
+                        match k {
+                            "dir" => {
+                                entries.insert(
+                                    rel.clone(),
+                                    SyncTreeEntry {
+                                        kind: SyncEntryKind::Dir,
+                                        mode: emode,
+                                    },
+                                );
+                            }
+                            "symlink" => {
+                                let tgt = obj
+                                    .get("target")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                entries.insert(
+                                    rel.clone(),
+                                    SyncTreeEntry {
+                                        kind: SyncEntryKind::Symlink { target: tgt },
+                                        mode: emode,
+                                    },
+                                );
+                            }
+                            "file" => {
+                                let sum = obj
+                                    .get("sha256")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                entries.insert(
+                                    rel.clone(),
+                                    SyncTreeEntry {
+                                        kind: SyncEntryKind::File { sha256: sum },
+                                        mode: emode,
+                                    },
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return Ok(SyncTreeSnapshot {
+                    exists: true,
+                    isdir,
+                    isreg,
+                    islnk,
+                    mode,
+                    sha256,
+                    link_target,
+                    entries,
+                });
+            }
+        }
+    }
+
+    // Fallback using structured `Transport` methods (works with MockSshTransport and python-less targets).
+    let st = transport.stat_path(root, true, ctx.use_become, ctx.become_user)?;
+    let root_mode = st
+        .mode
+        .as_deref()
+        .and_then(|m| u32::from_str_radix(m.trim(), 8).ok())
+        .unwrap_or(if st.isdir { 0o755 } else { 0o644 });
+    if !st.exists {
+        return Ok(SyncTreeSnapshot {
+            exists: false,
+            isdir: false,
+            isreg: false,
+            islnk: false,
+            mode: root_mode,
+            sha256: None,
+            link_target: None,
+            entries: BTreeMap::new(),
+        });
+    }
+    let mut entries = BTreeMap::new();
+    if st.isdir && recursive {
+        let root_str = root.display().to_string();
+        let root_trim = root_str.trim_end_matches('/');
+        let mut dir_stack = vec![root.to_path_buf()];
+        while let Some(cur_dir) = dir_stack.pop() {
+            let listed = transport.list_dir(&cur_dir, ctx.use_become, ctx.become_user)?;
+            for item in listed {
+                let rel = item
+                    .path
+                    .strip_prefix(root_trim)
+                    .unwrap_or(&item.path)
+                    .trim_start_matches('/')
+                    .to_string();
+                if rel.is_empty() {
+                    continue;
+                }
+                if !excludes.is_empty() && archive_entry_matches_patterns(&rel, excludes) {
+                    continue;
+                }
+                let emode = u32::from_str_radix(item.mode.trim(), 8).unwrap_or(0o644);
+                if item.islnk {
+                    if links {
+                        let lst = transport.stat_path(
+                            Path::new(&item.path),
+                            false,
+                            ctx.use_become,
+                            ctx.become_user,
+                        )?;
+                        entries.insert(
+                            rel,
+                            SyncTreeEntry {
+                                kind: SyncEntryKind::Symlink {
+                                    target: lst.link_target.unwrap_or_default(),
+                                },
+                                mode: emode,
+                            },
+                        );
+                    }
+                } else if item.isdir {
+                    entries.insert(
+                        rel,
+                        SyncTreeEntry {
+                            kind: SyncEntryKind::Dir,
+                            mode: emode,
+                        },
+                    );
+                    dir_stack.push(PathBuf::from(&item.path));
+                } else if item.isreg {
+                    let fst = transport.stat_path(
+                        Path::new(&item.path),
+                        true,
+                        ctx.use_become,
+                        ctx.become_user,
+                    )?;
+                    entries.insert(
+                        rel,
+                        SyncTreeEntry {
+                            kind: SyncEntryKind::File {
+                                sha256: fst.checksum.unwrap_or_default(),
+                            },
+                            mode: emode,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(SyncTreeSnapshot {
+        exists: true,
+        isdir: st.isdir,
+        isreg: st.isreg,
+        islnk: st.islnk,
+        mode: root_mode,
+        sha256: st.checksum,
+        link_target: st.link_target,
+        entries,
+    })
+}
+
+fn mod_synchronize(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let Some(raw_src) = get_str_arg(args, &["src"]) else {
+        return Ok(ModuleOutput::failed("synchronize module requires 'src'"));
+    };
+    let Some(raw_dest) = get_str_arg(args, &["dest"]) else {
+        return Ok(ModuleOutput::failed("synchronize module requires 'dest'"));
+    };
+    let mode = get_str_arg(args, &["mode"]).unwrap_or_else(|| "push".to_string());
+    if mode != "push" && mode != "pull" {
+        return Ok(ModuleOutput::failed(format!(
+            "synchronize: invalid mode '{mode}' (expected 'push' or 'pull')"
+        )));
+    }
+    let archive = get_bool_arg(args, "archive", true);
+    let recursive = args
+        .get("recursive")
+        .filter(|v| !v.is_null())
+        .map(to_ansible_bool)
+        .unwrap_or(archive);
+    let links = args
+        .get("links")
+        .filter(|v| !v.is_null())
+        .map(to_ansible_bool)
+        .unwrap_or(archive);
+    let perms = args
+        .get("perms")
+        .filter(|v| !v.is_null())
+        .map(to_ansible_bool)
+        .unwrap_or(archive);
+    let delete = get_bool_arg(args, "delete", false);
+    let copy_links = get_bool_arg(args, "copy_links", false);
+    let _checksum = get_bool_arg(args, "checksum", false);
+    let excludes = extract_sync_excludes(args);
+
+    let src_trailing_slash = raw_src.ends_with('/');
+    let dest_trailing_slash = raw_dest.ends_with('/');
+
+    let src_is_remote = ctx.transport.is_some() && mode == "pull";
+    let dest_is_remote = ctx.transport.is_some() && mode == "push";
+
+    let src_path: PathBuf = if src_is_remote {
+        PathBuf::from(raw_src.trim_end_matches('/'))
+    } else if ctx.transport.is_some() {
+        resolve_sync_controller_path(raw_src.trim_end_matches('/'), ctx)
+    } else {
+        let cand =
+            resolve_target_path(raw_src.trim_end_matches('/'), ctx.target_root, ctx.base_dir)?;
+        if cand.exists() || fs::symlink_metadata(&cand).is_ok() {
+            cand
+        } else {
+            resolve_sync_controller_path(raw_src.trim_end_matches('/'), ctx)
+        }
+    };
+
+    let dest_path: PathBuf = if dest_is_remote {
+        PathBuf::from(raw_dest.trim_end_matches('/'))
+    } else if ctx.transport.is_some() {
+        resolve_sync_controller_path(raw_dest.trim_end_matches('/'), ctx)
+    } else {
+        resolve_target_path(
+            raw_dest.trim_end_matches('/'),
+            ctx.target_root,
+            ctx.base_dir,
+        )?
+    };
+
+    let src_snap = if src_is_remote {
+        if let Some(t) = ctx.transport {
+            collect_remote_sync_tree(t, &src_path, recursive, links, copy_links, &excludes, ctx)?
+        } else {
+            return Ok(ModuleOutput::failed("synchronize: missing SSH transport"));
+        }
+    } else {
+        collect_local_sync_tree(&src_path, recursive, links, copy_links, &excludes)?
+    };
+
+    if !src_snap.exists {
+        return Ok(ModuleOutput::failed(format!(
+            "synchronize: source path '{raw_src}' does not exist"
+        )));
+    }
+
+    let mut diff_lines: Vec<String> = Vec::new();
+    let mut changed = false;
+
+    // Single-file (or single-symlink) synchronization
+    if src_snap.isreg || src_snap.islnk {
+        let dest_probe = if dest_is_remote {
+            if let Some(t) = ctx.transport {
+                collect_remote_sync_tree(t, &dest_path, false, true, false, &[], ctx)?
+            } else {
+                return Ok(ModuleOutput::failed("synchronize: missing SSH transport"));
+            }
+        } else {
+            collect_local_sync_tree(&dest_path, false, true, false, &[])?
+        };
+        let target_file = if dest_trailing_slash || dest_probe.isdir {
+            let fname = src_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".to_string());
+            dest_path.join(fname)
+        } else {
+            dest_path.clone()
+        };
+        let existing = if dest_is_remote {
+            if let Some(t) = ctx.transport {
+                collect_remote_sync_tree(t, &target_file, false, true, false, &[], ctx)?
+            } else {
+                return Ok(ModuleOutput::failed("synchronize: missing SSH transport"));
+            }
+        } else {
+            collect_local_sync_tree(&target_file, false, true, false, &[])?
+        };
+
+        if src_snap.islnk {
+            let want_target = src_snap.link_target.clone().unwrap_or_default();
+            if !existing.islnk || existing.link_target.as_deref() != Some(want_target.as_str()) {
+                changed = true;
+                diff_lines.push(format!("cL+++++++++ {}", target_file.display()));
+                if !ctx.check_mode {
+                    if dest_is_remote {
+                        if let Some(t) = ctx.transport {
+                            t.symlink(
+                                Path::new(&want_target),
+                                &target_file,
+                                ctx.use_become,
+                                ctx.become_user,
+                            )?;
+                        }
+                    } else {
+                        if existing.exists {
+                            let _ = fs::remove_file(&target_file);
+                        }
+                        if let Some(parent) = target_file.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
+                        }
+                        create_symlink(Path::new(&want_target), &target_file)?;
+                    }
+                }
+            }
+        } else {
+            let content_diff = !existing.isreg || existing.sha256 != src_snap.sha256;
+            let mode_diff = perms && existing.isreg && existing.mode != src_snap.mode;
+            if content_diff || mode_diff {
+                changed = true;
+                diff_lines.push(format!(">f+++++++++ {}", target_file.display()));
+                if !ctx.check_mode {
+                    if content_diff {
+                        let bytes = if src_is_remote {
+                            if let Some(t) = ctx.transport {
+                                t.read_file(&src_path, ctx.use_become, ctx.become_user)?
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            fs::read(&src_path)
+                                .map_err(|e| AnsibleError::io(src_path.display().to_string(), e))?
+                        };
+                        let write_mode = if perms { Some(src_snap.mode) } else { None };
+                        if dest_is_remote {
+                            if let Some(t) = ctx.transport {
+                                t.write_file(
+                                    &target_file,
+                                    &bytes,
+                                    write_mode,
+                                    ctx.use_become,
+                                    ctx.become_user,
+                                )?;
+                            }
+                        } else {
+                            if let Some(parent) = target_file.parent() {
+                                fs::create_dir_all(parent).map_err(|e| {
+                                    AnsibleError::io(parent.display().to_string(), e)
+                                })?;
+                            }
+                            fs::write(&target_file, &bytes).map_err(|e| {
+                                AnsibleError::io(target_file.display().to_string(), e)
+                            })?;
+                            #[cfg(unix)]
+                            if let Some(m) = write_mode {
+                                fs::set_permissions(&target_file, fs::Permissions::from_mode(m))
+                                    .map_err(|e| {
+                                        AnsibleError::io(target_file.display().to_string(), e)
+                                    })?;
+                            }
+                        }
+                    } else if perms {
+                        if dest_is_remote {
+                            if let Some(t) = ctx.transport {
+                                t.set_mode(
+                                    &target_file,
+                                    src_snap.mode,
+                                    ctx.use_become,
+                                    ctx.become_user,
+                                )?;
+                            }
+                        } else {
+                            #[cfg(unix)]
+                            fs::set_permissions(
+                                &target_file,
+                                fs::Permissions::from_mode(src_snap.mode),
+                            )
+                            .map_err(|e| AnsibleError::io(target_file.display().to_string(), e))?;
+                        }
+                    }
+                }
+            }
+        }
+    } else if src_snap.isdir {
+        // Directory synchronization (honoring rsync trailing-slash rule).
+        let eff_dest = if src_trailing_slash {
+            dest_path.clone()
+        } else {
+            let base = src_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if base.is_empty() {
+                dest_path.clone()
+            } else {
+                dest_path.join(base)
+            }
+        };
+
+        let dest_snap = if dest_is_remote {
+            if let Some(t) = ctx.transport {
+                collect_remote_sync_tree(t, &eff_dest, recursive, true, false, &[], ctx)?
+            } else {
+                return Ok(ModuleOutput::failed("synchronize: missing SSH transport"));
+            }
+        } else {
+            collect_local_sync_tree(&eff_dest, recursive, true, false, &[])?
+        };
+
+        if !dest_snap.isdir {
+            changed = true;
+            diff_lines.push("cd+++++++++ ./".to_string());
+            if !ctx.check_mode {
+                let dmode = if perms { Some(src_snap.mode) } else { None };
+                if dest_is_remote {
+                    if let Some(t) = ctx.transport {
+                        if dest_snap.exists {
+                            t.remove_path(&eff_dest, ctx.use_become, ctx.become_user)?;
+                        }
+                        t.mkdir_all(&eff_dest, dmode, ctx.use_become, ctx.become_user)?;
+                    }
+                } else {
+                    if dest_snap.exists {
+                        let _ = fs::remove_file(&eff_dest);
+                    }
+                    fs::create_dir_all(&eff_dest)
+                        .map_err(|e| AnsibleError::io(eff_dest.display().to_string(), e))?;
+                    #[cfg(unix)]
+                    if let Some(m) = dmode {
+                        fs::set_permissions(&eff_dest, fs::Permissions::from_mode(m))
+                            .map_err(|e| AnsibleError::io(eff_dest.display().to_string(), e))?;
+                    }
+                }
+            }
+        } else if perms && dest_snap.mode != src_snap.mode {
+            changed = true;
+            diff_lines.push(".d..p...... ./".to_string());
+            if !ctx.check_mode {
+                if dest_is_remote {
+                    if let Some(t) = ctx.transport {
+                        t.set_mode(&eff_dest, src_snap.mode, ctx.use_become, ctx.become_user)?;
+                    }
+                } else {
+                    #[cfg(unix)]
+                    fs::set_permissions(&eff_dest, fs::Permissions::from_mode(src_snap.mode))
+                        .map_err(|e| AnsibleError::io(eff_dest.display().to_string(), e))?;
+                }
+            }
+        }
+
+        if recursive {
+            // 1. Apply additions, updates, and permission changes in deterministic sorted order.
+            for (rel, src_ent) in &src_snap.entries {
+                let dst_full = eff_dest.join(rel);
+                let src_full = src_path.join(rel);
+                let existing = dest_snap.entries.get(rel);
+
+                match &src_ent.kind {
+                    SyncEntryKind::Dir => {
+                        let need_create =
+                            !matches!(existing.map(|e| &e.kind), Some(SyncEntryKind::Dir));
+                        let need_chmod = !need_create
+                            && perms
+                            && existing.is_some_and(|e| e.mode != src_ent.mode);
+                        if need_create || need_chmod {
+                            changed = true;
+                            diff_lines.push(if need_create {
+                                format!("cd+++++++++ {rel}/")
+                            } else {
+                                format!(".d..p...... {rel}/")
+                            });
+                            if !ctx.check_mode {
+                                if dest_is_remote {
+                                    if let Some(t) = ctx.transport {
+                                        if need_create {
+                                            if existing.is_some() {
+                                                t.remove_path(
+                                                    &dst_full,
+                                                    ctx.use_become,
+                                                    ctx.become_user,
+                                                )?;
+                                            }
+                                            t.mkdir_all(
+                                                &dst_full,
+                                                if perms { Some(src_ent.mode) } else { None },
+                                                ctx.use_become,
+                                                ctx.become_user,
+                                            )?;
+                                        } else if need_chmod {
+                                            t.set_mode(
+                                                &dst_full,
+                                                src_ent.mode,
+                                                ctx.use_become,
+                                                ctx.become_user,
+                                            )?;
+                                        }
+                                    }
+                                } else {
+                                    if need_create {
+                                        if existing.is_some() {
+                                            let _ = fs::remove_file(&dst_full);
+                                        }
+                                        fs::create_dir_all(&dst_full).map_err(|e| {
+                                            AnsibleError::io(dst_full.display().to_string(), e)
+                                        })?;
+                                    }
+                                    #[cfg(unix)]
+                                    if perms {
+                                        fs::set_permissions(
+                                            &dst_full,
+                                            fs::Permissions::from_mode(src_ent.mode),
+                                        )
+                                        .map_err(|e| {
+                                            AnsibleError::io(dst_full.display().to_string(), e)
+                                        })?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SyncEntryKind::Symlink { target } => {
+                        let same = matches!(
+                            existing.map(|e| &e.kind),
+                            Some(SyncEntryKind::Symlink { target: cur }) if cur == target
+                        );
+                        if !same {
+                            changed = true;
+                            diff_lines.push(format!("cL+++++++++ {rel} -> {target}"));
+                            if !ctx.check_mode {
+                                if dest_is_remote {
+                                    if let Some(t) = ctx.transport {
+                                        if matches!(
+                                            existing.map(|e| &e.kind),
+                                            Some(SyncEntryKind::Dir)
+                                        ) {
+                                            t.remove_path(
+                                                &dst_full,
+                                                ctx.use_become,
+                                                ctx.become_user,
+                                            )?;
+                                        }
+                                        t.symlink(
+                                            Path::new(target),
+                                            &dst_full,
+                                            ctx.use_become,
+                                            ctx.become_user,
+                                        )?;
+                                    }
+                                } else {
+                                    if let Some(ex) = existing {
+                                        if matches!(ex.kind, SyncEntryKind::Dir) {
+                                            let _ = fs::remove_dir_all(&dst_full);
+                                        } else {
+                                            let _ = fs::remove_file(&dst_full);
+                                        }
+                                    }
+                                    if let Some(parent) = dst_full.parent() {
+                                        fs::create_dir_all(parent).map_err(|e| {
+                                            AnsibleError::io(parent.display().to_string(), e)
+                                        })?;
+                                    }
+                                    create_symlink(Path::new(target), &dst_full)?;
+                                }
+                            }
+                        }
+                    }
+                    SyncEntryKind::File { sha256 } => {
+                        let content_diff = !matches!(
+                            existing.map(|e| &e.kind),
+                            Some(SyncEntryKind::File { sha256: cur }) if cur == sha256
+                        );
+                        let mode_diff = !content_diff
+                            && perms
+                            && existing.is_some_and(|e| e.mode != src_ent.mode);
+                        if content_diff || mode_diff {
+                            changed = true;
+                            diff_lines.push(if existing.is_none() {
+                                format!(">f+++++++++ {rel}")
+                            } else if content_diff {
+                                format!(">f.st...... {rel}")
+                            } else {
+                                format!(".f..p...... {rel}")
+                            });
+                            if !ctx.check_mode {
+                                if content_diff {
+                                    let bytes = if src_is_remote {
+                                        if let Some(t) = ctx.transport {
+                                            t.read_file(&src_full, ctx.use_become, ctx.become_user)?
+                                                .unwrap_or_default()
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    } else {
+                                        fs::read(&src_full).map_err(|e| {
+                                            AnsibleError::io(src_full.display().to_string(), e)
+                                        })?
+                                    };
+                                    let write_mode = if perms { Some(src_ent.mode) } else { None };
+                                    if dest_is_remote {
+                                        if let Some(t) = ctx.transport {
+                                            if matches!(
+                                                existing.map(|e| &e.kind),
+                                                Some(SyncEntryKind::Dir)
+                                            ) {
+                                                t.remove_path(
+                                                    &dst_full,
+                                                    ctx.use_become,
+                                                    ctx.become_user,
+                                                )?;
+                                            }
+                                            t.write_file(
+                                                &dst_full,
+                                                &bytes,
+                                                write_mode,
+                                                ctx.use_become,
+                                                ctx.become_user,
+                                            )?;
+                                        }
+                                    } else {
+                                        if let Some(ex) = existing {
+                                            if matches!(ex.kind, SyncEntryKind::Dir) {
+                                                let _ = fs::remove_dir_all(&dst_full);
+                                            } else if matches!(
+                                                ex.kind,
+                                                SyncEntryKind::Symlink { .. }
+                                            ) {
+                                                let _ = fs::remove_file(&dst_full);
+                                            }
+                                        }
+                                        if let Some(parent) = dst_full.parent() {
+                                            fs::create_dir_all(parent).map_err(|e| {
+                                                AnsibleError::io(parent.display().to_string(), e)
+                                            })?;
+                                        }
+                                        fs::write(&dst_full, &bytes).map_err(|e| {
+                                            AnsibleError::io(dst_full.display().to_string(), e)
+                                        })?;
+                                        #[cfg(unix)]
+                                        if let Some(m) = write_mode {
+                                            fs::set_permissions(
+                                                &dst_full,
+                                                fs::Permissions::from_mode(m),
+                                            )
+                                            .map_err(
+                                                |e| {
+                                                    AnsibleError::io(
+                                                        dst_full.display().to_string(),
+                                                        e,
+                                                    )
+                                                },
+                                            )?;
+                                        }
+                                    }
+                                } else if mode_diff {
+                                    if dest_is_remote {
+                                        if let Some(t) = ctx.transport {
+                                            t.set_mode(
+                                                &dst_full,
+                                                src_ent.mode,
+                                                ctx.use_become,
+                                                ctx.become_user,
+                                            )?;
+                                        }
+                                    } else {
+                                        #[cfg(unix)]
+                                        fs::set_permissions(
+                                            &dst_full,
+                                            fs::Permissions::from_mode(src_ent.mode),
+                                        )
+                                        .map_err(|e| {
+                                            AnsibleError::io(dst_full.display().to_string(), e)
+                                        })?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. If `delete: true`, remove extraneous entries in destination deepest-first.
+            if delete {
+                let mut to_delete: Vec<(&String, &SyncTreeEntry)> = dest_snap
+                    .entries
+                    .iter()
+                    .filter(|(rel, _)| {
+                        !src_snap.entries.contains_key(*rel)
+                            && (excludes.is_empty()
+                                || !archive_entry_matches_patterns(rel, &excludes))
+                    })
+                    .collect();
+                to_delete.sort_by(|(a, _), (b, _)| {
+                    let da = a.matches('/').count();
+                    let db = b.matches('/').count();
+                    db.cmp(&da).then_with(|| b.cmp(a))
+                });
+                let mut removed_dirs: BTreeSet<String> = BTreeSet::new();
+                for (rel, ent) in to_delete {
+                    let covered_by_parent = removed_dirs
+                        .iter()
+                        .any(|d| rel.starts_with(&format!("{d}/")));
+                    if covered_by_parent {
+                        continue;
+                    }
+                    changed = true;
+                    diff_lines.push(format!("*deleting   {rel}"));
+                    if !ctx.check_mode {
+                        let dst_full = eff_dest.join(rel);
+                        if dest_is_remote {
+                            if let Some(t) = ctx.transport {
+                                t.remove_path(&dst_full, ctx.use_become, ctx.become_user)?;
+                            }
+                        } else if matches!(ent.kind, SyncEntryKind::Dir) {
+                            if dst_full.exists() {
+                                fs::remove_dir_all(&dst_full).map_err(|e| {
+                                    AnsibleError::io(dst_full.display().to_string(), e)
+                                })?;
+                            }
+                            removed_dirs.insert(rel.clone());
+                        } else if dst_full.exists() || fs::symlink_metadata(&dst_full).is_ok() {
+                            fs::remove_file(&dst_full)
+                                .map_err(|e| AnsibleError::io(dst_full.display().to_string(), e))?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = ModuleOutput::ok();
+    out.changed = changed;
+    let msg_body = if diff_lines.is_empty() {
+        String::new()
+    } else {
+        let mut s = diff_lines.join("\n");
+        s.push('\n');
+        s
+    };
+    out.msg = Some(msg_body.clone());
+    out.data.insert("src".to_string(), Value::String(raw_src));
+    out.data.insert("dest".to_string(), Value::String(raw_dest));
+    out.data.insert("mode".to_string(), Value::String(mode));
+    out.data.insert(
+        "stdout_lines".to_string(),
+        Value::Array(diff_lines.iter().cloned().map(Value::String).collect()),
+    );
+    if ctx.diff_mode && changed {
+        out.diff = Some(msg_body);
+    }
     Ok(out)
 }

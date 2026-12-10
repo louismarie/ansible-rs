@@ -1,0 +1,29 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "preseed_archives": {
+    "files/app_bundle.tar.bz2": {
+      "bin/worker.txt": "worker-v9\n",
+      "bin/ignore.tmp": "drop\n"
+    }
+  },
+  "inline_files": {
+    "sync_assets/index.html": "<h1>Live Stack v9</h1>\n",
+    "sync_assets/static/style.css": "html{color:#111}\n",
+    "roles/config/defaults/main.yml": "svc_name: demo_api\nsvc_port: 9090\n",
+    "roles/config/templates/app.env.j2": "SVC={{ svc_name }}\nPORT={{ svc_port }}\n",
+    "roles/config/tasks/main.yml": "- name: Create remote stack directories\n  ansible.builtin.file:\n    path: \"{{ ssh_root }}/{{ item }}\"\n    state: directory\n  loop:\n    - config\n    - app\n    - web\n- name: Render config template and notify flush handler\n  ansible.builtin.template:\n    src: app.env.j2\n    dest: \"{{ ssh_root }}/config/app.env\"\n    mode: \"0644\"\n  notify: write_config_flushed\n- name: Flush config handler mid-play\n  ansible.builtin.meta: flush_handlers\n",
+    "roles/config/handlers/main.yml": "- name: write_config_flushed\n  ansible.builtin.copy:\n    content: \"flushed-ok\n\"\n    dest: \"{{ ssh_root }}/config/flushed.txt\"\n    mode: \"0644\"\n",
+    "roles/app/tasks/main.yml": "- name: Unarchive app tar.bz2 bundle over SSH with exclude\n  ansible.builtin.unarchive:\n    src: app_bundle.tar.bz2\n    dest: \"{{ ssh_root }}/app\"\n    exclude:\n      - bin/ignore.tmp\n- name: Manage app cron_file env var\n  ansible.builtin.cron:\n    name: SVC_NAME\n    env: true\n    value: \"{{ svc_name }}\"\n    user: deploy\n    cron_file: \"{{ ssh_root }}/config/app.cron\"\n- name: Manage app cron schedule job\n  ansible.builtin.cron:\n    name: app_sync\n    special_time: hourly\n    user: deploy\n    job: /bin/true\n    cron_file: \"{{ ssh_root }}/config/app.cron\"\n",
+    "roles/web/tasks/main.yml": "- name: Synchronize web assets over SSH with delete=true\n  ansible.posix.synchronize:\n    src: \"{{ local_base }}/sync_assets/\"\n    dest: \"{{ ssh_root }}/web/\"\n    delete: true\n    recursive: true\n    checksum: true\n    archive: true\n- name: Run resilient block with loop changed_when/failed_when\n  block:\n    - name: Validate deployment endpoints in loop\n      ansible.builtin.command: \"echo check={{ item }}\"\n      loop:\n        - config\n        - app\n        - web\n      register: ep_checks\n      changed_when: false\n      failed_when: \"ep_checks.rc != 0\"\n  always:\n    - name: Write final stack verification summary\n      ansible.builtin.copy:\n        content: \"checks={{ ep_checks.results | length }}|svc={{ svc_name }}:{{ svc_port }}\n\"\n        dest: \"{{ ssh_root }}/deploy_summary.txt\"\n        mode: \"0644\"\n"
+  },
+  "playbook": "- name: Full Pass 9 Live Docker OpenSSH multi-role web+app+config stack\n  hosts: targets\n  gather_facts: false\n  roles:\n    - config\n    - app\n    - web\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/config/app.env",
+    "/srv/app/config/flushed.txt",
+    "/srv/app/config/app.cron",
+    "/srv/app/app/bin/worker.txt",
+    "/srv/app/web/index.html",
+    "/srv/app/deploy_summary.txt"
+  ]
+}

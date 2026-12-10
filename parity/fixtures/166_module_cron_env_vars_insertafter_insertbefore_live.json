@@ -1,0 +1,23 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "etc/cron.d"
+  ],
+  "playbook": "- name: Test cron env=true ordering, updates, and removal\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Set PATH env var\n      ansible.builtin.cron:\n        name: PATH\n        env: true\n        value: /usr/local/bin:/usr/bin:/bin\n        user: root\n        cron_file: /etc/cron.d/env_suite\n    - name: Insert MAILTO after PATH\n      ansible.builtin.cron:\n        name: MAILTO\n        env: true\n        value: ops@example.org\n        insertafter: PATH\n        user: root\n        cron_file: /etc/cron.d/env_suite\n    - name: Insert SHELL before PATH\n      ansible.builtin.cron:\n        name: SHELL\n        env: true\n        job: /bin/sh\n        insertbefore: PATH\n        user: root\n        cron_file: /etc/cron.d/env_suite\n    - name: Add temporary env var to be removed\n      ansible.builtin.cron:\n        name: TEMP_FLAG\n        env: true\n        value: \"1\"\n        user: root\n        cron_file: /etc/cron.d/env_suite\n    - name: Update MAILTO value in-place\n      ansible.builtin.cron:\n        name: MAILTO\n        env: true\n        value: alerts@example.org\n        user: root\n        cron_file: /etc/cron.d/env_suite\n    - name: Remove TEMP_FLAG env var\n      ansible.builtin.cron:\n        name: TEMP_FLAG\n        env: true\n        state: absent\n        cron_file: /etc/cron.d/env_suite\n    - name: Add job below env vars\n      ansible.builtin.cron:\n        name: env_ping\n        minute: \"0\"\n        user: root\n        job: /bin/true\n        cron_file: /etc/cron.d/env_suite\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 7,
+      "changed": 7,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/cron.d/env_suite": {
+      "exists": true,
+      "mode": "0644",
+      "exact_content": "SHELL=\"/bin/sh\"\nPATH=\"/usr/local/bin:/usr/bin:/bin\"\nMAILTO=\"alerts@example.org\"\n#Ansible: env_ping\n0 * * * * root /bin/true\n"
+    }
+  },
+  "verify_check_diff": false,
+  "verify_idempotent": false
+}

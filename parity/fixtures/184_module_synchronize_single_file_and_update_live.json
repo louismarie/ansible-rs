@@ -1,0 +1,28 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "srv/in",
+    "srv/out"
+  ],
+  "preseed_files": {
+    "srv/in/config.yml": "version: 2\n",
+    "srv/out/config.yml": "version: 1\n"
+  },
+  "playbook": "- name: Synchronize single file with checksum and mode preservation\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Set source file mode 0640\n      ansible.builtin.file:\n        path: /srv/in/config.yml\n        mode: \"0640\"\n    - name: Sync single file to exact dest path\n      ansible.posix.synchronize:\n        src: /srv/in/config.yml\n        dest: /srv/out/config.yml\n        checksum: true\n        archive: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "srv/out/config.yml": {
+      "exists": true,
+      "mode": "0640",
+      "exact_content": "version: 2\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

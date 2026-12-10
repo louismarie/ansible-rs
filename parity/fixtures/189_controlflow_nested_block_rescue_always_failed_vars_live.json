@@ -1,0 +1,34 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Nested block/rescue/always with inner always and outer rescue\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Outer resilient block\n      block:\n        - name: Inner failing block without rescue\n          block:\n            - name: inner_boom_step\n              ansible.builtin.fail:\n                msg: \"inner-failure-code-42\"\n          always:\n            - name: Inner always cleanup still runs\n              ansible.builtin.copy:\n                content: \"inner-always\n\"\n                dest: /out/inner_always.txt\n                mode: \"0644\"\n      rescue:\n        - name: Outer rescue captures exact inner failed task and result\n          ansible.builtin.copy:\n            content: \"task={{ ansible_failed_task.name }}|msg={{ ansible_failed_result.msg }}\n\"\n            dest: /out/rescued.txt\n            mode: \"0644\"\n      always:\n        - name: Outer always runs after outer rescue\n          ansible.builtin.copy:\n            content: \"outer-always\n\"\n            dest: /out/outer_always.txt\n            mode: \"0644\"\n    - name: Post-block task continues after outer rescue\n      ansible.builtin.copy:\n        content: \"survived\n\"\n        dest: /out/after.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 4,
+      "failed": 0,
+      "rescued": 1
+    }
+  },
+  "expected_files": {
+    "out/inner_always.txt": {
+      "exists": true,
+      "exact_content": "inner-always\n"
+    },
+    "out/rescued.txt": {
+      "exists": true,
+      "exact_content": "task=inner_boom_step|msg=inner-failure-code-42\n"
+    },
+    "out/outer_always.txt": {
+      "exists": true,
+      "exact_content": "outer-always\n"
+    },
+    "out/after.txt": {
+      "exists": true,
+      "exact_content": "survived\n"
+    }
+  },
+  "verify_idempotent": false
+}

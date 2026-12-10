@@ -1,0 +1,15 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "etc/cron.d"
+  ],
+  "playbook": "- name: Verify cron return fields jobs and envs\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Add env var\n      ansible.builtin.cron:\n        name: LANG\n        env: true\n        value: C.UTF-8\n        user: root\n        cron_file: /etc/cron.d/ret_test\n    - name: Add first job\n      ansible.builtin.cron:\n        name: alpha_job\n        minute: \"0\"\n        user: root\n        job: /bin/true\n        cron_file: /etc/cron.d/ret_test\n    - name: Add second job and capture return structure\n      ansible.builtin.cron:\n        name: beta_job\n        special_time: hourly\n        user: root\n        job: /bin/true\n        cron_file: /etc/cron.d/ret_test\n      register: cron_ret\n    - name: Assert jobs and envs lists match upstream\n      ansible.builtin.assert:\n        that:\n          - \"'alpha_job' in cron_ret.jobs\"\n          - \"'beta_job' in cron_ret.jobs\"\n          - \"'LANG' in cron_ret.envs\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "verify_idempotent": true
+}

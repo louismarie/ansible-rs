@@ -20,8 +20,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -44,6 +44,8 @@ enum CommandArg {
         live_oracle: bool,
         #[arg(long)]
         filter: Option<String>,
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     Bench,
 }
@@ -817,8 +819,23 @@ fn seed_archives(
             let ep = stage.path().join(entry_rel.trim_start_matches('/'));
             if let Some(parent) = ep.parent() {
                 fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    let mut cur = parent;
+                    while cur != stage.path() && cur.starts_with(stage.path()) {
+                        let _ = fs::set_permissions(cur, fs::Permissions::from_mode(0o755));
+                        let Some(next) = cur.parent() else {
+                            break;
+                        };
+                        cur = next;
+                    }
+                }
             }
             fs::write(&ep, content)?;
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(&ep, fs::Permissions::from_mode(0o644));
+            }
         }
         let mut names: Vec<String> = Vec::new();
         for e in fs::read_dir(stage.path())? {
@@ -828,6 +845,13 @@ fn seed_archives(
         names.sort();
         let tar_flag = if cleaned.ends_with(".tar.gz") || cleaned.ends_with(".tgz") {
             "-czf"
+        } else if cleaned.ends_with(".tar.bz2")
+            || cleaned.ends_with(".tbz2")
+            || cleaned.ends_with(".tbz")
+        {
+            "-cjf"
+        } else if cleaned.ends_with(".tar.xz") || cleaned.ends_with(".txz") {
+            "-cJf"
         } else {
             "-cf"
         };
@@ -2798,7 +2822,10 @@ fn run_live_playbook_oracle(
             c.check(
                 stdout_check.contains("--- before:")
                     || stdout_check.contains("@@")
-                    || stdout_check.contains(">> Newly checked out"),
+                    || stdout_check.contains(">> Newly checked out")
+                    || stdout_check.contains(">f")
+                    || stdout_check.contains("<f")
+                    || stdout_check.contains("*deleting"),
                 || "live oracle --check --diff emitted no unified diff".to_string(),
             );
         } else {
@@ -3519,6 +3546,7 @@ fn run_verify(
     live_oracle: bool,
     write_outputs: bool,
     filter: Option<&str>,
+    jobs: Option<usize>,
 ) -> Result<ParityReport, Box<dyn std::error::Error>> {
     let manifest_path = PathBuf::from("parity/manifest.json");
     let manifest: Manifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
@@ -3536,14 +3564,7 @@ fn run_verify(
         }
     };
 
-    let mut results = Vec::new();
-    let mut passed = 0usize;
-    let mut checks_passed = 0usize;
-    let mut checks_total = 0usize;
-    let mut live_oracle_cases_verified = 0usize;
-    let mut total_rust_ms = 0.0f64;
-    let mut total_oracle_ms = 0.0f64;
-
+    let mut selected: Vec<(usize, &ManifestCase, FixtureSpec)> = Vec::new();
     for c in &manifest.cases {
         if let Some(f) = filter {
             if !c.id.contains(f) {
@@ -3552,28 +3573,63 @@ fn run_verify(
         }
         let fixture_str = fs::read_to_string(PathBuf::from("parity").join(&c.fixture))?;
         let spec: FixtureSpec = serde_json::from_str(&fixture_str)?;
-        let t0 = Instant::now();
-        let eval = eval_fixture(&spec, detected_oracle.as_ref())?;
-        let elapsed_us = t0.elapsed().as_micros();
-        if eval.passed {
-            passed += 1;
-        }
-        if eval.live_verified {
-            live_oracle_cases_verified += 1;
-        }
-        checks_passed += eval.checks_passed;
-        checks_total += eval.checks_total;
+        let idx = selected.len();
+        selected.push((idx, c, spec));
+    }
 
+    let worker_count = jobs
+        .or_else(|| {
+            std::env::var("ANSIBLE_PARITY_JOBS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        })
+        .unwrap_or(if live_oracle { 4 } else { 1 })
+        .max(1);
+
+    let total_selected = selected.len();
+    let mut serial_items: Vec<usize> = Vec::new();
+    let mut parallel_items: Vec<usize> = Vec::new();
+    for (idx, c, spec) in &selected {
+        if worker_count == 1 || !spec.env_vars.is_empty() || c.category == "config" {
+            serial_items.push(*idx);
+        } else {
+            parallel_items.push(*idx);
+        }
+    }
+    // Schedule heavy scale cases first (longest processing time first) to minimize tail latency.
+    parallel_items.sort_by_key(|&idx| {
+        let cat = selected[idx].1.category.as_str();
+        let rank = match cat {
+            "scale" => 0usize,
+            "ssh" => 1usize,
+            _ => 2usize,
+        };
+        (rank, idx)
+    });
+
+    type EvalOutcome = (CaseReport, bool, Option<f64>, Option<f64>);
+    let mut outcomes: Vec<Option<EvalOutcome>> = (0..total_selected).map(|_| None).collect();
+    let completed = AtomicUsize::new(0);
+
+    let eval_one = |idx: usize| -> Result<EvalOutcome, String> {
+        let (_, c, spec) = &selected[idx];
+        let t0 = Instant::now();
+        let eval =
+            eval_fixture(spec, detected_oracle.as_ref()).map_err(|e| format!("{}: {e}", c.id))?;
+        let elapsed_us = t0.elapsed().as_micros();
         let speedup = match (eval.rust_ms, eval.oracle_ms) {
-            (Some(r), Some(o)) if r > 0.0 => {
-                total_rust_ms += r;
-                total_oracle_ms += o;
-                Some(o / r)
-            }
+            (Some(r), Some(o)) if r > 0.0 => Some(o / r),
             _ => None,
         };
-
-        results.push(CaseReport {
+        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+        if live_oracle && (done.is_multiple_of(20) || done == total_selected || !eval.passed) {
+            eprintln!(
+                "[parity] {done}/{total_selected} {} ({})",
+                c.id,
+                if eval.passed { "PASS" } else { "FAIL" }
+            );
+        }
+        let report = CaseReport {
             id: c.id.clone(),
             category: c.category.clone(),
             description: c.description.clone(),
@@ -3585,7 +3641,88 @@ fn run_verify(
             checks_passed: eval.checks_passed,
             checks_total: eval.checks_total,
             detail: eval.detail,
+        };
+        Ok((report, eval.live_verified, eval.rust_ms, eval.oracle_ms))
+    };
+
+    for idx in serial_items {
+        let out = eval_one(idx).map_err(Box::<dyn std::error::Error>::from)?;
+        outcomes[idx] = Some(out);
+    }
+
+    if !parallel_items.is_empty() {
+        let queue = Mutex::new(parallel_items.into_iter());
+        let results_slot = Mutex::new(outcomes);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let eval_ref = &eval_one;
+        let queue_ref = &queue;
+        let results_ref = &results_slot;
+        let err_ref = &first_err;
+
+        std::thread::scope(|s| {
+            let n = worker_count.min(total_selected.max(1));
+            for _ in 0..n {
+                s.spawn(move || loop {
+                    if err_ref.lock().map(|g| g.is_some()).unwrap_or(true) {
+                        break;
+                    }
+                    let next_idx = queue_ref.lock().ok().and_then(|mut q| q.next());
+                    let Some(idx) = next_idx else {
+                        break;
+                    };
+                    match eval_ref(idx) {
+                        Ok(out) => {
+                            if let Ok(mut slots) = results_ref.lock() {
+                                slots[idx] = Some(out);
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = err_ref.lock() {
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
         });
+
+        if let Some(err_msg) = first_err.into_inner().ok().flatten() {
+            return Err(err_msg.into());
+        }
+        outcomes = results_slot
+            .into_inner()
+            .map_err(|_| "parity worker mutex poisoned")?;
+    }
+
+    let mut results = Vec::with_capacity(total_selected);
+    let mut passed = 0usize;
+    let mut checks_passed = 0usize;
+    let mut checks_total = 0usize;
+    let mut live_oracle_cases_verified = 0usize;
+    let mut total_rust_ms = 0.0f64;
+    let mut total_oracle_ms = 0.0f64;
+
+    for slot in outcomes {
+        let (case_rep, live_verified, rust_ms, oracle_ms) =
+            slot.ok_or("missing fixture outcome after parallel execution")?;
+        if case_rep.passed {
+            passed += 1;
+        }
+        if live_verified {
+            live_oracle_cases_verified += 1;
+        }
+        checks_passed += case_rep.checks_passed;
+        checks_total += case_rep.checks_total;
+        if let (Some(r), Some(o)) = (rust_ms, oracle_ms) {
+            if r > 0.0 {
+                total_rust_ms += r;
+                total_oracle_ms += o;
+            }
+        }
+        results.push(case_rep);
     }
 
     let total = results.len();
@@ -3717,8 +3854,21 @@ struct EphemeralSshContainer {
     _key_dir: TempDir,
 }
 
+static SSH_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
+
 impl EphemeralSshContainer {
     fn start() -> Result<Self, Box<dyn std::error::Error>> {
+        let mut last_err: Option<Box<dyn std::error::Error>> = None;
+        for _attempt in 0..2 {
+            match Self::start_once() {
+                Ok(c) => return Ok(c),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "SSH container failed to start".into()))
+    }
+
+    fn start_once() -> Result<Self, Box<dyn std::error::Error>> {
         let key_dir = TempDir::new()?;
         let key_path = key_dir.path().join("id_ed25519");
         let kg = Command::new("ssh-keygen")
@@ -3738,13 +3888,17 @@ impl EphemeralSshContainer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let container_name = format!("ansible-rs-ssh-oracle-{}-{ts}", std::process::id());
+        let seq = SSH_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let container_name = format!("ansible-rs-ssh-oracle-{}-{seq}-{ts}", std::process::id());
 
         let bootstrap = "\
 set -e
-apk add --no-cache -q openssh-server python3 sudo tar git
+apk add --no-cache -q openssh-server python3 sudo tar git rsync bzip2 xz unzip
+mkdir -p /etc/cron.d /var/spool/cron/crontabs
 ssh-keygen -A >/dev/null 2>&1
 adduser -D -s /bin/sh deploy
+adduser -D -s /bin/sh cron_ssh_rs
+adduser -D -s /bin/sh cron_ssh_py
 sed -i 's/^deploy:!/deploy:*/' /etc/shadow
 echo 'deploy ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/deploy
 chmod 0440 /etc/sudoers.d/deploy
@@ -3810,7 +3964,7 @@ exec /usr/sbin/sshd -D -e
             .ok_or_else(|| format!("unable to parse docker mapped port from '{port_line}'"))?;
 
         let mut ready = false;
-        for _ in 0..90 {
+        for _ in 0..240 {
             let probe = Command::new("ssh")
                 .args([
                     "-i",
@@ -3824,7 +3978,7 @@ exec /usr/sbin/sshd -D -e
                     "-o",
                     "BatchMode=yes",
                     "-o",
-                    "ConnectTimeout=2",
+                    "ConnectTimeout=5",
                     "deploy@127.0.0.1",
                     "echo ssh_ready",
                 ])
@@ -3947,6 +4101,13 @@ fn eval_live_ssh_fixture(
         let tmp = TempDir::new()?;
         seed_archives(tmp.path(), &spec.preseed_archives)?;
         seed_git_repos(tmp.path(), &spec.preseed_git_repos)?;
+        for (rel, content) in &spec.inline_files {
+            let p = tmp.path().join(rel.trim_start_matches('/'));
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&p, content)?;
+        }
         if !spec.preseed_git_repos.is_empty() || pb_yaml.contains("validate:") {
             let mut extra_vars = spec.options.extra_vars.clone();
             extra_vars.insert(
@@ -3956,6 +4117,14 @@ fn eval_live_ssh_fixture(
             extra_vars.insert(
                 "ssh_repos".to_string(),
                 Value::String(tmp.path().join("repos").display().to_string()),
+            );
+            extra_vars.insert(
+                "local_base".to_string(),
+                Value::String(tmp.path().display().to_string()),
+            );
+            extra_vars.insert(
+                "sync_pull_dir".to_string(),
+                Value::String(tmp.path().join("sync_pulled").display().to_string()),
             );
             let opts = RunOptions {
                 target_root: Some(tmp.path().to_path_buf()),
@@ -4021,6 +4190,15 @@ fn eval_live_ssh_fixture(
             "fetch_dir".to_string(),
             Value::String("/fetched_tree".to_string()),
         );
+        extra_vars.insert(
+            "local_base".to_string(),
+            Value::String(tmp.path().display().to_string()),
+        );
+        extra_vars.insert(
+            "sync_pull_dir".to_string(),
+            Value::String(tmp.path().join("sync_pulled").display().to_string()),
+        );
+        extra_vars.insert("cron_user".to_string(), Value::String("deploy".to_string()));
 
         let opts = RunOptions {
             target_root: Some(tmp.path().to_path_buf()),
@@ -4164,8 +4342,16 @@ fn eval_live_ssh_fixture(
     // 1. Run real `ansible-rs` over live ControlMaster SSH against `/tmp/ssh_rs`
     let rs_local = TempDir::new()?;
     seed_archives(rs_local.path(), &spec.preseed_archives)?;
+    for (rel, content) in &spec.inline_files {
+        let p = rs_local.path().join(rel.trim_start_matches('/'));
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&p, content)?;
+    }
     let rs_fetch_dest = rs_local.path().join("fetched_app.conf");
     let rs_fetch_dir = rs_local.path().join("fetched_tree");
+    let rs_sync_pull_dir = rs_local.path().join("sync_pulled");
     let mut rs_extra = spec.options.extra_vars.clone();
     rs_extra.insert(
         "ssh_root".to_string(),
@@ -4182,6 +4368,18 @@ fn eval_live_ssh_fixture(
     rs_extra.insert(
         "fetch_dir".to_string(),
         Value::String(rs_fetch_dir.display().to_string()),
+    );
+    rs_extra.insert(
+        "local_base".to_string(),
+        Value::String(rs_local.path().display().to_string()),
+    );
+    rs_extra.insert(
+        "sync_pull_dir".to_string(),
+        Value::String(rs_sync_pull_dir.display().to_string()),
+    );
+    rs_extra.insert(
+        "cron_user".to_string(),
+        Value::String("cron_ssh_rs".to_string()),
     );
 
     let rs_opts = RunOptions {
@@ -4223,6 +4421,7 @@ fn eval_live_ssh_fixture(
     let py_pb_path = py_work.path().join("playbook.yml");
     let py_fetch_dest = py_work.path().join("fetched_app.conf");
     let py_fetch_dir = py_work.path().join("fetched_tree");
+    let py_sync_pull_dir = py_work.path().join("sync_pulled");
     fs::write(&py_inv_path, &live_inv_text)?;
     fs::write(&py_pb_path, pb_yaml)?;
     for (rel, content) in &spec.inline_files {
@@ -4249,6 +4448,18 @@ fn eval_live_ssh_fixture(
     py_extra.insert(
         "fetch_dir".to_string(),
         Value::String(py_fetch_dir.display().to_string()),
+    );
+    py_extra.insert(
+        "local_base".to_string(),
+        Value::String(py_work.path().display().to_string()),
+    );
+    py_extra.insert(
+        "sync_pull_dir".to_string(),
+        Value::String(py_sync_pull_dir.display().to_string()),
+    );
+    py_extra.insert(
+        "cron_user".to_string(),
+        Value::String("cron_ssh_py".to_string()),
     );
     let py_extra_path = py_work.path().join("extra.json");
     fs::write(&py_extra_path, serde_json::to_string(&py_extra)?)?;
@@ -4361,6 +4572,18 @@ fn eval_live_ssh_fixture(
             )
         });
     }
+    if pb_yaml.contains("sync_pull_dir") {
+        let rs_pull = snapshot_tree_with_modes(&rs_sync_pull_dir, &rs_sync_pull_dir)?;
+        let py_pull = snapshot_tree_with_modes(&py_sync_pull_dir, &py_sync_pull_dir)?;
+        c.check(!rs_pull.is_empty() && rs_pull == py_pull, || {
+            format!(
+                "live SSH sync_pull_dir tree mismatch!\noracle={:?}\nrust={:?}\ndiff={}",
+                py_pull.keys().collect::<Vec<_>>(),
+                rs_pull.keys().collect::<Vec<_>>(),
+                describe_tree_diff(&py_pull, &rs_pull)
+            )
+        });
+    }
 
     let detail = if c.failures.is_empty() {
         format!(
@@ -4397,7 +4620,7 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let mut total_cases = 0usize;
     for _ in 0..iterations {
-        let rep = run_verify(true, false, false, None)?;
+        let rep = run_verify(true, false, false, None, Some(1))?;
         total_cases = rep.total;
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4545,8 +4768,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             strict,
             live_oracle,
             filter,
+            jobs,
         } => {
-            let report = run_verify(strict, live_oracle, true, filter.as_deref())?;
+            let report = run_verify(strict, live_oracle, true, filter.as_deref(), jobs)?;
             println!(
                 "Parity: {}/{} cases ({:.1}%), {}/{} assertions{}",
                 report.passed,

@@ -15,11 +15,14 @@ repository = "https://github.com/louismarie/ansible-rs"
 [workspace.dependencies]
 aes = "0.8"
 base64 = "0.22"
+bzip2-rs = "0.1"
 clap = { version = "4", features = ["derive"] }
 ctr = "0.9"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = "0.2"
 hex = "0.4"
 hmac = "0.12"
+lzma-rs = "0.3"
 minijinja = { version = "2", features = ["builtins", "json", "loop_controls"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 proptest = "1"
@@ -29,5 +32,7 @@ serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
 similar = "2"
+tar = "0.4"
 tempfile = "3"
 thiserror = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }

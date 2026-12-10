@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "etc/cron.d"
+  ],
+  "preseed_files": {
+    "etc/cron.d/adopt_jobs": "*/15 * * * * deploy /usr/local/bin/legacy.sh\n#Ansible: maint_job\n#0 5 * * * deploy /usr/local/bin/maint.sh\n"
+  },
+  "playbook": "- name: Adopt unmanaged job, enable disabled job, and disable another job\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Adopt existing unmanaged legacy job line\n      ansible.builtin.cron:\n        name: legacy_sync\n        minute: \"*/15\"\n        user: deploy\n        job: /usr/local/bin/legacy.sh\n        cron_file: /etc/cron.d/adopt_jobs\n    - name: Re-enable previously disabled maint_job\n      ansible.builtin.cron:\n        name: maint_job\n        minute: \"0\"\n        hour: \"5\"\n        user: deploy\n        job: /usr/local/bin/maint.sh\n        disabled: false\n        cron_file: /etc/cron.d/adopt_jobs\n    - name: Add a disabled weekly cleanup job\n      ansible.builtin.cron:\n        name: weekly_cleanup\n        special_time: weekly\n        user: deploy\n        job: /usr/local/bin/cleanup.sh\n        disabled: true\n        cron_file: /etc/cron.d/adopt_jobs\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/cron.d/adopt_jobs": {
+      "exists": true,
+      "exact_content": "#Ansible: legacy_sync\n*/15 * * * * deploy /usr/local/bin/legacy.sh\n#Ansible: maint_job\n0 5 * * * deploy /usr/local/bin/maint.sh\n#Ansible: weekly_cleanup\n#@weekly deploy /usr/local/bin/cleanup.sh\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

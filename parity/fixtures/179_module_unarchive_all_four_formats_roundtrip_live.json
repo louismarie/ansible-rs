@@ -1,0 +1,52 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "opt/all_out",
+    "opt/arcs"
+  ],
+  "preseed_archives": {
+    "files/p1.tar.gz": {
+      "p1/one.txt": "one-gz\n"
+    },
+    "files/p2.tar.bz2": {
+      "p2/two.txt": "two-bz2\n",
+      "p2/drop.bak": "skip\n"
+    },
+    "opt/arcs/p3.tar.xz": {
+      "p3/three.txt": "three-xz\n"
+    },
+    "opt/arcs/p4.zip": {
+      "p4/four.txt": "four-zip\n"
+    }
+  },
+  "playbook": "- name: Unarchive all 4 formats into shared destination tree\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Extract tar.gz\n      ansible.builtin.unarchive:\n        src: p1.tar.gz\n        dest: /opt/all_out\n    - name: Extract tar.bz2 with exclude\n      ansible.builtin.unarchive:\n        src: p2.tar.bz2\n        dest: /opt/all_out\n        exclude:\n          - p2/drop.bak\n    - name: Extract tar.xz remote_src\n      ansible.builtin.unarchive:\n        src: /opt/arcs/p3.tar.xz\n        dest: /opt/all_out\n        remote_src: true\n    - name: Extract zip remote_src\n      ansible.builtin.unarchive:\n        src: /opt/arcs/p4.zip\n        dest: /opt/all_out\n        remote_src: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 4,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "opt/all_out/p1/one.txt": {
+      "exists": true,
+      "exact_content": "one-gz\n"
+    },
+    "opt/all_out/p2/two.txt": {
+      "exists": true,
+      "exact_content": "two-bz2\n"
+    },
+    "opt/all_out/p2/drop.bak": {
+      "exists": false
+    },
+    "opt/all_out/p3/three.txt": {
+      "exists": true,
+      "exact_content": "three-xz\n"
+    },
+    "opt/all_out/p4/four.txt": {
+      "exists": true,
+      "exact_content": "four-zip\n"
+    }
+  },
+  "verify_idempotent": true
+}

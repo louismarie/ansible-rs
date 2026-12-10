@@ -1,0 +1,37 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Inner rescue prevents outer rescue from triggering\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - block:\n        - block:\n            - name: trigger_inner_err\n              ansible.builtin.fail:\n                msg: \"handled-locally\"\n          rescue:\n            - name: inner_rescue_handler\n              ansible.builtin.copy:\n                content: \"inner-rescued:{{ ansible_failed_task.name }}\n\"\n                dest: /out/inner_rescue.txt\n                mode: \"0644\"\n          always:\n            - name: inner_always_marker\n              ansible.builtin.copy:\n                content: \"inner-always\n\"\n                dest: /out/inner_always.txt\n                mode: \"0644\"\n        - name: outer_block_continues_after_inner_rescue\n          ansible.builtin.copy:\n            content: \"outer-continued\n\"\n            dest: /out/outer_continued.txt\n            mode: \"0644\"\n      rescue:\n        - name: outer_rescue_must_not_run\n          ansible.builtin.copy:\n            content: \"BAD\n\"\n            dest: /out/outer_rescue.txt\n            mode: \"0644\"\n      always:\n        - name: outer_always_marker\n          ansible.builtin.copy:\n            content: \"outer-always\n\"\n            dest: /out/outer_always.txt\n            mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 4,
+      "failed": 0,
+      "rescued": 1
+    }
+  },
+  "expected_files": {
+    "out/inner_rescue.txt": {
+      "exists": true,
+      "exact_content": "inner-rescued:trigger_inner_err\n"
+    },
+    "out/inner_always.txt": {
+      "exists": true,
+      "exact_content": "inner-always\n"
+    },
+    "out/outer_continued.txt": {
+      "exists": true,
+      "exact_content": "outer-continued\n"
+    },
+    "out/outer_always.txt": {
+      "exists": true,
+      "exact_content": "outer-always\n"
+    },
+    "out/outer_rescue.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": false
+}

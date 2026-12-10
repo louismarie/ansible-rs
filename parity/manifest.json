@@ -986,6 +986,246 @@
       "category": "ssh",
       "description": "Full Pass 8 live Docker OpenSSH production stack combining wait_for_connection, git checkout, validated template, hardlink, and version/urlsplit/human_to_bytes filters",
       "fixture": "fixtures/164_ssh_live_full_pass8_production_deploy_stack.json"
+    },
+    {
+      "id": "165_module_cron_file_schedule_and_special_times_live",
+      "category": "modules",
+      "description": "ansible.builtin.cron cron_file schedule fields, dom/dow aliases, and all special_time values verified live against ansible-core",
+      "fixture": "fixtures/165_module_cron_file_schedule_and_special_times_live.json"
+    },
+    {
+      "id": "166_module_cron_env_vars_insertafter_insertbefore_live",
+      "category": "modules",
+      "description": "ansible.builtin.cron env=true with name/value, insertafter, insertbefore, update, and absent verified live against ansible-core",
+      "fixture": "fixtures/166_module_cron_env_vars_insertafter_insertbefore_live.json"
+    },
+    {
+      "id": "167_module_cron_disabled_toggle_and_marker_adoption_live",
+      "category": "modules",
+      "description": "ansible.builtin.cron disabled toggle, #Ansible marker idempotency, and adopting unmanaged job lines verified live against ansible-core",
+      "fixture": "fixtures/167_module_cron_disabled_toggle_and_marker_adoption_live.json"
+    },
+    {
+      "id": "168_module_cron_absent_deletes_empty_file_live",
+      "category": "modules",
+      "description": "ansible.builtin.cron removing last job deletes empty cron_file and stays idempotent verified live against ansible-core",
+      "fixture": "fixtures/168_module_cron_absent_deletes_empty_file_live.json"
+    },
+    {
+      "id": "169_module_cron_validation_errors_live",
+      "category": "modules",
+      "description": "ansible.builtin.cron parameter validation errors (special_time+minute, cron_file without user, insertafter without env) live against ansible-core",
+      "fixture": "fixtures/169_module_cron_validation_errors_live.json"
+    },
+    {
+      "id": "170_module_cron_mixed_envs_and_jobs_check_diff_live",
+      "category": "modules",
+      "description": "ansible.builtin.cron mixed production cron_file with env vars, enabled/disabled/special_time jobs, check/diff, and idempotency live against ansible-core",
+      "fixture": "fixtures/170_module_cron_mixed_envs_and_jobs_check_diff_live.json"
+    },
+    {
+      "id": "171_ssh_live_cron_file_etc_crond_and_user_crontab",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH parity for cron_file (env, disabled, special_time, absent) and isolated user crontab management",
+      "fixture": "fixtures/171_ssh_live_cron_file_etc_crond_and_user_crontab.json"
+    },
+    {
+      "id": "172_module_cron_backup_and_return_lists_live",
+      "category": "modules",
+      "description": "ansible.builtin.cron return values (jobs, envs, cron_file) and idempotent re-check verified live against ansible-core",
+      "fixture": "fixtures/172_module_cron_backup_and_return_lists_live.json"
+    },
+    {
+      "id": "173_module_unarchive_tar_gz_remote_and_controller_live",
+      "category": "modules",
+      "description": "Pure-Rust unarchive .tar.gz with remote_src=false and remote_src=true, list_files, and idempotent re-run live against ansible-core",
+      "fixture": "fixtures/173_module_unarchive_tar_gz_remote_and_controller_live.json"
+    },
+    {
+      "id": "174_module_unarchive_tar_bz2_and_exclude_live",
+      "category": "modules",
+      "description": "Pure-Rust unarchive .tar.bz2 decompression with exclude list and idempotent re-run live against ansible-core",
+      "fixture": "fixtures/174_module_unarchive_tar_bz2_and_exclude_live.json"
+    },
+    {
+      "id": "175_module_unarchive_tar_xz_and_creates_live",
+      "category": "modules",
+      "description": "Pure-Rust unarchive .tar.xz decompression with creates guard skipping second extraction live against ansible-core",
+      "fixture": "fixtures/175_module_unarchive_tar_xz_and_creates_live.json"
+    },
+    {
+      "id": "176_module_unarchive_zip_exclude_and_mode_live",
+      "category": "modules",
+      "description": "Pure-Rust unarchive .zip with exclude list, explicit mode 0755, list_files, and idempotency live against ansible-core",
+      "fixture": "fixtures/176_module_unarchive_zip_exclude_and_mode_live.json"
+    },
+    {
+      "id": "177_module_unarchive_mode_override_idempotent_live",
+      "category": "modules",
+      "description": "Pure-Rust unarchive flat .tar.gz with explicit mode 0640 and 2nd-run idempotency live against ansible-core",
+      "fixture": "fixtures/177_module_unarchive_mode_override_idempotent_live.json"
+    },
+    {
+      "id": "178_module_unarchive_check_mode_no_mutation_live",
+      "category": "modules",
+      "description": "Pure-Rust unarchive --check mode across tar.gz, tar.bz2, tar.xz, and zip reporting changed=true without mutating disk live against ansible-core",
+      "fixture": "fixtures/178_module_unarchive_check_mode_no_mutation_live.json"
+    },
+    {
+      "id": "179_module_unarchive_all_four_formats_roundtrip_live",
+      "category": "modules",
+      "description": "Pure-Rust unarchive extracting .tar.gz, .tar.bz2, .tar.xz, and .zip with controller+remote_src and exclude live against ansible-core",
+      "fixture": "fixtures/179_module_unarchive_all_four_formats_roundtrip_live.json"
+    },
+    {
+      "id": "180_ssh_live_unarchive_bz2_xz_zip_exclude_idempotent",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH parity for pure-Rust unarchive (.tar.gz, .tar.bz2, .tar.xz, .zip) with exclude, mode, remote_src, and idempotency",
+      "fixture": "fixtures/180_ssh_live_unarchive_bz2_xz_zip_exclude_idempotent.json"
+    },
+    {
+      "id": "181_module_synchronize_local_push_recursive_perms_live",
+      "category": "modules",
+      "description": "ansible.posix.synchronize local recursive directory push preserving nested files, executable modes, checksum, check/diff, and idempotency live against ansible.posix",
+      "fixture": "fixtures/181_module_synchronize_local_push_recursive_perms_live.json"
+    },
+    {
+      "id": "182_module_synchronize_local_delete_stale_files_live",
+      "category": "modules",
+      "description": "ansible.posix.synchronize delete=true removing extraneous files and nested dirs vs delete=false preserving them live against ansible.posix",
+      "fixture": "fixtures/182_module_synchronize_local_delete_stale_files_live.json"
+    },
+    {
+      "id": "183_module_synchronize_trailing_slash_semantics_live",
+      "category": "modules",
+      "description": "ansible.posix.synchronize trailing-slash vs non-trailing-slash directory semantics verified live against ansible.posix",
+      "fixture": "fixtures/183_module_synchronize_trailing_slash_semantics_live.json"
+    },
+    {
+      "id": "184_module_synchronize_single_file_and_update_live",
+      "category": "modules",
+      "description": "ansible.posix.synchronize single-file transfer, content checksum update, and permission sync live against ansible.posix",
+      "fixture": "fixtures/184_module_synchronize_single_file_and_update_live.json"
+    },
+    {
+      "id": "185_module_synchronize_rsync_opts_exclude_live",
+      "category": "modules",
+      "description": "ansible.posix.synchronize rsync_opts --exclude filters preserving excluded files live against ansible.posix",
+      "fixture": "fixtures/185_module_synchronize_rsync_opts_exclude_live.json"
+    },
+    {
+      "id": "186_module_synchronize_local_pull_mode_live",
+      "category": "modules",
+      "description": "ansible.posix.synchronize mode=pull with delete=true, recursive=true, checksum=true, and idempotency live against ansible.posix",
+      "fixture": "fixtures/186_module_synchronize_local_pull_mode_live.json"
+    },
+    {
+      "id": "187_ssh_live_synchronize_push_delete_perms_idempotent",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH parity for ansible.posix.synchronize push with nested dirs, delete=true, checksum=true, and run-2 changed=0",
+      "fixture": "fixtures/187_ssh_live_synchronize_push_delete_perms_idempotent.json"
+    },
+    {
+      "id": "188_ssh_live_synchronize_pull_mode_bidirectional",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH parity for ansible.posix.synchronize mode=pull mirroring remote generated tree back to controller",
+      "fixture": "fixtures/188_ssh_live_synchronize_pull_mode_bidirectional.json"
+    },
+    {
+      "id": "189_controlflow_nested_block_rescue_always_failed_vars_live",
+      "category": "control_flow",
+      "description": "Nested 2-level block/rescue/always propagating ansible_failed_task and ansible_failed_result past inner always live against ansible-core",
+      "fixture": "fixtures/189_controlflow_nested_block_rescue_always_failed_vars_live.json"
+    },
+    {
+      "id": "190_controlflow_nested_block_inner_rescued_skips_outer_rescue_live",
+      "category": "control_flow",
+      "description": "Nested block where inner rescue succeeds so outer rescue is skipped while both always sections run live against ansible-core",
+      "fixture": "fixtures/190_controlflow_nested_block_inner_rescued_skips_outer_rescue_live.json"
+    },
+    {
+      "id": "191_controlflow_block_rescue_inside_role_and_include_tasks_live",
+      "category": "control_flow",
+      "description": "Nested block/rescue/always inside roles and include_tasks with ansible_failed_task/result live against ansible-core",
+      "fixture": "fixtures/191_controlflow_block_rescue_inside_role_and_include_tasks_live.json"
+    },
+    {
+      "id": "192_controlflow_block_rescue_fails_and_always_still_runs_live",
+      "category": "control_flow",
+      "description": "When both block and rescue fail, always still executes and host ends with failed=1 rescued=1 live against ansible-core",
+      "fixture": "fixtures/192_controlflow_block_rescue_fails_and_always_still_runs_live.json"
+    },
+    {
+      "id": "193_controlflow_any_errors_fatal_play_and_block_live",
+      "category": "control_flow",
+      "description": "any_errors_fatal=true aborts play immediately for all remaining healthy hosts upon first failure live against ansible-core",
+      "fixture": "fixtures/193_controlflow_any_errors_fatal_play_and_block_live.json"
+    },
+    {
+      "id": "194_controlflow_any_errors_fatal_rescued_does_not_abort_live",
+      "category": "control_flow",
+      "description": "any_errors_fatal=true does NOT abort play when failure is caught by block/rescue live against ansible-core",
+      "fixture": "fixtures/194_controlflow_any_errors_fatal_rescued_does_not_abort_live.json"
+    },
+    {
+      "id": "195_controlflow_max_fail_percentage_threshold_boundary_live",
+      "category": "control_flow",
+      "description": "max_fail_percentage=25 allows 1/4 (25%) failure to continue, then aborts when 2/4 (50% > 25%) fail live against ansible-core",
+      "fixture": "fixtures/195_controlflow_max_fail_percentage_threshold_boundary_live.json"
+    },
+    {
+      "id": "196_controlflow_run_once_delegate_to_and_delegate_facts_true_live",
+      "category": "control_flow",
+      "description": "run_once=true combined with delegate_to and delegate_facts=true vs false propagating register while scoping facts live against ansible-core",
+      "fixture": "fixtures/196_controlflow_run_once_delegate_to_and_delegate_facts_true_live.json"
+    },
+    {
+      "id": "197_controlflow_delegate_facts_setup_and_register_live",
+      "category": "control_flow",
+      "description": "delegate_to with delegate_facts=true scoping per-host facts onto delegated target while keeping register on original host live against ansible-core",
+      "fixture": "fixtures/197_controlflow_delegate_facts_setup_and_register_live.json"
+    },
+    {
+      "id": "198_controlflow_meta_flush_handlers_and_noop_live",
+      "category": "control_flow",
+      "description": "ansible.builtin.meta flush_handlers mid-play ordering and noop verified live against ansible-core",
+      "fixture": "fixtures/198_controlflow_meta_flush_handlers_and_noop_live.json"
+    },
+    {
+      "id": "199_controlflow_meta_end_host_inside_block_live",
+      "category": "control_flow",
+      "description": "ansible.builtin.meta end_host inside block/rescue/always cleanly terminates target host without triggering rescue or always live against ansible-core",
+      "fixture": "fixtures/199_controlflow_meta_end_host_inside_block_live.json"
+    },
+    {
+      "id": "200_controlflow_meta_end_play_and_clear_facts_live",
+      "category": "control_flow",
+      "description": "ansible.builtin.meta clear_facts clearing gathered facts while preserving set_fact/register followed by end_play live against ansible-core",
+      "fixture": "fixtures/200_controlflow_meta_end_play_and_clear_facts_live.json"
+    },
+    {
+      "id": "201_controlflow_changed_when_failed_when_loop_results_live",
+      "category": "control_flow",
+      "description": "changed_when and failed_when over loop + register + results inspection verified live against ansible-core",
+      "fixture": "fixtures/201_controlflow_changed_when_failed_when_loop_results_live.json"
+    },
+    {
+      "id": "202_controlflow_loop_failed_when_inside_block_rescue_live",
+      "category": "control_flow",
+      "description": "Looped task failing via custom failed_when caught by block/rescue inspecting ansible_failed_task and always cleanup live against ansible-core",
+      "fixture": "fixtures/202_controlflow_loop_failed_when_inside_block_rescue_live.json"
+    },
+    {
+      "id": "203_playbook_multi_role_web_app_config_local_live",
+      "category": "playbook",
+      "description": "End-to-end 3-role (config + app + web) stack combining unarchive (.tar.bz2), synchronize, cron, nested block/rescue/always, and meta flush_handlers live against ansible-core",
+      "fixture": "fixtures/203_playbook_multi_role_web_app_config_local_live.json"
+    },
+    {
+      "id": "204_ssh_live_multi_role_web_app_config_deploy_stack",
+      "category": "ssh",
+      "description": "End-to-end Pass 9 live Docker OpenSSH multi-role (config+app+web) deployment combining unarchive (.tar.bz2), synchronize, cron, block/rescue/always, meta flush_handlers, and loop changed_when",
+      "fixture": "fixtures/204_ssh_live_multi_role_web_app_config_deploy_stack.json"
     }
   ]
 }

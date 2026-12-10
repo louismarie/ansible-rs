@@ -1,0 +1,38 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "srv/src/bin",
+    "srv/src/conf",
+    "srv/dest"
+  ],
+  "preseed_files": {
+    "srv/src/README.md": "# Service\n",
+    "srv/src/conf/app.toml": "port = 8080\n",
+    "srv/src/bin/start.sh": "#!/bin/sh\necho start\n"
+  },
+  "playbook": "- name: Synchronize local directory preserving permissions\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Make start.sh executable in source\n      ansible.builtin.file:\n        path: /srv/src/bin/start.sh\n        mode: \"0755\"\n    - name: Mirror /srv/src/ into /srv/dest/\n      ansible.posix.synchronize:\n        src: /srv/src/\n        dest: /srv/dest/\n        recursive: true\n        archive: true\n        checksum: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "srv/dest/README.md": {
+      "exists": true,
+      "exact_content": "# Service\n"
+    },
+    "srv/dest/conf/app.toml": {
+      "exists": true,
+      "exact_content": "port = 8080\n"
+    },
+    "srv/dest/bin/start.sh": {
+      "exists": true,
+      "mode": "0755",
+      "exact_content": "#!/bin/sh\necho start\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

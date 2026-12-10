@@ -1,0 +1,16 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "etc/cron.d"
+  ],
+  "playbook": "- name: Verify cron validation errors match upstream ansible-core\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Reject special_time combined with minute\n      ansible.builtin.cron:\n        name: bad_special\n        special_time: daily\n        minute: \"5\"\n        user: root\n        job: /bin/true\n        cron_file: /etc/cron.d/val_test\n      ignore_errors: true\n      register: err_special\n    - name: Reject cron_file without user\n      ansible.builtin.cron:\n        name: bad_no_user\n        minute: \"5\"\n        job: /bin/true\n        cron_file: /etc/cron.d/val_test\n      ignore_errors: true\n      register: err_user\n    - name: Reject insertafter when env is false\n      ansible.builtin.cron:\n        name: bad_insertafter\n        insertafter: PATH\n        user: root\n        job: /bin/true\n        cron_file: /etc/cron.d/val_test\n      ignore_errors: true\n      register: err_ins\n    - name: Assert all 3 invalid invocations failed cleanly\n      ansible.builtin.assert:\n        that:\n          - err_special.failed\n          - err_user.failed\n          - err_ins.failed\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 0,
+      "failed": 0,
+      "ignored": 3
+    }
+  },
+  "verify_idempotent": true
+}

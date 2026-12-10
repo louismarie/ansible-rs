@@ -1,0 +1,54 @@
+{
+  "inventory": "[fleet]\nh1 ansible_connection=local\nh2 ansible_connection=local\nh3 ansible_connection=local\nh4 ansible_connection=local\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "expect_nonzero_exit": true,
+  "playbook": "- name: Verify strict > boundary for max_fail_percentage=25\n  hosts: fleet\n  gather_facts: false\n  max_fail_percentage: 25\n  tasks:\n    - name: Step 1 fails only h1 (1/4 = 25% <= 25% -> must continue)\n      ansible.builtin.fail:\n        msg: \"h1 failed\"\n      when: inventory_hostname == 'h1'\n    - name: Step 2 runs on remaining 3 hosts\n      ansible.builtin.copy:\n        content: \"step2-{{ inventory_hostname }}\n\"\n        dest: \"/out/s2_{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n    - name: Step 3 fails h2 (now 2/4 = 50% > 25% -> must abort play)\n      ansible.builtin.fail:\n        msg: \"h2 failed\"\n      when: inventory_hostname == 'h2'\n    - name: Step 4 must NOT run on h3 or h4 after threshold exceeded\n      ansible.builtin.copy:\n        content: \"step4-{{ inventory_hostname }}\n\"\n        dest: \"/out/s4_{{ inventory_hostname }}.txt\"\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "h1": {
+      "ok": 0,
+      "changed": 0,
+      "failed": 1
+    },
+    "h2": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 1,
+      "skipped": 1
+    },
+    "h3": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0,
+      "skipped": 2
+    },
+    "h4": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0,
+      "skipped": 2
+    }
+  },
+  "expected_files": {
+    "out/s2_h2.txt": {
+      "exists": true,
+      "exact_content": "step2-h2\n"
+    },
+    "out/s2_h3.txt": {
+      "exists": true,
+      "exact_content": "step2-h3\n"
+    },
+    "out/s2_h4.txt": {
+      "exists": true,
+      "exact_content": "step2-h4\n"
+    },
+    "out/s4_h3.txt": {
+      "exists": false
+    },
+    "out/s4_h4.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": false
+}

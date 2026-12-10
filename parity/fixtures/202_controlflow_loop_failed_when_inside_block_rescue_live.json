@@ -1,0 +1,29 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Looped failed_when inside block/rescue/always\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - block:\n        - name: check_services_loop\n          ansible.builtin.command: \"echo svc={{ item }}\"\n          loop:\n            - healthy\n            - degraded\n          register: svc_checks\n          changed_when: false\n          failed_when: \"'degraded' in stdout\"\n      rescue:\n        - name: Record rescued loop failure\n          ansible.builtin.copy:\n            content: \"failed_task={{ ansible_failed_task.name }}|items={{ svc_checks.results | length }}|failed_flag={{ svc_checks.failed }}\n\"\n            dest: /out/loop_rescue.txt\n            mode: \"0644\"\n      always:\n        - name: Always marker after loop rescue\n          ansible.builtin.copy:\n            content: \"always-ok\n\"\n            dest: /out/loop_always.txt\n            mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0,
+      "rescued": 1
+    }
+  },
+  "expected_files": {
+    "out/loop_rescue.txt": {
+      "exists": true,
+      "exact_content": "failed_task=check_services_loop|items=2|failed_flag=True\n"
+    },
+    "out/loop_always.txt": {
+      "exists": true,
+      "exact_content": "always-ok\n"
+    }
+  },
+  "verify_idempotent": false,
+  "options": {
+    "allow_commands": true
+  }
+}

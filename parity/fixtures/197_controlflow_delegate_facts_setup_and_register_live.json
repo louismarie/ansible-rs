@@ -1,0 +1,21 @@
+{
+  "inventory": "[app]\napp1 ansible_connection=local\n[lb]\nlb1 ansible_connection=local\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Delegate facts onto lb1 from play targeting app\n  hosts: app\n  gather_facts: false\n  tasks:\n    - name: Set lb1-scoped fact from app1\n      ansible.builtin.set_fact:\n        lb_backend: \"app1:8080\"\n      delegate_to: lb1\n      delegate_facts: true\n      register: lb_reg\n    - name: Verify app1 does not have lb_backend directly but sees hostvars['lb1'] and register\n      ansible.builtin.copy:\n        content: \"self={{ lb_backend | default('ABSENT') }}|lb1={{ hostvars['lb1'].lb_backend }}|reg={{ lb_reg.ansible_facts.lb_backend }}\n\"\n        dest: /out/delegate_check.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "app1": {
+      "ok": 2,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/delegate_check.txt": {
+      "exists": true,
+      "exact_content": "self=ABSENT|lb1=app1:8080|reg=app1:8080\n"
+    }
+  },
+  "verify_idempotent": true
+}

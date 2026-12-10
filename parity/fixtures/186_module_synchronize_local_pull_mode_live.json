@@ -1,0 +1,34 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "srv/remote_data/sub",
+    "srv/local_backup"
+  ],
+  "preseed_files": {
+    "srv/remote_data/state.json": "{\"ok\":true}\n",
+    "srv/remote_data/sub/part.txt": "chunk-1\n",
+    "srv/local_backup/obsolete.txt": "old-backup\n"
+  },
+  "playbook": "- name: Synchronize pull mode with delete and checksum\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Pull remote_data into local_backup\n      ansible.posix.synchronize:\n        mode: pull\n        src: /srv/remote_data/\n        dest: /srv/local_backup/\n        delete: true\n        recursive: true\n        checksum: true\n        archive: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "srv/local_backup/state.json": {
+      "exists": true,
+      "exact_content": "{\"ok\":true}\n"
+    },
+    "srv/local_backup/sub/part.txt": {
+      "exists": true,
+      "exact_content": "chunk-1\n"
+    },
+    "srv/local_backup/obsolete.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": true
+}

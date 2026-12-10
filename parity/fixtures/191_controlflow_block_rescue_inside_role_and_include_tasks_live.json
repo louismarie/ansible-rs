@@ -1,0 +1,38 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "inline_files": {
+    "roles/resilient/tasks/main.yml": "- name: Role outer block wrapping include_tasks\n  block:\n    - name: Include failing subtask file\n      ansible.builtin.include_tasks: sub_fail.yml\n  rescue:\n    - name: Role rescue catches included failure\n      ansible.builtin.copy:\n        content: \"role-rescued:{{ ansible_failed_task.name }}:{{ ansible_failed_result.msg }}\n\"\n        dest: /out/role_rescue.txt\n        mode: \"0644\"\n  always:\n    - name: Role always finalizer\n      ansible.builtin.copy:\n        content: \"role-always-done\n\"\n        dest: /out/role_always.txt\n        mode: \"0644\"\n",
+    "roles/resilient/tasks/sub_fail.yml": "- name: Included inner block\n  block:\n    - name: included_fail_task\n      ansible.builtin.fail:\n        msg: \"sub-boom\"\n  always:\n    - name: Included always marker\n      ansible.builtin.copy:\n        content: \"inc-always\n\"\n        dest: /out/inc_always.txt\n        mode: \"0644\"\n"
+  },
+  "playbook": "- name: Nested block/rescue/always across role and include_tasks\n  hosts: localhost\n  gather_facts: false\n  roles:\n    - resilient\n  post_tasks:\n    - name: Post task runs after rescued role\n      ansible.builtin.copy:\n        content: \"post-ok\n\"\n        dest: /out/post.txt\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 4,
+      "failed": 0,
+      "rescued": 1
+    }
+  },
+  "expected_files": {
+    "out/inc_always.txt": {
+      "exists": true,
+      "exact_content": "inc-always\n"
+    },
+    "out/role_rescue.txt": {
+      "exists": true,
+      "exact_content": "role-rescued:included_fail_task:sub-boom\n"
+    },
+    "out/role_always.txt": {
+      "exists": true,
+      "exact_content": "role-always-done\n"
+    },
+    "out/post.txt": {
+      "exists": true,
+      "exact_content": "post-ok\n"
+    }
+  },
+  "verify_idempotent": false
+}

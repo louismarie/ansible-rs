@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "out"
+  ],
+  "playbook": "- name: Verify meta flush_handlers runs handler before dependent task\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Write config and notify reload\n      ansible.builtin.copy:\n        content: \"v1\n\"\n        dest: /out/app.conf\n        mode: \"0644\"\n      notify: write_reloaded\n    - name: No-op meta task\n      ansible.builtin.meta: noop\n    - name: Flush handlers immediately\n      ansible.builtin.meta: flush_handlers\n    - name: Verify handler file exists right after flush\n      ansible.builtin.stat:\n        path: /out/reloaded.flag\n      register: st_flag\n    - name: Write verification proof\n      ansible.builtin.copy:\n        content: \"flushed={{ st_flag.stat.exists | bool }}\n\"\n        dest: /out/verify.txt\n        mode: \"0644\"\n  handlers:\n    - name: write_reloaded\n      ansible.builtin.copy:\n        content: \"reloaded\n\"\n        dest: /out/reloaded.flag\n        mode: \"0644\"\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/reloaded.flag": {
+      "exists": true,
+      "exact_content": "reloaded\n"
+    },
+    "out/verify.txt": {
+      "exists": true,
+      "exact_content": "flushed=True\n"
+    }
+  },
+  "verify_idempotent": true
+}

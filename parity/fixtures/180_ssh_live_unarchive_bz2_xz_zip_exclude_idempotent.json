@@ -1,0 +1,22 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "preseed_archives": {
+    "files/ssh_bz2.tar.bz2": {
+      "bz2/app.txt": "from-bz2\n",
+      "bz2/skip.tmp": "ignore\n"
+    },
+    "files/ssh_xz.tar.xz": {
+      "xz/data.txt": "from-xz\n"
+    },
+    "files/ssh_zip.zip": {
+      "zipped/run.sh": "#!/bin/sh\necho zip-ok\n"
+    }
+  },
+  "playbook": "- name: Live SSH pure-Rust unarchive across tar.bz2, tar.xz, and zip\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Ensure extraction target directories\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}/{{ item }}\"\n        state: directory\n        mode: \"0755\"\n      loop:\n        - out_bz2\n        - out_xz\n        - out_zip\n    - name: Extract controller tar.bz2 over SSH with exclude\n      ansible.builtin.unarchive:\n        src: ssh_bz2.tar.bz2\n        dest: \"{{ ssh_root }}/out_bz2\"\n        exclude:\n          - bz2/skip.tmp\n    - name: Extract controller tar.xz over SSH\n      ansible.builtin.unarchive:\n        src: ssh_xz.tar.xz\n        dest: \"{{ ssh_root }}/out_xz\"\n    - name: Extract controller zip over SSH with mode 0755\n      ansible.builtin.unarchive:\n        src: ssh_zip.zip\n        dest: \"{{ ssh_root }}/out_zip\"\n        mode: \"0755\"\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/out_bz2/bz2/app.txt",
+    "/srv/app/out_xz/xz/data.txt",
+    "/srv/app/out_zip/zipped/run.sh"
+  ]
+}

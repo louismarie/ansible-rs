@@ -745,6 +745,24 @@ pub fn run_playbook(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostTaskOutcome {
+    Ok,
+    Failed,
+    HostEnded,
+}
+
+#[derive(Debug, Clone)]
+struct CachedRunOnce {
+    facts: BTreeMap<String, Value>,
+    is_gathered_facts: bool,
+    no_log: bool,
+    delegate_facts: bool,
+    registered: Option<(String, Value)>,
+    notify: Vec<String>,
+    failed: bool,
+}
+
 struct PlayState<'a> {
     inventory: &'a Inventory,
     play: &'a Play,
@@ -1049,6 +1067,20 @@ impl PlayState<'_> {
                                 {
                                     self.active_hosts.remove(&h);
                                     self.notified.remove(&h);
+                                }
+                            }
+                        }
+                        "clear_facts" => {
+                            let hosts_snapshot: Vec<String> =
+                                self.active_hosts.iter().cloned().collect();
+                            for h in hosts_snapshot {
+                                let vars =
+                                    self.resolve_host_vars(&h, &merged_vars, inherited_overrides);
+                                let _lg = self.enter_lookup_guard(&vars);
+                                if effective_when.is_empty()
+                                    || self.engine.eval_when(&effective_when, &vars)?
+                                {
+                                    self.gathered_facts.remove(&h);
                                 }
                             }
                         }
@@ -1502,10 +1534,10 @@ impl PlayState<'_> {
                     let file_spec = extract_file_arg(&rendered_args, "include_tasks")?;
                     let loaded = self.load_tasks_file(&file_spec)?;
                     for sub in &loaded {
-                        if *self.play_ended {
+                        if *self.play_ended || !self.active_hosts.contains(&host) {
                             break;
                         }
-                        let failed = self.run_task_on_specific_host(
+                        match self.run_task_on_specific_host(
                             &host,
                             sub,
                             effective_tags,
@@ -1514,12 +1546,15 @@ impl PlayState<'_> {
                             &[],
                             effective_no_log,
                             effective_any_errors_fatal,
-                        )?;
-                        if failed {
-                            any_failed = true;
-                            self.active_hosts.remove(&host);
-                            self.batch_failed_hosts.insert(host.clone());
-                            break;
+                        )? {
+                            HostTaskOutcome::Ok => {}
+                            HostTaskOutcome::HostEnded => break,
+                            HostTaskOutcome::Failed => {
+                                any_failed = true;
+                                self.active_hosts.remove(&host);
+                                self.batch_failed_hosts.insert(host.clone());
+                                break;
+                            }
                         }
                     }
                     if !self.active_hosts.contains(&host) || *self.play_ended {
@@ -1547,10 +1582,10 @@ impl PlayState<'_> {
                 let file_spec = extract_file_arg(&rendered_args, "include_tasks")?;
                 let loaded = self.load_tasks_file(&file_spec)?;
                 for sub in &loaded {
-                    if *self.play_ended {
+                    if *self.play_ended || !self.active_hosts.contains(&host) {
                         break;
                     }
-                    let failed = self.run_task_on_specific_host(
+                    match self.run_task_on_specific_host(
                         &host,
                         sub,
                         effective_tags,
@@ -1559,12 +1594,15 @@ impl PlayState<'_> {
                         &[],
                         effective_no_log,
                         effective_any_errors_fatal,
-                    )?;
-                    if failed {
-                        any_failed = true;
-                        self.active_hosts.remove(&host);
-                        self.batch_failed_hosts.insert(host.clone());
-                        break;
+                    )? {
+                        HostTaskOutcome::Ok => {}
+                        HostTaskOutcome::HostEnded => break,
+                        HostTaskOutcome::Failed => {
+                            any_failed = true;
+                            self.active_hosts.remove(&host);
+                            self.batch_failed_hosts.insert(host.clone());
+                            break;
+                        }
                     }
                 }
             }
@@ -1787,18 +1825,258 @@ impl PlayState<'_> {
     ) -> Result<(), AnsibleError> {
         let hosts_snapshot: Vec<String> = self.active_hosts.iter().cloned().collect();
         let mut any_unrescued_failure = false;
+        let mut block_run_once_cache: BTreeMap<usize, CachedRunOnce> = BTreeMap::new();
+
+        // Upstream `linear` strategy with `any_errors_fatal: true`: when ANY host fails a task
+        // inside a `block`, all other active hosts in the batch are marked failed by the play
+        // iterator so they stop the remaining `block` tasks and transition into `rescue` (if
+        // present) together, while only actually-failed hosts increment `rescued`.
+        if inherited_any_errors_fatal {
+            let mut actually_failed: BTreeSet<String> = BTreeSet::new();
+            let mut ended_hosts: BTreeSet<String> = BTreeSet::new();
+            let mut any_block_failed = false;
+
+            for (b_idx, btask) in block.iter().enumerate() {
+                if *self.play_ended {
+                    break;
+                }
+                let mut step_failed = false;
+                for host in &hosts_snapshot {
+                    if *self.play_ended
+                        || ended_hosts.contains(host)
+                        || !self.active_hosts.contains(host)
+                    {
+                        continue;
+                    }
+                    if btask.run_once && matches!(btask.action, TaskAction::Module { .. }) {
+                        if let Some(cached) = block_run_once_cache.get(&b_idx) {
+                            self.propagate_cached_run_once(host, cached);
+                            if cached.failed {
+                                actually_failed.insert(host.clone());
+                                self.populate_failed_task_vars(host);
+                                step_failed = true;
+                            }
+                            continue;
+                        }
+                        let outcome_state = self.run_task_on_specific_host_with_capture(
+                            host,
+                            btask,
+                            inherited_tags,
+                            inherited_vars,
+                            inherited_overrides,
+                            inherited_when,
+                            inherited_no_log,
+                            false,
+                        )?;
+                        if let Some(cached) = outcome_state.1 {
+                            block_run_once_cache.insert(b_idx, cached);
+                        }
+                        match outcome_state.0 {
+                            HostTaskOutcome::Ok => {}
+                            HostTaskOutcome::HostEnded => {
+                                ended_hosts.insert(host.clone());
+                            }
+                            HostTaskOutcome::Failed => {
+                                actually_failed.insert(host.clone());
+                                self.populate_failed_task_vars(host);
+                                step_failed = true;
+                            }
+                        }
+                        continue;
+                    }
+                    match self.run_task_on_specific_host(
+                        host,
+                        btask,
+                        inherited_tags,
+                        inherited_vars,
+                        inherited_overrides,
+                        inherited_when,
+                        inherited_no_log,
+                        false,
+                    )? {
+                        HostTaskOutcome::Ok => {}
+                        HostTaskOutcome::HostEnded => {
+                            ended_hosts.insert(host.clone());
+                        }
+                        HostTaskOutcome::Failed => {
+                            actually_failed.insert(host.clone());
+                            self.populate_failed_task_vars(host);
+                            step_failed = true;
+                        }
+                    }
+                }
+                if step_failed {
+                    any_block_failed = true;
+                    break;
+                }
+            }
+
+            let mut rescue_failed_hosts: BTreeSet<String> = BTreeSet::new();
+            let mut any_rescue_failed = false;
+            if any_block_failed && !rescue.is_empty() {
+                for host in &hosts_snapshot {
+                    if ended_hosts.contains(host) || !self.active_hosts.contains(host) {
+                        continue;
+                    }
+                    if actually_failed.contains(host) {
+                        if let Some(rec) = self.recap.get_mut(host) {
+                            rec.failed = rec.failed.saturating_sub(1);
+                            rec.rescued += 1;
+                        }
+                    }
+                }
+                for rtask in rescue {
+                    if *self.play_ended {
+                        break;
+                    }
+                    let mut step_failed = false;
+                    for host in &hosts_snapshot {
+                        if *self.play_ended
+                            || ended_hosts.contains(host)
+                            || rescue_failed_hosts.contains(host)
+                            || !self.active_hosts.contains(host)
+                        {
+                            continue;
+                        }
+                        match self.run_task_on_specific_host(
+                            host,
+                            rtask,
+                            inherited_tags,
+                            inherited_vars,
+                            inherited_overrides,
+                            inherited_when,
+                            inherited_no_log,
+                            false,
+                        )? {
+                            HostTaskOutcome::Ok => {}
+                            HostTaskOutcome::HostEnded => {
+                                ended_hosts.insert(host.clone());
+                            }
+                            HostTaskOutcome::Failed => {
+                                rescue_failed_hosts.insert(host.clone());
+                                step_failed = true;
+                            }
+                        }
+                    }
+                    if step_failed {
+                        any_rescue_failed = true;
+                        break;
+                    }
+                }
+            }
+
+            let mut always_failed_hosts: BTreeSet<String> = BTreeSet::new();
+            let mut any_always_failed = false;
+            for atask in always {
+                if *self.play_ended {
+                    break;
+                }
+                let mut step_failed = false;
+                for host in &hosts_snapshot {
+                    if *self.play_ended
+                        || ended_hosts.contains(host)
+                        || always_failed_hosts.contains(host)
+                        || !self.active_hosts.contains(host)
+                    {
+                        continue;
+                    }
+                    match self.run_task_on_specific_host(
+                        host,
+                        atask,
+                        inherited_tags,
+                        inherited_vars,
+                        inherited_overrides,
+                        inherited_when,
+                        inherited_no_log,
+                        false,
+                    )? {
+                        HostTaskOutcome::Ok => {}
+                        HostTaskOutcome::HostEnded => {
+                            ended_hosts.insert(host.clone());
+                        }
+                        HostTaskOutcome::Failed => {
+                            always_failed_hosts.insert(host.clone());
+                            step_failed = true;
+                        }
+                    }
+                }
+                if step_failed {
+                    any_always_failed = true;
+                    break;
+                }
+            }
+
+            let unrescued_block = any_block_failed && rescue.is_empty();
+            if unrescued_block || any_rescue_failed || any_always_failed {
+                for host in &hosts_snapshot {
+                    if ended_hosts.contains(host) {
+                        continue;
+                    }
+                    if unrescued_block
+                        || rescue_failed_hosts.contains(host)
+                        || always_failed_hosts.contains(host)
+                    {
+                        self.active_hosts.remove(host);
+                        self.batch_failed_hosts.insert(host.clone());
+                    }
+                }
+                *self.play_ended = true;
+                *self.abort_remaining_batches = true;
+                self.check_max_fail_percentage();
+            }
+            return Ok(());
+        }
+
         for host in hosts_snapshot {
-            if *self.play_ended {
+            if *self.play_ended || !self.active_hosts.contains(&host) {
                 break;
             }
             let mut block_failed = false;
+            let mut host_ended = false;
 
             // Run block tasks sequentially on this host.
-            for btask in block {
+            for (b_idx, btask) in block.iter().enumerate() {
                 if *self.play_ended || !self.active_hosts.contains(&host) {
                     break;
                 }
-                let f = self.run_task_on_specific_host(
+                if btask.run_once && matches!(btask.action, TaskAction::Module { .. }) {
+                    if let Some(cached) = block_run_once_cache.get(&b_idx) {
+                        self.propagate_cached_run_once(&host, cached);
+                        if cached.failed {
+                            block_failed = true;
+                            self.populate_failed_task_vars(&host);
+                            break;
+                        }
+                        continue;
+                    }
+                    let outcome_state = self.run_task_on_specific_host_with_capture(
+                        &host,
+                        btask,
+                        inherited_tags,
+                        inherited_vars,
+                        inherited_overrides,
+                        inherited_when,
+                        inherited_no_log,
+                        false,
+                    )?;
+                    if let Some(cached) = outcome_state.1 {
+                        block_run_once_cache.insert(b_idx, cached);
+                    }
+                    match outcome_state.0 {
+                        HostTaskOutcome::Ok => {}
+                        HostTaskOutcome::HostEnded => {
+                            host_ended = true;
+                            break;
+                        }
+                        HostTaskOutcome::Failed => {
+                            block_failed = true;
+                            self.populate_failed_task_vars(&host);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                match self.run_task_on_specific_host(
                     &host,
                     btask,
                     inherited_tags,
@@ -1807,37 +2085,23 @@ impl PlayState<'_> {
                     inherited_when,
                     inherited_no_log,
                     false,
-                )?;
-                if f {
-                    block_failed = true;
-                    // Populate `ansible_failed_task` and `ansible_failed_result` (including module data) for rescue tasks.
-                    if let Some(last_rec) = self.tasks_log.iter().rev().find(|r| r.host == host) {
-                        let mut failed_task = Map::new();
-                        failed_task
-                            .insert("name".to_string(), Value::String(last_rec.task.clone()));
-                        failed_task
-                            .insert("action".to_string(), Value::String(last_rec.module.clone()));
-                        let mut failed_res = Map::new();
-                        for (dk, dv) in &last_rec.data {
-                            failed_res.insert(dk.clone(), dv.clone());
-                        }
-                        failed_res.insert("failed".to_string(), Value::Bool(last_rec.failed));
-                        failed_res.insert("changed".to_string(), Value::Bool(last_rec.changed));
-                        if let Some(m) = &last_rec.msg {
-                            failed_res.insert("msg".to_string(), Value::String(m.clone()));
-                        }
-                        let entry = self.host_facts.entry(host.clone()).or_default();
-                        entry.insert(
-                            "ansible_failed_task".to_string(),
-                            Value::Object(failed_task),
-                        );
-                        entry.insert(
-                            "ansible_failed_result".to_string(),
-                            Value::Object(failed_res),
-                        );
+                )? {
+                    HostTaskOutcome::Ok => {}
+                    HostTaskOutcome::HostEnded => {
+                        host_ended = true;
+                        break;
                     }
-                    break;
+                    HostTaskOutcome::Failed => {
+                        block_failed = true;
+                        self.populate_failed_task_vars(&host);
+                        break;
+                    }
                 }
+            }
+
+            // `meta: end_host` terminates the host immediately without entering rescue or always.
+            if host_ended {
+                continue;
             }
 
             // If block failed, run rescue tasks (if any).
@@ -1851,10 +2115,10 @@ impl PlayState<'_> {
                     rec.rescued += 1;
                 }
                 for rtask in rescue {
-                    if *self.play_ended {
+                    if *self.play_ended || !self.active_hosts.contains(&host) {
                         break;
                     }
-                    let f = self.run_task_on_specific_host(
+                    match self.run_task_on_specific_host(
                         &host,
                         rtask,
                         inherited_tags,
@@ -1863,11 +2127,20 @@ impl PlayState<'_> {
                         inherited_when,
                         inherited_no_log,
                         false,
-                    )?;
-                    if f {
-                        rescue_failed = true;
-                        break;
+                    )? {
+                        HostTaskOutcome::Ok => {}
+                        HostTaskOutcome::HostEnded => {
+                            host_ended = true;
+                            break;
+                        }
+                        HostTaskOutcome::Failed => {
+                            rescue_failed = true;
+                            break;
+                        }
                     }
+                }
+                if host_ended {
+                    continue;
                 }
                 if !rescue_failed {
                     host_rescued = true;
@@ -1877,10 +2150,10 @@ impl PlayState<'_> {
             // Always run `always` tasks regardless of block/rescue outcome (still honoring block `when`).
             let mut always_failed = false;
             for atask in always {
-                if *self.play_ended {
+                if *self.play_ended || !self.active_hosts.contains(&host) {
                     break;
                 }
-                let f = self.run_task_on_specific_host(
+                match self.run_task_on_specific_host(
                     &host,
                     atask,
                     inherited_tags,
@@ -1889,11 +2162,20 @@ impl PlayState<'_> {
                     inherited_when,
                     inherited_no_log,
                     false,
-                )?;
-                if f {
-                    always_failed = true;
-                    break;
+                )? {
+                    HostTaskOutcome::Ok => {}
+                    HostTaskOutcome::HostEnded => {
+                        host_ended = true;
+                        break;
+                    }
+                    HostTaskOutcome::Failed => {
+                        always_failed = true;
+                        break;
+                    }
                 }
+            }
+            if host_ended {
+                continue;
             }
 
             if (block_failed && !host_rescued) || rescue_failed || always_failed {
@@ -1912,6 +2194,172 @@ impl PlayState<'_> {
         Ok(())
     }
 
+    fn populate_failed_task_vars(&mut self, host: &str) {
+        if let Some(last_rec) = self
+            .tasks_log
+            .iter()
+            .rev()
+            .find(|r| r.host == host && r.failed)
+        {
+            let mut failed_task = Map::new();
+            failed_task.insert("name".to_string(), Value::String(last_rec.task.clone()));
+            failed_task.insert("action".to_string(), Value::String(last_rec.module.clone()));
+            let mut failed_res = Map::new();
+            for (dk, dv) in &last_rec.data {
+                failed_res.insert(dk.clone(), dv.clone());
+            }
+            failed_res.insert("failed".to_string(), Value::Bool(last_rec.failed));
+            failed_res.insert("changed".to_string(), Value::Bool(last_rec.changed));
+            if let Some(m) = &last_rec.msg {
+                failed_res.insert("msg".to_string(), Value::String(m.clone()));
+            }
+            if !last_rec.item_results.is_empty() {
+                let items_json: Vec<Value> = last_rec
+                    .item_results
+                    .iter()
+                    .map(|ir| {
+                        let mut m = Map::new();
+                        m.insert("item".to_string(), ir.item.clone());
+                        m.insert("changed".to_string(), Value::Bool(ir.changed));
+                        m.insert("failed".to_string(), Value::Bool(ir.failed));
+                        m.insert("skipped".to_string(), Value::Bool(ir.skipped));
+                        if let Some(im) = &ir.msg {
+                            m.insert("msg".to_string(), Value::String(im.clone()));
+                        }
+                        for (k, v) in &ir.data {
+                            m.insert(k.clone(), v.clone());
+                        }
+                        Value::Object(m)
+                    })
+                    .collect();
+                failed_res.insert("results".to_string(), Value::Array(items_json));
+            }
+            let entry = self.host_facts.entry(host.to_string()).or_default();
+            entry.insert(
+                "ansible_failed_task".to_string(),
+                Value::Object(failed_task),
+            );
+            entry.insert(
+                "ansible_failed_result".to_string(),
+                Value::Object(failed_res),
+            );
+        }
+    }
+
+    fn propagate_cached_run_once(&mut self, other_host: &str, cached: &CachedRunOnce) {
+        if !cached.delegate_facts && !cached.facts.is_empty() {
+            let target_map = if cached.is_gathered_facts {
+                self.gathered_facts
+                    .entry(other_host.to_string())
+                    .or_default()
+            } else {
+                self.host_facts.entry(other_host.to_string()).or_default()
+            };
+            for (k, v) in &cached.facts {
+                target_map.insert(k.clone(), v.clone());
+                if cached.no_log {
+                    self.no_log_fact_keys
+                        .entry(other_host.to_string())
+                        .or_default()
+                        .insert(k.clone());
+                }
+            }
+        }
+        if let Some((reg_name, reg_val)) = &cached.registered {
+            self.host_facts
+                .entry(other_host.to_string())
+                .or_default()
+                .insert(reg_name.clone(), reg_val.clone());
+            if cached.no_log {
+                self.no_log_fact_keys
+                    .entry(other_host.to_string())
+                    .or_default()
+                    .insert(reg_name.clone());
+            }
+        }
+        if !cached.notify.is_empty() {
+            self.record_notifications(other_host, &cached.notify);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_task_on_specific_host_with_capture(
+        &mut self,
+        host: &str,
+        task: &TaskSpec,
+        inherited_tags: &[String],
+        inherited_vars: &BTreeMap<String, Value>,
+        inherited_overrides: &BTreeMap<String, Value>,
+        inherited_when: &[Value],
+        inherited_no_log: Option<&Value>,
+        inherited_any_errors_fatal: bool,
+    ) -> Result<(HostTaskOutcome, Option<CachedRunOnce>), AnsibleError> {
+        let mut effective_tags: Vec<String> = inherited_tags.to_vec();
+        effective_tags.extend(task.tags.iter().cloned());
+        let mut merged_vars = inherited_vars.clone();
+        for (k, v) in &task.vars {
+            merged_vars.insert(k.clone(), v.clone());
+        }
+        let mut effective_when: Vec<Value> = inherited_when.to_vec();
+        effective_when.extend(task.when.iter().cloned());
+        let effective_no_log = task.no_log.as_ref().or(inherited_no_log);
+
+        if let TaskAction::Module { name, .. } = &task.action {
+            if matches!(
+                name.as_str(),
+                "meta"
+                    | "import_tasks"
+                    | "include_tasks"
+                    | "include_vars"
+                    | "import_role"
+                    | "include_role"
+            ) {
+                let res = self.run_task_on_specific_host(
+                    host,
+                    task,
+                    inherited_tags,
+                    inherited_vars,
+                    inherited_overrides,
+                    inherited_when,
+                    inherited_no_log,
+                    inherited_any_errors_fatal,
+                )?;
+                return Ok((res, None));
+            }
+        }
+
+        if !should_run_tags(&effective_tags, &self.options.tags, &self.options.skip_tags) {
+            return Ok((HostTaskOutcome::Ok, None));
+        }
+
+        let outcome = self.execute_task_for_host_isolated(
+            host,
+            task,
+            &merged_vars,
+            inherited_overrides,
+            &effective_when,
+            effective_no_log,
+            false,
+        )?;
+        let cached = CachedRunOnce {
+            facts: outcome.new_facts.clone(),
+            is_gathered_facts: outcome.is_gathered_facts,
+            no_log: outcome.no_log,
+            delegate_facts: task.delegate_facts == Some(true),
+            registered: outcome.registered.clone(),
+            notify: outcome.notify.clone(),
+            failed: outcome.failed,
+        };
+        let failed = outcome.failed;
+        self.apply_host_outcome(outcome, false, false);
+        let st = if failed {
+            HostTaskOutcome::Failed
+        } else {
+            HostTaskOutcome::Ok
+        };
+        Ok((st, Some(cached)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_task_on_specific_host(
         &mut self,
@@ -1923,7 +2371,7 @@ impl PlayState<'_> {
         inherited_when: &[Value],
         inherited_no_log: Option<&Value>,
         inherited_any_errors_fatal: bool,
-    ) -> Result<bool, AnsibleError> {
+    ) -> Result<HostTaskOutcome, AnsibleError> {
         let mut effective_tags: Vec<String> = inherited_tags.to_vec();
         effective_tags.extend(task.tags.iter().cloned());
 
@@ -1965,6 +2413,17 @@ impl PlayState<'_> {
                                 {
                                     self.active_hosts.remove(host);
                                     self.notified.remove(host);
+                                    return Ok(HostTaskOutcome::HostEnded);
+                                }
+                            }
+                            "clear_facts" => {
+                                let vars =
+                                    self.resolve_host_vars(host, &merged_vars, inherited_overrides);
+                                let _lg = self.enter_lookup_guard(&vars);
+                                if effective_when.is_empty()
+                                    || self.engine.eval_when(&effective_when, &vars)?
+                                {
+                                    self.gathered_facts.remove(host);
                                 }
                             }
                             "noop" | "" => {}
@@ -1975,7 +2434,7 @@ impl PlayState<'_> {
                                 ));
                             }
                         }
-                        return Ok(false);
+                        return Ok(HostTaskOutcome::Ok);
                     }
                     "import_tasks" => {
                         let file_spec = extract_file_arg(args, "import_tasks")?;
@@ -1984,7 +2443,7 @@ impl PlayState<'_> {
                             if *self.play_ended {
                                 break;
                             }
-                            let failed = self.run_task_on_specific_host(
+                            let res = self.run_task_on_specific_host(
                                 host,
                                 sub,
                                 &effective_tags,
@@ -1994,11 +2453,11 @@ impl PlayState<'_> {
                                 effective_no_log,
                                 effective_any_errors_fatal,
                             )?;
-                            if failed {
-                                return Ok(true);
+                            if res != HostTaskOutcome::Ok {
+                                return Ok(res);
                             }
                         }
-                        return Ok(false);
+                        return Ok(HostTaskOutcome::Ok);
                     }
                     "include_tasks" => {
                         if !should_run_tags(
@@ -2006,7 +2465,7 @@ impl PlayState<'_> {
                             &self.options.tags,
                             &self.options.skip_tags,
                         ) {
-                            return Ok(false);
+                            return Ok(HostTaskOutcome::Ok);
                         }
                         let base_vars =
                             self.resolve_host_vars(host, &merged_vars, inherited_overrides);
@@ -2048,7 +2507,7 @@ impl PlayState<'_> {
                                     if *self.play_ended {
                                         break;
                                     }
-                                    let failed = self.run_task_on_specific_host(
+                                    let res = self.run_task_on_specific_host(
                                         host,
                                         sub,
                                         &effective_tags,
@@ -2058,12 +2517,12 @@ impl PlayState<'_> {
                                         effective_no_log,
                                         effective_any_errors_fatal,
                                     )?;
-                                    if failed {
-                                        return Ok(true);
+                                    if res != HostTaskOutcome::Ok {
+                                        return Ok(res);
                                     }
                                 }
                             }
-                            return Ok(false);
+                            return Ok(HostTaskOutcome::Ok);
                         }
                         let (cond_ok, rendered_args) = {
                             let _lg = self.enter_lookup_guard(&base_vars);
@@ -2077,10 +2536,10 @@ impl PlayState<'_> {
                             (ok, ra)
                         };
                         if !cond_ok {
-                            return Ok(false);
+                            return Ok(HostTaskOutcome::Ok);
                         }
                         let Some(rendered_args) = rendered_args else {
-                            return Ok(false);
+                            return Ok(HostTaskOutcome::Ok);
                         };
                         let file_spec = extract_file_arg(&rendered_args, "include_tasks")?;
                         let loaded = self.load_tasks_file(&file_spec)?;
@@ -2088,7 +2547,7 @@ impl PlayState<'_> {
                             if *self.play_ended {
                                 break;
                             }
-                            let failed = self.run_task_on_specific_host(
+                            let res = self.run_task_on_specific_host(
                                 host,
                                 sub,
                                 &effective_tags,
@@ -2098,11 +2557,11 @@ impl PlayState<'_> {
                                 effective_no_log,
                                 effective_any_errors_fatal,
                             )?;
-                            if failed {
-                                return Ok(true);
+                            if res != HostTaskOutcome::Ok {
+                                return Ok(res);
                             }
                         }
-                        return Ok(false);
+                        return Ok(HostTaskOutcome::Ok);
                     }
                     "include_vars" => {
                         if !should_run_tags(
@@ -2110,9 +2569,9 @@ impl PlayState<'_> {
                             &self.options.tags,
                             &self.options.skip_tags,
                         ) {
-                            return Ok(false);
+                            return Ok(HostTaskOutcome::Ok);
                         }
-                        return self.run_include_vars_on_host(
+                        let failed = self.run_include_vars_on_host(
                             host,
                             task,
                             args,
@@ -2120,7 +2579,12 @@ impl PlayState<'_> {
                             inherited_overrides,
                             &effective_when,
                             effective_no_log,
-                        );
+                        )?;
+                        return Ok(if failed {
+                            HostTaskOutcome::Failed
+                        } else {
+                            HostTaskOutcome::Ok
+                        });
                     }
                     "import_role" | "include_role" => {
                         if !should_run_tags(
@@ -2128,7 +2592,7 @@ impl PlayState<'_> {
                             &self.options.tags,
                             &self.options.skip_tags,
                         ) {
-                            return Ok(false);
+                            return Ok(HostTaskOutcome::Ok);
                         }
                         let role_name = extract_role_name_arg(args, name)?;
                         let rref = RoleRef {
@@ -2138,6 +2602,7 @@ impl PlayState<'_> {
                             tags: Vec::new(),
                         };
                         let prev_active = self.active_hosts.clone();
+                        let prev_batch_failed = self.batch_failed_hosts.contains(host);
                         self.active_hosts.clear();
                         self.active_hosts.insert(host.to_string());
                         self.run_role(
@@ -2150,9 +2615,20 @@ impl PlayState<'_> {
                             effective_any_errors_fatal,
                             0,
                         )?;
-                        let failed = !self.active_hosts.contains(host);
+                        let ended_or_failed = !self.active_hosts.contains(host);
+                        let newly_failed =
+                            !prev_batch_failed && self.batch_failed_hosts.contains(host);
                         *self.active_hosts = prev_active;
-                        return Ok(failed);
+                        if newly_failed {
+                            self.batch_failed_hosts.remove(host);
+                            return Ok(HostTaskOutcome::Failed);
+                        }
+                        if ended_or_failed {
+                            self.active_hosts.remove(host);
+                            self.notified.remove(host);
+                            return Ok(HostTaskOutcome::HostEnded);
+                        }
+                        return Ok(HostTaskOutcome::Ok);
                     }
                     _ => {}
                 }
@@ -2162,12 +2638,12 @@ impl PlayState<'_> {
                         if matches_start_at_pattern(&task.name, pat) {
                             *self.start_at_reached = true;
                         } else {
-                            return Ok(false);
+                            return Ok(HostTaskOutcome::Ok);
                         }
                     }
                 }
                 if !should_run_tags(&effective_tags, &self.options.tags, &self.options.skip_tags) {
-                    return Ok(false);
+                    return Ok(HostTaskOutcome::Ok);
                 }
                 let outcome = self.execute_task_for_host_isolated(
                     host,
@@ -2180,7 +2656,11 @@ impl PlayState<'_> {
                 )?;
                 let failed = outcome.failed;
                 self.apply_host_outcome(outcome, false, false);
-                Ok(failed)
+                Ok(if failed {
+                    HostTaskOutcome::Failed
+                } else {
+                    HostTaskOutcome::Ok
+                })
             }
             TaskAction::Block {
                 block,
@@ -2188,6 +2668,7 @@ impl PlayState<'_> {
                 always,
             } => {
                 let prev_active = self.active_hosts.clone();
+                let prev_batch_failed = self.batch_failed_hosts.contains(host);
                 self.active_hosts.clear();
                 self.active_hosts.insert(host.to_string());
                 self.run_block(
@@ -2201,12 +2682,21 @@ impl PlayState<'_> {
                     effective_no_log,
                     effective_any_errors_fatal,
                 )?;
-                let failed = !self.active_hosts.contains(host);
+                let ended_or_failed = !self.active_hosts.contains(host);
+                let newly_failed = !prev_batch_failed && self.batch_failed_hosts.contains(host);
                 *self.active_hosts = prev_active;
-                if failed {
+                if newly_failed {
+                    // Defer host removal / batch_failed_hosts insertion to the enclosing `run_block`,
+                    // which may still rescue this host!
+                    self.batch_failed_hosts.remove(host);
+                    Ok(HostTaskOutcome::Failed)
+                } else if ended_or_failed {
                     self.active_hosts.remove(host);
+                    self.notified.remove(host);
+                    Ok(HostTaskOutcome::HostEnded)
+                } else {
+                    Ok(HostTaskOutcome::Ok)
                 }
-                Ok(failed)
             }
         }
     }
@@ -2688,7 +3178,7 @@ impl PlayState<'_> {
             }
             if let Value::Object(map) = reg_val {
                 for (k, v) in map {
-                    eval_vars.entry(k).or_insert(v);
+                    eval_vars.insert(k, v);
                 }
             }
 
@@ -2789,7 +3279,7 @@ impl PlayState<'_> {
             }
             if let Value::Object(map) = reg_val {
                 for (k, v) in map {
-                    eval_vars.entry(k).or_insert(v);
+                    eval_vars.insert(k, v);
                 }
             }
 
