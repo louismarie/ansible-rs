@@ -1,0 +1,56 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_git_repos": {
+    "srv/repos/demo.git": {
+      "default_branch": "main",
+      "commits": [
+        {
+          "message": "Initial v1.0.0 release",
+          "files": {
+            "app.txt": "version=1.0.0\n",
+            "README.md": "# Demo\n"
+          },
+          "tag": "v1.0.0"
+        },
+        {
+          "message": "Main v2.0.0 update",
+          "files": {
+            "app.txt": "version=2.0.0\n",
+            "CHANGELOG.md": "- v2.0.0\n"
+          },
+          "tag": "v2.0.0"
+        },
+        {
+          "message": "Release hotfix branch",
+          "branch": "release",
+          "files": {
+            "app.txt": "version=2.0.1-rc1\n",
+            "hotfix.txt": "applied\n"
+          }
+        }
+      ]
+    }
+  },
+  "playbook": "- name: Git clone=false status probe and real clone\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Probe remote SHA without cloning when clone=false\n      ansible.builtin.git:\n        repo: /srv/repos/demo.git\n        dest: /opt/never_cloned\n        version: main\n        clone: false\n      register: g_skip\n    - name: Assert clone=false reports remote SHA and changed without creating directory\n      ansible.builtin.assert:\n        that:\n          - g_skip.changed\n          - g_skip.after | length == 40\n        quiet: true\n    - name: Clone v2.0.0 into real destination\n      ansible.builtin.git:\n        repo: /srv/repos/demo.git\n        dest: /opt/real_clone\n        version: v2.0.0\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "opt/never_cloned": {
+      "exists": false
+    },
+    "opt/real_clone/app.txt": {
+      "exists": true,
+      "exact_content": "version=2.0.0\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": false
+}

@@ -24,6 +24,9 @@ pub enum AnsibleError {
     #[error("ssh transport error: {0}")]
     Ssh(String),
 
+    #[error("config error: {0}")]
+    Config(String),
+
     #[error("I/O error on '{path}': {source}")]
     Io {
         path: String,

@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Test path filters\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Render path filter outputs\n      ansible.builtin.copy:\n        content: |\n          ext1={{ ('/usr/local/app/release.tar.gz' | splitext) | join('|') }}\n          ext_dot={{ ('/home/u/.bashrc' | splitext) | join('|') }}\n          rel1={{ '/usr/app/releases/v2' | relpath('/usr/app') }}\n          rel2={{ '/usr/app/shared' | relpath('/usr/app/releases/v2') }}\n          real1={{ '/usr/bin/../bin' | realpath }}\n          exp_has_slash={{ ('~/sub' | expanduser).startswith('/') | ternary('yes', 'no') }}\n        dest: /etc/paths.txt\n        mode: '0644'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/paths.txt": {
+      "exists": true,
+      "exact_content": "ext1=/usr/local/app/release.tar|.gz\next_dot=/home/u/.bashrc|\nrel1=releases/v2\nrel2=../../shared\nreal1=/usr/bin\nexp_has_slash=yes\n"
+    }
+  },
+  "verify_idempotent": true,
+  "preseed_dirs": [
+    "etc"
+  ]
+}

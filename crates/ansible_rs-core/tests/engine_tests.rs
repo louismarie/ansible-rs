@@ -3572,3 +3572,617 @@ fn plan_playbook_and_junit_xml_unit_checks() {
     assert!(!xml.contains("SUPER_SECRET_XYZ_123"));
     assert!(xml.contains("no_log: true"));
 }
+
+#[test]
+fn ansible_cfg_full_precedence_and_env_overrides() {
+    use ansible_rs_core::{AnsibleConfig, GatheringPolicy};
+    use std::path::PathBuf;
+
+    let tmp = TempDir::new().expect("tmp");
+    let etc_dir = tmp.path().join("etc_ansible");
+    let home_dir = tmp.path().join("home_user");
+    let cwd_dir = tmp.path().join("project");
+    let explicit_dir = tmp.path().join("override_cfg");
+    fs::create_dir_all(&etc_dir).expect("etc");
+    fs::create_dir_all(&home_dir).expect("home");
+    fs::create_dir_all(&cwd_dir).expect("cwd");
+    fs::create_dir_all(&explicit_dir).expect("explicit");
+
+    let etc_cfg = etc_dir.join("ansible.cfg");
+    fs::write(
+        &etc_cfg,
+        "[defaults]\nforks = 3\ntimeout = 15\ngathering = explicit\n[ssh_connection]\nretries = 1\n",
+    )
+    .expect("write etc");
+
+    // 4th tier: /etc/ansible/ansible.cfg fallback
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home_dir.display().to_string());
+    let c4 = AnsibleConfig::load_with_env_and_system_path(Some(&cwd_dir), &env, &etc_cfg)
+        .expect("etc cfg");
+    assert_eq!(c4.source_file.as_deref(), Some(etc_cfg.as_path()));
+    assert_eq!(c4.forks, 3);
+    assert_eq!(c4.timeout, 15);
+    assert_eq!(c4.gathering, GatheringPolicy::Explicit);
+    assert_eq!(c4.ssh_connection.retries, 1);
+
+    // 3rd tier: ~/.ansible.cfg beats /etc/ansible/ansible.cfg
+    let home_cfg = home_dir.join(".ansible.cfg");
+    fs::write(
+        &home_cfg,
+        "[defaults]\nforks = 7\nhost_key_checking = false\n[ssh_connection]\npipelining = true\n",
+    )
+    .expect("write home");
+    let c3 = AnsibleConfig::load_with_env_and_system_path(Some(&cwd_dir), &env, &etc_cfg)
+        .expect("home cfg");
+    assert_eq!(c3.source_file.as_deref(), Some(home_cfg.as_path()));
+    assert_eq!(c3.forks, 7);
+    assert!(!c3.host_key_checking);
+    assert!(c3.ssh_connection.pipelining);
+
+    // 2nd tier: ./ansible.cfg beats ~/.ansible.cfg
+    let cwd_cfg = cwd_dir.join("ansible.cfg");
+    fs::write(
+        &cwd_cfg,
+        r#"[defaults]
+inventory = ./hosts.ini ; inline comment
+roles_path = ./custom_roles:./shared_roles
+forks = 12
+timeout = 30
+stdout_callback = json
+gathering = smart
+fact_path = /etc/ansible/custom_facts.d
+host_key_checking = False
+vault_password_file = ./vault.pass
+vault_identity_list = dev@./dev.pass, prod@./prod.pass
+
+[ssh_connection]
+pipelining = True
+ssh_args = -o ControlMaster=auto -o ControlPersist=120s
+control_path = %(directory)s/%%h-%%p-%%r
+retries = 4
+"#,
+    )
+    .expect("write cwd");
+    let c2 = AnsibleConfig::load_with_env_and_system_path(Some(&cwd_dir), &env, &etc_cfg)
+        .expect("cwd cfg");
+    assert_eq!(c2.source_file.as_deref(), Some(cwd_cfg.as_path()));
+    assert_eq!(c2.inventory, Some(cwd_dir.join("hosts.ini")));
+    assert_eq!(
+        c2.roles_path,
+        vec![cwd_dir.join("custom_roles"), cwd_dir.join("shared_roles")]
+    );
+    assert_eq!(c2.forks, 12);
+    assert_eq!(c2.timeout, 30);
+    assert_eq!(c2.stdout_callback, "json");
+    assert_eq!(c2.gathering, GatheringPolicy::Smart);
+    assert_eq!(
+        c2.fact_path,
+        Some(PathBuf::from("/etc/ansible/custom_facts.d"))
+    );
+    assert!(!c2.host_key_checking);
+    assert_eq!(c2.vault_password_file, Some(cwd_dir.join("vault.pass")));
+    assert_eq!(c2.vault_identity_list.len(), 2);
+    assert!(c2.ssh_connection.pipelining);
+    assert_eq!(
+        c2.ssh_connection.ssh_args.as_deref(),
+        Some("-o ControlMaster=auto -o ControlPersist=120s")
+    );
+    assert_eq!(
+        c2.ssh_connection.control_path.as_deref(),
+        Some("%(directory)s/%%h-%%p-%%r")
+    );
+    assert_eq!(c2.ssh_connection.retries, 4);
+
+    // 1st tier: ANSIBLE_CONFIG (directory form!) beats ./ansible.cfg, and ANSIBLE_* env vars override everything!
+    let exp_cfg = explicit_dir.join("ansible.cfg");
+    fs::write(&exp_cfg, "[defaults]\nforks = 20\n").expect("write exp");
+    env.insert(
+        "ANSIBLE_CONFIG".to_string(),
+        explicit_dir.display().to_string(),
+    );
+    env.insert("ANSIBLE_FORKS".to_string(), "33".to_string());
+    env.insert("ANSIBLE_TIMEOUT".to_string(), "45".to_string());
+    env.insert("ANSIBLE_SSH_RETRIES".to_string(), "6".to_string());
+    env.insert("ANSIBLE_SSH_PIPELINING".to_string(), "yes".to_string());
+    let c1 = AnsibleConfig::load_with_env_and_system_path(Some(&cwd_dir), &env, &etc_cfg)
+        .expect("explicit cfg");
+    assert_eq!(c1.source_file.as_deref(), Some(exp_cfg.as_path()));
+    assert_eq!(c1.forks, 33);
+    assert_eq!(c1.timeout, 45);
+    assert_eq!(c1.ssh_connection.retries, 6);
+    assert!(c1.ssh_connection.pipelining);
+}
+
+#[test]
+fn git_module_local_bare_repo_clone_tag_sha_force_update_and_check_diff() {
+    use serde_json::Value;
+    use std::process::Command;
+
+    let tmp = TempDir::new().expect("tmp");
+    let bare = tmp.path().join("repo.git");
+    let seed = tmp.path().join("seed");
+    let sandbox = tmp.path().join("sandbox");
+    fs::create_dir_all(&sandbox).expect("sandbox");
+
+    assert!(Command::new("git")
+        .args(["init", "--bare", "-b", "main"])
+        .arg(&bare)
+        .output()
+        .expect("git init bare")
+        .status
+        .success());
+    assert!(Command::new("git")
+        .args(["clone"])
+        .arg(&bare)
+        .arg(&seed)
+        .output()
+        .expect("git clone")
+        .status
+        .success());
+
+    let git_env = [
+        ("GIT_AUTHOR_NAME", "CI"),
+        ("GIT_AUTHOR_EMAIL", "ci@example.com"),
+        ("GIT_COMMITTER_NAME", "CI"),
+        ("GIT_COMMITTER_EMAIL", "ci@example.com"),
+    ];
+    fs::write(seed.join("version.txt"), "v1\n").expect("v1");
+    assert!(Command::new("git")
+        .args(["-C"])
+        .arg(&seed)
+        .args(["add", "."])
+        .envs(git_env)
+        .status()
+        .expect("add")
+        .success());
+    assert!(Command::new("git")
+        .args(["-C"])
+        .arg(&seed)
+        .args(["commit", "-m", "v1"])
+        .envs(git_env)
+        .output()
+        .expect("commit1")
+        .status
+        .success());
+    assert!(Command::new("git")
+        .args(["-C"])
+        .arg(&seed)
+        .args(["tag", "v1.0.0"])
+        .envs(git_env)
+        .status()
+        .expect("tag")
+        .success());
+    let sha1 = String::from_utf8(
+        Command::new("git")
+            .args(["-C"])
+            .arg(&seed)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev1")
+            .stdout,
+    )
+    .expect("utf8")
+    .trim()
+    .to_string();
+
+    fs::write(seed.join("version.txt"), "v2\n").expect("v2");
+    assert!(Command::new("git")
+        .args(["-C"])
+        .arg(&seed)
+        .args(["add", "."])
+        .envs(git_env)
+        .status()
+        .expect("add2")
+        .success());
+    assert!(Command::new("git")
+        .args(["-C"])
+        .arg(&seed)
+        .args(["commit", "-m", "v2"])
+        .envs(git_env)
+        .output()
+        .expect("commit2")
+        .status
+        .success());
+    let sha2 = String::from_utf8(
+        Command::new("git")
+            .args(["-C"])
+            .arg(&seed)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev2")
+            .stdout,
+    )
+    .expect("utf8")
+    .trim()
+    .to_string();
+    assert!(Command::new("git")
+        .args(["-C"])
+        .arg(&seed)
+        .args(["push", "origin", "main", "--tags"])
+        .output()
+        .expect("push")
+        .status
+        .success());
+
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(&format!(
+        r#"
+- name: Git lifecycle
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Clone main
+      ansible.builtin.git:
+        repo: "{}"
+        dest: /srv/app
+        version: main
+      register: g_clone
+    - name: Checkout tag v1.0.0
+      ansible.builtin.git:
+        repo: "{}"
+        dest: /srv/app
+        version: v1.0.0
+      register: g_tag
+    - name: Update false preserves v1.0.0
+      ansible.builtin.git:
+        repo: "{}"
+        dest: /srv/app
+        version: main
+        update: false
+      register: g_noupdate
+"#,
+        bare.display(),
+        bare.display(),
+        bare.display()
+    ))
+    .expect("pb");
+
+    // Check mode must not create /srv/app
+    let check_opts = RunOptions {
+        check_mode: true,
+        diff_mode: true,
+        target_root: Some(sandbox.clone()),
+        ..Default::default()
+    };
+    let check_rep = run_playbook(&inv, &pb, &check_opts).expect("check run");
+    assert!(check_rep.succeeded());
+    assert!(!sandbox.join("srv/app").exists());
+    assert_eq!(
+        check_rep.tasks[0].data.get("after"),
+        Some(&Value::String(sha2.clone()))
+    );
+
+    // Apply mode
+    let apply_opts = RunOptions {
+        diff_mode: true,
+        target_root: Some(sandbox.clone()),
+        ..Default::default()
+    };
+    let rep = run_playbook(&inv, &pb, &apply_opts).expect("apply");
+    assert!(rep.succeeded());
+    assert_eq!(rep.tasks[0].data.get("before"), Some(&Value::Null));
+    assert_eq!(
+        rep.tasks[0].data.get("after"),
+        Some(&Value::String(sha2.clone()))
+    );
+    assert!(rep.tasks[0].changed);
+    assert_eq!(rep.tasks[1].data.get("before"), Some(&Value::String(sha2)));
+    assert_eq!(
+        rep.tasks[1].data.get("after"),
+        Some(&Value::String(sha1.clone()))
+    );
+    assert!(rep.tasks[1].changed);
+    assert!(!rep.tasks[2].changed);
+    assert_eq!(
+        rep.tasks[2].data.get("after"),
+        Some(&Value::String(sha1.clone()))
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.join("srv/app/version.txt")).expect("read"),
+        "v1\n"
+    );
+
+    // Dirty working tree: force: false fails, force: true resets
+    fs::write(sandbox.join("srv/app/version.txt"), "DIRTY\n").expect("dirty");
+    let dirty_pb = parse_playbook(&format!(
+        r#"
+- name: Dirty git force test
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Fail without force
+      ansible.builtin.git:
+        repo: "{}"
+        dest: /srv/app
+        version: "{}"
+        force: false
+      ignore_errors: true
+      register: g_fail
+    - name: Reset with force
+      ansible.builtin.git:
+        repo: "{}"
+        dest: /srv/app
+        version: "{}"
+        force: true
+      register: g_force
+"#,
+        bare.display(),
+        sha1,
+        bare.display(),
+        sha1
+    ))
+    .expect("dirty pb");
+    let dirty_rep = run_playbook(&inv, &dirty_pb, &apply_opts).expect("dirty run");
+    assert!(dirty_rep.succeeded());
+    assert!(dirty_rep.tasks[0].failed);
+    assert!(dirty_rep.tasks[1].changed);
+    assert_eq!(
+        fs::read_to_string(sandbox.join("srv/app/version.txt")).expect("clean"),
+        "v1\n"
+    );
+}
+
+#[test]
+fn copy_template_validate_guard_archive_wait_for_connection_file_hard_and_systemd() {
+    let tmp = TempDir::new().expect("tmp");
+    fs::create_dir_all(tmp.path().join("etc")).expect("etc");
+    fs::create_dir_all(tmp.path().join("src_data")).expect("src_data");
+    fs::write(tmp.path().join("etc/script.sh"), "#!/bin/sh\necho orig\n").expect("orig");
+    fs::write(tmp.path().join("src_data/one.txt"), "one\n").expect("one");
+    fs::write(tmp.path().join("src_data/two.txt"), "two\n").expect("two");
+
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r##"
+- name: Modules Pass 8 comprehensive test
+  hosts: localhost
+  gather_facts: false
+  vars:
+    greeting: hello_world
+  tasks:
+    - name: Wait for connection
+      ansible.builtin.wait_for_connection:
+        timeout: 5
+      register: wfc
+    - name: Copy with failing validate preserves original
+      ansible.builtin.copy:
+        content: "#!/bin/sh\nif [ true\n"
+        dest: /etc/script.sh
+        validate: "sh -n %s"
+      ignore_errors: true
+      register: bad_val
+    - name: Template with passing validate updates file
+      ansible.builtin.template:
+        template_content: "#!/bin/sh\necho {{ greeting }}\n"
+        dest: /etc/script.sh
+        mode: "0755"
+        validate: "sh -n %s"
+    - name: Create hardlink
+      ansible.builtin.file:
+        src: /src_data/one.txt
+        dest: /src_data/one_hard.txt
+        state: hard
+    - name: Archive to zip
+      ansible.builtin.archive:
+        path: /src_data
+        dest: /out/data.zip
+        format: zip
+        remove: false
+    - name: Archive to tar.gz
+      ansible.builtin.archive:
+        path: /src_data
+        dest: /out/data.tar.gz
+        format: gz
+        remove: false
+    - name: Systemd unit + drop-in + enable + started
+      ansible.builtin.systemd_service:
+        name: demoapp
+        unit_content: |
+          [Unit]
+          Description=Demo App
+          [Service]
+          ExecStart=/usr/bin/true
+          [Install]
+          WantedBy=multi-user.target
+        dropin_name: limits
+        dropin_content: |
+          [Service]
+          LimitNOFILE=65536
+        enabled: true
+        state: started
+        daemon_reload: true
+"##,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        diff_mode: true,
+        target_root: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let rep1 = run_playbook(&inv, &pb, &opts).expect("run 1");
+    assert!(rep1.succeeded());
+    assert!(rep1.tasks[0].data.contains_key("elapsed"));
+    assert!(rep1.tasks[1].failed);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("etc/script.sh")).expect("script"),
+        "#!/bin/sh\necho hello_world\n"
+    );
+    assert!(tmp.path().join("src_data/one_hard.txt").exists());
+    assert!(tmp.path().join("out/data.zip").is_file());
+    assert!(tmp.path().join("out/data.tar.gz").is_file());
+    assert!(tmp
+        .path()
+        .join("etc/systemd/system/demoapp.service")
+        .is_file());
+    assert!(tmp
+        .path()
+        .join("etc/systemd/system/demoapp.service.d/limits.conf")
+        .is_file());
+    assert!(tmp
+        .path()
+        .join("etc/systemd/system/multi-user.target.wants/demoapp.service")
+        .symlink_metadata()
+        .expect("wants link")
+        .file_type()
+        .is_symlink());
+
+    // Run 2 idempotency (only the ignored bad_val task fails again; all mutating tasks must be changed=false!)
+    let rep2 = run_playbook(&inv, &pb, &opts).expect("run 2");
+    assert!(rep2.succeeded());
+    assert_eq!(rep2.total_changed(), 0);
+}
+
+#[test]
+fn pass8_jinja2_filters_and_version_test_parity() {
+    let eng = TemplateEngine::new();
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "users".to_string(),
+        serde_json::json!([
+            {"name": "alice", "groups": ["wheel", "dev"]},
+            {"name": "bob"}
+        ]),
+    );
+    vars.insert(
+        "infra".to_string(),
+        serde_json::json!({
+            "servers": [
+                {"name": "web1", "status": "active", "port": 8080},
+                {"name": "web2", "status": "standby", "port": 8081},
+                {"name": "api1", "status": "active", "port": 9000}
+            ]
+        }),
+    );
+
+    assert_eq!(
+        eng.eval_expr(
+            "users | ansible.builtin.subelements('groups', skip_missing=true) | length",
+            &vars
+        )
+        .expect("subelements"),
+        serde_json::json!(2)
+    );
+    assert_eq!(
+        eng.eval_expr(
+            "infra | json_query(\"servers[?status=='active'].name\")",
+            &vars
+        )
+        .expect("json_query filter"),
+        serde_json::json!(["web1", "api1"])
+    );
+    assert_eq!(
+        eng.eval_expr("infra | json_query('servers[*].port')", &vars)
+            .expect("json_query wildcard"),
+        serde_json::json!([8080, 8081, 9000])
+    );
+    assert_eq!(
+        eng.eval_expr("['a', 'b'] | product([1, 2]) | list", &vars)
+            .expect("product"),
+        serde_json::json!([["a", 1], ["a", 2], ["b", 1], ["b", 2]])
+    );
+    assert_eq!(
+        eng.eval_expr(
+            "[1, 2] | zip_longest(['a', 'b', 'c'], fillvalue='X') | list",
+            &vars
+        )
+        .expect("zip_longest"),
+        serde_json::json!([[1, "a"], [2, "b"], ["X", "c"]])
+    );
+    assert_eq!(
+        eng.eval_expr("'/path/to/archive.tar.gz' | splitext", &vars)
+            .expect("splitext"),
+        serde_json::json!(["/path/to/archive.tar", ".gz"])
+    );
+    assert_eq!(
+        eng.eval_expr("'/path/to/.bashrc' | splitext", &vars)
+            .expect("splitext dotfile"),
+        serde_json::json!(["/path/to/.bashrc", ""])
+    );
+    assert_eq!(
+        eng.eval_expr("'/a/b/c' | relpath('/a')", &vars)
+            .expect("relpath"),
+        serde_json::json!("b/c")
+    );
+    assert_eq!(
+        eng.eval_expr("'/a/b' | relpath('/a/c/d')", &vars)
+            .expect("relpath up"),
+        serde_json::json!("../../b")
+    );
+    assert_eq!(
+        eng.eval_expr(
+            "'https://u:p@example.com:8443/x?a=1#f' | urlsplit('hostname')",
+            &vars
+        )
+        .expect("urlsplit host"),
+        serde_json::json!("example.com")
+    );
+    assert_eq!(
+        eng.eval_expr(
+            "'https://u:p@example.com:8443/x?a=1#f' | urlsplit('port')",
+            &vars
+        )
+        .expect("urlsplit port"),
+        serde_json::json!(8443)
+    );
+    assert_eq!(
+        eng.eval_expr("'10M' | human_to_bytes", &vars)
+            .expect("human_to_bytes 10M"),
+        serde_json::json!(10_485_760)
+    );
+    assert_eq!(
+        eng.eval_expr("'1.5KB' | human_to_bytes", &vars)
+            .expect("human_to_bytes 1.5KB"),
+        serde_json::json!(1536)
+    );
+    assert_eq!(
+        eng.eval_expr("'1Kb' | human_to_bytes(isbits=true)", &vars)
+            .expect("human_to_bytes bits"),
+        serde_json::json!(1024)
+    );
+    assert_eq!(
+        eng.eval_expr("'2.10' is version('2.9', '>=')", &vars)
+            .expect("version ge"),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        eng.eval_expr(
+            "'1.0.0-alpha' is ansible.builtin.version('1.0.0', '<', version_type='semver')",
+            &vars
+        )
+        .expect("version semver"),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        eng.eval_expr(
+            "'2.0' is version('2.0.0', '==', version_type='pep440')",
+            &vars
+        )
+        .expect("version pep440"),
+        serde_json::json!(true)
+    );
+}
+
+proptest! {
+    #[test]
+    fn fuzz_ansible_cfg_parser_never_panics(input in ".*") {
+        let _ = ansible_rs_core::parse_ansible_cfg(&input, None);
+    }
+
+    #[test]
+    fn fuzz_version_test_and_urlsplit_never_panic(
+        v1 in "[0-9a-zA-Z._+-]{0,24}",
+        v2 in "[0-9a-zA-Z._+-]{0,24}",
+        url in "https?://[a-z0-9.-]{0,20}(:[0-9]{0,6})?/[a-z0-9/_.-]{0,20}"
+    ) {
+        let eng = TemplateEngine::new();
+        let mut vars = BTreeMap::new();
+        vars.insert("v1".to_string(), serde_json::Value::String(v1));
+        vars.insert("v2".to_string(), serde_json::Value::String(v2));
+        vars.insert("u".to_string(), serde_json::Value::String(url));
+        let _ = eng.eval_expr("v1 is version(v2, '>=')", &vars);
+        let _ = eng.eval_expr("v1 is version(v2, '<', version_type='semver')", &vars);
+        let _ = eng.eval_expr("u | urlsplit", &vars);
+    }
+}

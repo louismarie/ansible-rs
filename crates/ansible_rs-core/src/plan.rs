@@ -262,6 +262,7 @@ fn expand_imported_plays(
             }
             let _lg = LookupGuard::enter(LookupContext {
                 base_dir: options.base_dir.clone(),
+                roles_paths: options.roles_paths.clone(),
                 role_name: None,
                 inline_files: options.inline_files.clone(),
                 vars: render_vars.clone(),
@@ -694,6 +695,18 @@ fn load_optional_text(
             fs::read_to_string(p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?,
         ));
     }
+    if let Some(role) = role_name {
+        for rp in &options.roles_paths {
+            for cand in [rp.join(role).join("tasks").join(p), rp.join(role).join(p)] {
+                if cand.exists() {
+                    return Ok(Some(
+                        fs::read_to_string(&cand)
+                            .map_err(|e| AnsibleError::io(cand.display().to_string(), e))?,
+                    ));
+                }
+            }
+        }
+    }
     if let Some(base) = &options.base_dir {
         if let Some(role) = role_name {
             for cand in [
@@ -714,6 +727,17 @@ fn load_optional_text(
                 fs::read_to_string(&direct)
                     .map_err(|e| AnsibleError::io(direct.display().to_string(), e))?,
             ));
+        }
+    }
+    if let Some(stripped) = rel_path.strip_prefix("roles/") {
+        for rp in &options.roles_paths {
+            let cand = rp.join(stripped);
+            if cand.exists() {
+                return Ok(Some(
+                    fs::read_to_string(&cand)
+                        .map_err(|e| AnsibleError::io(cand.display().to_string(), e))?,
+                ));
+            }
         }
     }
     Ok(None)

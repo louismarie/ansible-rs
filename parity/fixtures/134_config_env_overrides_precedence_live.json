@@ -1,0 +1,20 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "ansible_cfg": "[defaults]\nforks = 4\ntimeout = 10\ngathering = implicit\nhost_key_checking = True\n\n[ssh_connection]\npipelining = False\nretries = 1\n",
+  "env_vars": {
+    "ANSIBLE_FORKS": "19",
+    "ANSIBLE_TIMEOUT": "42",
+    "ANSIBLE_GATHERING": "smart",
+    "ANSIBLE_HOST_KEY_CHECKING": "False",
+    "ANSIBLE_SSH_PIPELINING": "True",
+    "ANSIBLE_SSH_RETRIES": "5"
+  },
+  "expected_config": {
+    "forks": 19,
+    "timeout": 42,
+    "gathering": "smart",
+    "host_key_checking": false,
+    "ssh_pipelining": true,
+    "ssh_retries": 5
+  }
+}

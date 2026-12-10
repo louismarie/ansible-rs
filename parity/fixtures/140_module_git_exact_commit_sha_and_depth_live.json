@@ -1,0 +1,49 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_git_repos": {
+    "srv/repos/demo.git": {
+      "default_branch": "main",
+      "commits": [
+        {
+          "message": "Initial v1.0.0 release",
+          "files": {
+            "app.txt": "version=1.0.0\n",
+            "README.md": "# Demo\n"
+          },
+          "tag": "v1.0.0"
+        },
+        {
+          "message": "Main v2.0.0 update",
+          "files": {
+            "app.txt": "version=2.0.0\n",
+            "CHANGELOG.md": "- v2.0.0\n"
+          },
+          "tag": "v2.0.0"
+        },
+        {
+          "message": "Release hotfix branch",
+          "branch": "release",
+          "files": {
+            "app.txt": "version=2.0.1-rc1\n",
+            "hotfix.txt": "applied\n"
+          }
+        }
+      ]
+    }
+  },
+  "playbook": "- name: Git exact SHA pinning\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Clone v1.0.0 to discover exact commit SHA\n      ansible.builtin.git:\n        repo: /srv/repos/demo.git\n        dest: /opt/discover\n        version: v1.0.0\n      register: g_v1\n    - name: Clone target repo pinned to exact 40-char commit SHA\n      ansible.builtin.git:\n        repo: /srv/repos/demo.git\n        dest: /opt/pinned\n        version: \"{{ g_v1.after }}\"\n      register: g_pin\n    - name: Assert pinned SHA matches exact commit\n      ansible.builtin.assert:\n        that:\n          - g_pin.after == g_v1.after\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "opt/pinned/app.txt": {
+      "exists": true,
+      "exact_content": "version=1.0.0\n"
+    }
+  },
+  "verify_idempotent": true
+}

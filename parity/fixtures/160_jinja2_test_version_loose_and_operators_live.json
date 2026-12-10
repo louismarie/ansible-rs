@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Test version comparison operators\n  hosts: localhost\n  gather_facts: false\n  vars:\n    cur_ver: '2.10'\n    min_ver: '2.9'\n  tasks:\n    - name: Assert loose version comparisons\n      ansible.builtin.assert:\n        that:\n          - cur_ver is version(min_ver, '>=')\n          - cur_ver is ansible.builtin.version('2.9', '>')\n          - \"'1.2.3' is version('1.2.4', 'lt')\"\n          - \"'3.1.0' is version_compare('3.1.0', '==')\"\n          - \"'2.0' is version('2.0.0', '!=')\"\n          - \"not ('1.9' is version('1.10', '>='))\"\n        quiet: true\n    - name: Write version gate result\n      ansible.builtin.copy:\n        content: \"eligible=yes\\n\"\n        dest: /etc/ver_gate.txt\n        mode: '0644'\n      when: cur_ver is version('2.9', '>=')\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/ver_gate.txt": {
+      "exists": true,
+      "exact_content": "eligible=yes\n"
+    }
+  },
+  "verify_idempotent": true,
+  "preseed_dirs": [
+    "etc"
+  ]
+}

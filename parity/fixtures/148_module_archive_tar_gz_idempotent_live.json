@@ -1,0 +1,34 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "srv/bundle/alpha.txt": "alpha content\n",
+    "srv/bundle/sub/beta.txt": "beta content\n"
+  },
+  "playbook": "- name: Archive tar.gz idempotency and round-trip\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Ensure output dirs exist\n      ansible.builtin.file:\n        path: /out/extracted\n        state: directory\n        mode: '0755'\n    - name: Create tar.gz archive with remove=false\n      community.general.archive:\n        path: /srv/bundle\n        dest: /out/bundle.tar.gz\n        format: gz\n        remove: false\n      register: arc\n    - name: Extract archive to verify contents\n      ansible.builtin.unarchive:\n        src: /out/bundle.tar.gz\n        dest: /out/extracted\n        remote_src: true\n        creates: /out/extracted/bundle/alpha.txt\n    - name: Assert archive kept source files and archived entries\n      ansible.builtin.assert:\n        that:\n          - arc.archived | length >= 2\n          - arc.missing | length == 0\n          - arc.dest_state == 'archive'\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "srv/bundle/alpha.txt": {
+      "exists": true,
+      "exact_content": "alpha content\n"
+    },
+    "out/bundle.tar.gz": {
+      "exists": true
+    },
+    "out/extracted/bundle/alpha.txt": {
+      "exists": true,
+      "exact_content": "alpha content\n"
+    },
+    "out/extracted/bundle/sub/beta.txt": {
+      "exists": true,
+      "exact_content": "beta content\n"
+    }
+  },
+  "verify_idempotent": true,
+  "skip_live_oracle_fs": true
+}

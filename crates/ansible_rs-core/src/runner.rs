@@ -1,3 +1,4 @@
+use crate::config::{AnsibleConfig, GatheringPolicy};
 use crate::error::AnsibleError;
 use crate::facts;
 use crate::inventory::Inventory;
@@ -7,7 +8,7 @@ use crate::playbook::{
     parse_role_meta_yaml_with_keyring, parse_tasks_yaml_with_keyring, parse_vars_yaml_with_keyring,
     LoopControl, LoopKind, Play, Playbook, RoleRef, TaskAction, TaskSpec,
 };
-use crate::ssh::{MockSshTransport, SshControlPool, Transport};
+use crate::ssh::{MockSshTransport, SshControlPool, SshPoolDefaults, Transport};
 use crate::template::{LookupContext, LookupGuard, TemplateEngine};
 use crate::value::{split_tokens, to_ansible_bool, value_to_string};
 use crate::vault::VaultKeyring;
@@ -53,6 +54,24 @@ pub struct RunOptions {
     pub inline_files: BTreeMap<String, String>,
     /// Optional mock SSH transport used when `connection == "ssh"` in offline/unit tests.
     pub mock_ssh: Option<Arc<MockSshTransport>>,
+    /// Additional role search directories (from `ansible.cfg` `[defaults] roles_path` / `ANSIBLE_ROLES_PATH`).
+    pub roles_paths: Vec<PathBuf>,
+    /// Optional gathering policy override from `ansible.cfg` `[defaults] gathering` / `ANSIBLE_GATHERING`.
+    pub gathering: Option<GatheringPolicy>,
+    /// Optional default custom facts path from `ansible.cfg` `[defaults] fact_path` / `ANSIBLE_FACT_PATH`.
+    pub fact_path: Option<PathBuf>,
+    /// Default connection timeout in seconds (`[defaults] timeout` / `ANSIBLE_TIMEOUT`).
+    pub timeout: u64,
+    /// Host key checking toggle (`[defaults] host_key_checking` / `ANSIBLE_HOST_KEY_CHECKING`).
+    pub host_key_checking: bool,
+    /// SSH pipelining (`[ssh_connection] pipelining` / `ANSIBLE_SSH_PIPELINING`).
+    pub ssh_pipelining: bool,
+    /// Extra SSH CLI args (`[ssh_connection] ssh_args` / `ANSIBLE_SSH_ARGS`).
+    pub ssh_args: Option<String>,
+    /// SSH ControlPath template (`[ssh_connection] control_path` / `ANSIBLE_SSH_CONTROL_PATH`).
+    pub ssh_control_path: Option<String>,
+    /// SSH transient connection retries (`[ssh_connection] retries` / `ANSIBLE_SSH_RETRIES`).
+    pub ssh_retries: usize,
 }
 
 impl RunOptions {
@@ -65,6 +84,24 @@ impl RunOptions {
             }
         }
         kr
+    }
+
+    /// Apply settings from a resolved `AnsibleConfig` onto this `RunOptions`.
+    pub fn apply_config(&mut self, cfg: &AnsibleConfig) {
+        self.forks = cfg.forks.max(1);
+        self.timeout = cfg.timeout;
+        self.host_key_checking = cfg.host_key_checking;
+        self.gathering = Some(cfg.gathering);
+        if cfg.fact_path.is_some() {
+            self.fact_path = cfg.fact_path.clone();
+        }
+        if !cfg.roles_path.is_empty() {
+            self.roles_paths = cfg.roles_path.clone();
+        }
+        self.ssh_pipelining = cfg.ssh_connection.pipelining;
+        self.ssh_args = cfg.ssh_connection.ssh_args.clone();
+        self.ssh_control_path = cfg.ssh_connection.control_path.clone();
+        self.ssh_retries = cfg.ssh_connection.retries;
     }
 }
 
@@ -89,6 +126,15 @@ impl Default for RunOptions {
             become_user: None,
             inline_files: BTreeMap::new(),
             mock_ssh: None,
+            roles_paths: Vec::new(),
+            gathering: None,
+            fact_path: None,
+            timeout: 10,
+            host_key_checking: true,
+            ssh_pipelining: false,
+            ssh_args: None,
+            ssh_control_path: None,
+            ssh_retries: 0,
         }
     }
 }
@@ -220,6 +266,7 @@ fn expand_imported_playbooks(
             }
             let _lg = LookupGuard::enter(LookupContext {
                 base_dir: options.base_dir.clone(),
+                roles_paths: options.roles_paths.clone(),
                 role_name: None,
                 inline_files: options.inline_files.clone(),
                 vars: render_vars.clone(),
@@ -266,7 +313,14 @@ pub fn run_playbook(
     options: &RunOptions,
 ) -> Result<PlaybookReport, AnsibleError> {
     let engine = TemplateEngine::new();
-    let ssh_pool = SshControlPool::new();
+    let ssh_pool = SshControlPool::with_defaults(SshPoolDefaults {
+        timeout_secs: options.timeout,
+        host_key_checking: options.host_key_checking,
+        pipelining: options.ssh_pipelining,
+        ssh_args: options.ssh_args.clone(),
+        control_path: options.ssh_control_path.clone(),
+        retries: options.ssh_retries,
+    });
     let expanded_plays = expand_imported_playbooks(&playbook.plays, options, &engine, 0)?;
 
     let mut gathered_facts: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
@@ -376,7 +430,14 @@ pub fn run_playbook(
                 None
             };
 
-            let run_gather_facts = play.gather_facts
+            let play_wants_gather = match (play.gather_facts_explicit, options.gathering) {
+                (Some(explicit), _) => explicit,
+                (None, Some(GatheringPolicy::Implicit)) => true,
+                (None, Some(GatheringPolicy::Explicit)) => false,
+                (None, Some(GatheringPolicy::Smart)) => true,
+                (None, None) => play.gather_facts,
+            };
+            let run_gather_facts = play_wants_gather
                 && (start_at_reached
                     || options
                         .start_at_task
@@ -386,13 +447,25 @@ pub fn run_playbook(
                 start_at_reached = true;
             }
 
+            let effective_fact_path: Option<String> = play
+                .fact_path
+                .clone()
+                .or_else(|| options.fact_path.as_ref().map(|p| p.display().to_string()));
+
             for h in batch_hosts {
+                let already_gathered = gathered_facts
+                    .get(h)
+                    .is_some_and(|m| m.contains_key("ansible_facts"));
                 let gathered_map = gathered_facts.entry(h.clone()).or_default();
                 gathered_map.insert(
                     "ansible_check_mode".to_string(),
                     Value::Bool(options.check_mode || play.check_mode.unwrap_or(false)),
                 );
-                if run_gather_facts {
+                let host_should_gather = run_gather_facts
+                    && !(play.gather_facts_explicit.is_none()
+                        && options.gathering == Some(GatheringPolicy::Smart)
+                        && already_gathered);
+                if host_should_gather {
                     let mut conn_vars = inventory.inventory_vars_for_host(h);
                     for (k, v) in &options.extra_vars {
                         conn_vars.insert(k.clone(), v.clone());
@@ -417,7 +490,7 @@ pub fn run_playbook(
                             facts::gather_remote_facts(
                                 mock.as_ref(),
                                 h,
-                                play.fact_path.as_deref(),
+                                effective_fact_path.as_deref(),
                                 use_become,
                                 become_user,
                             )?
@@ -426,13 +499,13 @@ pub fn run_playbook(
                             facts::gather_remote_facts(
                                 &ssh_t,
                                 h,
-                                play.fact_path.as_deref(),
+                                effective_fact_path.as_deref(),
                                 use_become,
                                 become_user,
                             )?
                         }
                     } else {
-                        let resolved_fp = match (&play.fact_path, &options.target_root) {
+                        let resolved_fp = match (&effective_fact_path, &options.target_root) {
                             (Some(fp), Some(root)) => root.join(fp.trim_start_matches('/')),
                             (Some(fp), None) => PathBuf::from(fp),
                             (None, Some(root)) => {
@@ -2141,6 +2214,7 @@ impl PlayState<'_> {
     fn enter_lookup_guard(&self, vars: &BTreeMap<String, Value>) -> LookupGuard {
         LookupGuard::enter(LookupContext {
             base_dir: self.options.base_dir.clone(),
+            roles_paths: self.options.roles_paths.clone(),
             role_name: self.current_role.clone(),
             inline_files: self.options.inline_files.clone(),
             vars: vars.clone(),
@@ -2680,6 +2754,7 @@ impl PlayState<'_> {
             allow_commands: self.options.allow_commands,
             target_root: self.options.target_root.as_deref(),
             base_dir: self.options.base_dir.as_deref(),
+            roles_paths: &self.options.roles_paths,
             role_name: self.current_role.as_deref(),
             inventory_host: host,
             use_become,
@@ -3026,6 +3101,17 @@ fn load_role_yaml(
                 return Ok(Some(text));
             }
         }
+        for rdir in &options.roles_paths {
+            let candidate = rdir
+                .join(role_name)
+                .join(section)
+                .join(format!("main.{ext}"));
+            if candidate.is_file() {
+                let text = fs::read_to_string(&candidate)
+                    .map_err(|e| AnsibleError::io(candidate.display().to_string(), e))?;
+                return Ok(Some(text));
+            }
+        }
     }
     Ok(None)
 }
@@ -3042,6 +3128,14 @@ fn load_task_file_content(
         }
         if let Some(base) = &options.base_dir {
             let p = base.join(&role_key);
+            if p.is_file() {
+                let text = fs::read_to_string(&p)
+                    .map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
+                return Ok(Some(text));
+            }
+        }
+        for rdir in &options.roles_paths {
+            let p = rdir.join(role).join("tasks").join(file_spec);
             if p.is_file() {
                 let text = fs::read_to_string(&p)
                     .map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
@@ -3073,6 +3167,18 @@ fn load_optional_file(
         let text =
             fs::read_to_string(p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
         return Ok(Some(text));
+    }
+    if let Some(role) = current_role {
+        for rdir in &options.roles_paths {
+            for sub in ["vars", "tasks", "files", "defaults"] {
+                let rp = rdir.join(role).join(sub).join(p);
+                if rp.is_file() {
+                    let text = fs::read_to_string(&rp)
+                        .map_err(|e| AnsibleError::io(rp.display().to_string(), e))?;
+                    return Ok(Some(text));
+                }
+            }
+        }
     }
     if let Some(base) = &options.base_dir {
         if let Some(role) = current_role {
@@ -3402,6 +3508,7 @@ pub fn run_adhoc(
         vars_files: Vec::new(),
         vars_file_groups: Vec::new(),
         gather_facts: false,
+        gather_facts_explicit: Some(false),
         fact_path: None,
         r#become: options.r#become,
         become_user: options.become_user.clone(),

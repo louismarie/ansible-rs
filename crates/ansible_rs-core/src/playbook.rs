@@ -164,6 +164,8 @@ pub struct Play {
     pub vars_file_groups: Vec<Vec<String>>,
     pub gather_facts: bool,
     #[serde(default)]
+    pub gather_facts_explicit: Option<bool>,
+    #[serde(default)]
     pub fact_path: Option<String>,
     pub r#become: bool,
     pub become_user: Option<String>,
@@ -528,6 +530,7 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
             vars_files: Vec::new(),
             vars_file_groups: Vec::new(),
             gather_facts: false,
+            gather_facts_explicit: None,
             fact_path: None,
             r#become: false,
             become_user: None,
@@ -582,10 +585,8 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
 
     let (vars_files, vars_file_groups) = parse_vars_files(map.remove("vars_files"))?;
 
-    let gather_facts = map
-        .remove("gather_facts")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let gather_facts_explicit = map.remove("gather_facts").and_then(|v| v.as_bool());
+    let gather_facts = gather_facts_explicit.unwrap_or(false);
     let fact_path = map
         .remove("fact_path")
         .and_then(|v| v.as_str().map(String::from));
@@ -632,6 +633,7 @@ fn parse_play(val: Value, idx: usize) -> Result<Play, AnsibleError> {
         vars_files,
         vars_file_groups,
         gather_facts,
+        gather_facts_explicit,
         fact_path,
         r#become,
         become_user,

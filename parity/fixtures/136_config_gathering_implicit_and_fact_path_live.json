@@ -1,0 +1,24 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "ansible_cfg": "[defaults]\ngathering = implicit\n",
+  "playbook": "- name: Implicit fact gathering from ansible.cfg\n  hosts: localhost\n  tasks:\n    - name: Assert implicit facts were gathered\n      ansible.builtin.assert:\n        that:\n          - ansible_os_family is defined\n          - ansible_system is defined\n        quiet: true\n    - name: Write gathered OS marker\n      ansible.builtin.copy:\n        content: \"os={{ ansible_system }}\\n\"\n        dest: /etc/implicit_facts.txt\n        mode: '0644'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/implicit_facts.txt": {
+      "exists": true,
+      "contains": [
+        "os=Linux"
+      ]
+    }
+  },
+  "verify_idempotent": true,
+  "preseed_dirs": [
+    "etc"
+  ]
+}

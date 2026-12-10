@@ -33,6 +33,7 @@ pub struct ModuleContext<'a> {
     pub allow_commands: bool,
     pub target_root: Option<&'a Path>,
     pub base_dir: Option<&'a Path>,
+    pub roles_paths: &'a [PathBuf],
     pub role_name: Option<&'a str>,
     pub inventory_host: &'a str,
     pub use_become: bool,
@@ -234,6 +235,22 @@ pub fn execute_module(
             let args = normalize_args_map(raw_args);
             mod_sysctl(&args, ctx)
         }
+        "git" => {
+            let args = normalize_args_map(raw_args);
+            mod_git(&args, ctx)
+        }
+        "wait_for_connection" => {
+            let args = normalize_args_map(raw_args);
+            mod_wait_for_connection(&args, ctx)
+        }
+        "archive" => {
+            let args = normalize_args_map(raw_args);
+            mod_archive(&args, ctx)
+        }
+        "systemd_service" | "systemd" => {
+            let args = normalize_args_map(raw_args);
+            mod_systemd_service(&args, ctx)
+        }
         other => Ok(ModuleOutput::failed(format!(
             "unsupported module '{other}'"
         ))),
@@ -334,6 +351,21 @@ fn read_source_bytes(
     let src_path = Path::new(src);
     if src_path.is_absolute() {
         return fs::read(src_path).map_err(|e| AnsibleError::io(src_path.display().to_string(), e));
+    }
+
+    if let Some(role) = ctx.role_name {
+        for rdir in ctx.roles_paths {
+            let role_candidate = rdir.join(role).join(subdir).join(src_path);
+            if role_candidate.exists() {
+                return fs::read(&role_candidate)
+                    .map_err(|e| AnsibleError::io(role_candidate.display().to_string(), e));
+            }
+            let role_direct = rdir.join(role).join(src_path);
+            if role_direct.exists() {
+                return fs::read(&role_direct)
+                    .map_err(|e| AnsibleError::io(role_direct.display().to_string(), e));
+            }
+        }
     }
 
     if let Some(base) = ctx.base_dir {
@@ -580,6 +612,7 @@ fn mod_file(
         _ => None,
     };
     let force = get_bool_arg(args, "force", false);
+    let recurse = get_bool_arg(args, "recurse", false);
 
     let mut out = ModuleOutput::ok();
     out.data
@@ -604,6 +637,35 @@ fn mod_file(
                                     ctx.use_become,
                                     ctx.become_user,
                                 )?;
+                            }
+                        }
+                        if recurse {
+                            let esc_p = shell_escape(&raw_path);
+                            let check_cmd =
+                                format!("find {esc_p} ! -type l ! -perm {want} -print | head -n 1");
+                            let check_res = transport.exec_command(
+                                &check_cmd,
+                                None,
+                                ctx.use_become,
+                                ctx.become_user,
+                            )?;
+                            if !check_res.stdout.trim().is_empty() {
+                                out.changed = true;
+                                if !ctx.check_mode {
+                                    let chmod_cmd = format!("chmod -R {want} -- {esc_p}");
+                                    let ch = transport.exec_command(
+                                        &chmod_cmd,
+                                        None,
+                                        ctx.use_become,
+                                        ctx.become_user,
+                                    )?;
+                                    if ch.rc != 0 {
+                                        return Ok(ModuleOutput::failed(format!(
+                                            "recursive chmod failed on '{raw_path}': {}",
+                                            ch.stderr.trim()
+                                        )));
+                                    }
+                                }
                             }
                         }
                     }
@@ -699,6 +761,73 @@ fn mod_file(
                     }
                 }
             }
+            "hard" => {
+                let Some(src) = get_str_arg(args, &["src"]) else {
+                    return Ok(ModuleOutput::failed(
+                        "file module with state=hard requires 'src'",
+                    ));
+                };
+                let src_st =
+                    transport.stat_path(Path::new(&src), true, ctx.use_become, ctx.become_user)?;
+                if !src_st.exists {
+                    return Ok(ModuleOutput::failed(format!(
+                        "src file '{src}' does not exist for state=hard"
+                    )));
+                }
+                let esc_src = shell_escape(&src);
+                let esc_dst = shell_escape(&raw_path);
+                let same_inode = if st.exists {
+                    let cmp = transport.exec_command(
+                        &format!(
+                            "test \"$(stat -c '%d:%i' -- {esc_src} 2>/dev/null)\" = \"$(stat -c '%d:%i' -- {esc_dst} 2>/dev/null)\""
+                        ),
+                        None,
+                        ctx.use_become,
+                        ctx.become_user,
+                    )?;
+                    cmp.rc == 0
+                } else {
+                    false
+                };
+                if !same_inode {
+                    if st.exists && !force {
+                        return Ok(ModuleOutput::failed(format!(
+                            "refusing to overwrite existing '{raw_path}' with hardlink without force=true"
+                        )));
+                    }
+                    out.changed = true;
+                    if !ctx.check_mode {
+                        let parent_cmd = remote_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(|p| {
+                                format!(
+                                    "mkdir -p -- {} && ",
+                                    shell_escape(&p.display().to_string())
+                                )
+                            })
+                            .unwrap_or_default();
+                        let ln_flag = if force { "-f " } else { "" };
+                        let res = transport.exec_command(
+                            &format!("{parent_cmd}ln {ln_flag}-- {esc_src} {esc_dst}"),
+                            None,
+                            ctx.use_become,
+                            ctx.become_user,
+                        )?;
+                        if res.rc != 0 {
+                            return Ok(ModuleOutput::failed(format!(
+                                "failed to create hardlink '{raw_path}' -> '{src}': {}",
+                                res.stderr.trim()
+                            )));
+                        }
+                    }
+                }
+                if let Some(m) = desired_mode {
+                    if ensure_target_mode(&raw_path, m, ctx)? {
+                        out.changed = true;
+                    }
+                }
+            }
             other => {
                 return Ok(ModuleOutput::failed(format!(
                     "invalid state '{other}' for file module"
@@ -715,6 +844,9 @@ fn mod_file(
             if target.is_dir() {
                 if let Some(m) = desired_mode {
                     if apply_mode(&target, m, ctx.check_mode)? {
+                        out.changed = true;
+                    }
+                    if recurse && apply_mode_recursive(&target, m, ctx.check_mode)? {
                         out.changed = true;
                     }
                 }
@@ -844,6 +976,60 @@ fn mod_file(
                 }
             }
         }
+        "hard" => {
+            let Some(src) = get_str_arg(args, &["src"]) else {
+                return Ok(ModuleOutput::failed(
+                    "file module with state=hard requires 'src'",
+                ));
+            };
+            let src_resolved = resolve_target_path(&src, ctx.target_root, ctx.base_dir)?;
+            let src_meta = match fs::metadata(&src_resolved) {
+                Ok(m) => m,
+                Err(_) => {
+                    return Ok(ModuleOutput::failed(format!(
+                        "src file '{src}' does not exist for state=hard"
+                    )));
+                }
+            };
+            let same_inode = match fs::symlink_metadata(&target) {
+                Ok(dst_meta) => same_file_inode(&src_meta, &dst_meta),
+                Err(_) => false,
+            };
+            if !same_inode {
+                if fs::symlink_metadata(&target).is_ok() {
+                    if !force {
+                        return Ok(ModuleOutput::failed(format!(
+                            "refusing to overwrite existing '{raw_path}' with hardlink without force=true"
+                        )));
+                    }
+                    out.changed = true;
+                    if !ctx.check_mode {
+                        fs::remove_file(&target)
+                            .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
+                        fs::hard_link(&src_resolved, &target)
+                            .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
+                    }
+                } else {
+                    out.changed = true;
+                    if !ctx.check_mode {
+                        if let Some(parent) = target.parent() {
+                            if !parent.exists() {
+                                fs::create_dir_all(parent).map_err(|e| {
+                                    AnsibleError::io(parent.display().to_string(), e)
+                                })?;
+                            }
+                        }
+                        fs::hard_link(&src_resolved, &target)
+                            .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
+                    }
+                }
+            }
+            if let Some(m) = desired_mode {
+                if target.exists() && apply_mode(&target, m, ctx.check_mode)? {
+                    out.changed = true;
+                }
+            }
+        }
         other => {
             return Ok(ModuleOutput::failed(format!(
                 "invalid state '{other}' for file module"
@@ -852,6 +1038,42 @@ fn mod_file(
     }
 
     Ok(out)
+}
+
+#[cfg(unix)]
+fn same_file_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_inode(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
+    false
+}
+
+fn apply_mode_recursive(dir: &Path, desired: u32, check_mode: bool) -> Result<bool, AnsibleError> {
+    let mut changed = false;
+    let entries = fs::read_dir(dir).map_err(|e| AnsibleError::io(dir.display().to_string(), e))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| AnsibleError::io(dir.display().to_string(), e))?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for p in paths {
+        let meta =
+            fs::symlink_metadata(&p).map_err(|e| AnsibleError::io(p.display().to_string(), e))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if apply_mode(&p, desired, check_mode)? {
+            changed = true;
+        }
+        if meta.is_dir() && apply_mode_recursive(&p, desired, check_mode)? {
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 #[cfg(unix)]
@@ -881,6 +1103,8 @@ fn mod_copy(
     };
     let force = get_bool_arg(args, "force", true);
     let follow = get_bool_arg(args, "follow", false);
+    let backup = get_bool_arg(args, "backup", false);
+    let validate = get_str_arg(args, &["validate"]);
     let desired_mode = match args.get("mode") {
         Some(v) if !v.is_null() => Some(parse_mode(v)?),
         _ => None,
@@ -896,7 +1120,16 @@ fn mod_copy(
         ));
     };
 
-    write_content_idempotent(&raw_dest, &bytes, desired_mode, force, follow, ctx)
+    write_content_idempotent(
+        &raw_dest,
+        &bytes,
+        desired_mode,
+        force,
+        follow,
+        backup,
+        validate.as_deref(),
+        ctx,
+    )
 }
 
 // ---------- Module: template ----------
@@ -910,6 +1143,8 @@ fn mod_template(
     };
     let force = get_bool_arg(args, "force", true);
     let follow = get_bool_arg(args, "follow", false);
+    let backup = get_bool_arg(args, "backup", false);
+    let validate = get_str_arg(args, &["validate"]);
     let desired_mode = match args.get("mode") {
         Some(v) if !v.is_null() => Some(parse_mode(v)?),
         _ => None,
@@ -932,6 +1167,8 @@ fn mod_template(
         desired_mode,
         force,
         follow,
+        backup,
+        validate.as_deref(),
         ctx,
     )
 }
@@ -952,21 +1189,116 @@ fn compute_optional_bytes_diff(raw_dest: &str, before: &[u8], after: &[u8]) -> O
     }
 }
 
+/// Run an Ansible `validate:` command (e.g. `sh -n %s`) against candidate file bytes
+/// BEFORE overwriting the target destination. Returns `Ok(None)` on pass, or `Ok(Some(failed_output))`
+/// on validation failure.
+fn run_validate_command(
+    validate_cmd: &str,
+    candidate_bytes: &[u8],
+    checksum: &str,
+    ctx: &ModuleContext<'_>,
+) -> Result<Option<ModuleOutput>, AnsibleError> {
+    if !validate_cmd.contains("%s") {
+        return Ok(Some(ModuleOutput::failed(format!(
+            "validate must contain %s: {validate_cmd}"
+        ))));
+    }
+
+    if let Some(transport) = ctx.transport {
+        let seq = TEMPFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let remote_tmp = PathBuf::from(format!(
+            "/tmp/ansible_rs_validate_{}_{seq}",
+            std::process::id()
+        ));
+        transport.write_file(
+            &remote_tmp,
+            candidate_bytes,
+            Some(0o600),
+            ctx.use_become,
+            ctx.become_user,
+        )?;
+        let escaped_tmp = shell_escape(&remote_tmp.display().to_string());
+        let cmd = validate_cmd.replace("%s", &escaped_tmp);
+        let res = transport.exec_command(&cmd, None, ctx.use_become, ctx.become_user);
+        let _ = transport.remove_path(&remote_tmp, ctx.use_become, ctx.become_user);
+        let res = res?;
+        if res.rc != 0 {
+            let mut failed = ModuleOutput::failed("failed to validate");
+            failed
+                .data
+                .insert("checksum".to_string(), Value::String(checksum.to_string()));
+            failed
+                .data
+                .insert("exit_status".to_string(), Value::Number(res.rc.into()));
+            failed
+                .data
+                .insert("stdout".to_string(), Value::String(res.stdout.clone()));
+            failed
+                .data
+                .insert("stderr".to_string(), Value::String(res.stderr.clone()));
+            return Ok(Some(failed));
+        }
+        return Ok(None);
+    }
+
+    let stage = EphemeralDir::create("ansible-rs-validate")?;
+    let candidate_path = stage.path.join("candidate");
+    fs::write(&candidate_path, candidate_bytes)
+        .map_err(|e| AnsibleError::io(candidate_path.display().to_string(), e))?;
+    let escaped_tmp = shell_escape(&candidate_path.display().to_string());
+    let cmd = validate_cmd.replace("%s", &escaped_tmp);
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(&cmd)
+        .output()
+        .map_err(|e| AnsibleError::module("validate", format!("failed to run '{cmd}': {e}")))?;
+    if !output.status.success() {
+        let rc = output.status.code().unwrap_or(1);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let mut failed = ModuleOutput::failed("failed to validate");
+        failed
+            .data
+            .insert("checksum".to_string(), Value::String(checksum.to_string()));
+        failed
+            .data
+            .insert("exit_status".to_string(), Value::Number(rc.into()));
+        failed
+            .data
+            .insert("stdout".to_string(), Value::String(stdout));
+        failed
+            .data
+            .insert("stderr".to_string(), Value::String(stderr));
+        return Ok(Some(failed));
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_content_idempotent(
     raw_dest: &str,
     desired_bytes: &[u8],
     desired_mode: Option<u32>,
     force: bool,
     follow: bool,
+    backup: bool,
+    validate: Option<&str>,
     ctx: &ModuleContext<'_>,
 ) -> Result<ModuleOutput, AnsibleError> {
+    let checksum = sha256_hex(desired_bytes);
     let mut out = ModuleOutput::ok();
     out.data
         .insert("dest".to_string(), Value::String(raw_dest.to_string()));
-    out.data.insert(
-        "checksum".to_string(),
-        Value::String(sha256_hex(desired_bytes)),
-    );
+    out.data
+        .insert("checksum".to_string(), Value::String(checksum.clone()));
+
+    if let Some(vcmd) = validate {
+        if !vcmd.contains("%s") {
+            return Ok(ModuleOutput::failed(format!(
+                "validate must contain %s: {vcmd}"
+            )));
+        }
+    }
 
     // If an explicit remote transport (e.g. SSH / MockSSH) is attached, perform remote read/write.
     if let Some(transport) = ctx.transport {
@@ -1000,6 +1332,28 @@ fn write_content_idempotent(
         let replace_symlink = is_symlink && !follow;
         let content_differs = replace_symlink || existing_bytes.as_deref() != Some(desired_bytes);
         if content_differs {
+            if !ctx.check_mode {
+                if let Some(vcmd) = validate {
+                    if let Some(failed) = run_validate_command(vcmd, desired_bytes, &checksum, ctx)?
+                    {
+                        return Ok(failed);
+                    }
+                }
+                if backup {
+                    if let Some(prev) = &existing_bytes {
+                        let bak_path = format_backup_path(&effective_path.display().to_string());
+                        transport.write_file(
+                            Path::new(&bak_path),
+                            prev,
+                            None,
+                            ctx.use_become,
+                            ctx.become_user,
+                        )?;
+                        out.data
+                            .insert("backup_file".to_string(), Value::String(bak_path));
+                    }
+                }
+            }
             out.changed = true;
             if ctx.diff_mode {
                 let before = existing_bytes.as_deref().unwrap_or(b"");
@@ -1086,6 +1440,23 @@ fn write_content_idempotent(
     let replace_symlink = is_symlink && !follow;
     let content_differs = replace_symlink || existing_bytes.as_deref() != Some(desired_bytes);
     if content_differs {
+        if !ctx.check_mode {
+            if let Some(vcmd) = validate {
+                if let Some(failed) = run_validate_command(vcmd, desired_bytes, &checksum, ctx)? {
+                    return Ok(failed);
+                }
+            }
+            if backup {
+                if let Some(prev) = &existing_bytes {
+                    let bak_raw = format_backup_path(raw_dest);
+                    let bak_path = resolve_target_path(&bak_raw, ctx.target_root, ctx.base_dir)?;
+                    fs::write(&bak_path, prev)
+                        .map_err(|e| AnsibleError::io(bak_path.display().to_string(), e))?;
+                    out.data
+                        .insert("backup_file".to_string(), Value::String(bak_raw));
+                }
+            }
+        }
         out.changed = true;
         if ctx.diff_mode {
             let before = existing_bytes.as_deref().unwrap_or(b"");
@@ -3947,6 +4318,14 @@ fn resolve_controller_archive(src: &str, ctx: &ModuleContext<'_>) -> Result<Path
     if p.is_absolute() {
         return Ok(p.to_path_buf());
     }
+    if let Some(role) = ctx.role_name {
+        for rdir in ctx.roles_paths {
+            let rp = rdir.join(role).join("files").join(p);
+            if rp.is_file() {
+                return Ok(rp);
+            }
+        }
+    }
     if let Some(base) = ctx.base_dir {
         if let Some(role) = ctx.role_name {
             let rp = base.join("roles").join(role).join("files").join(p);
@@ -4879,6 +5258,11 @@ fn collect_controller_assemble_fragments(
     let src_path = Path::new(raw_src);
     if src_path.is_absolute() {
         candidates.push(src_path.to_path_buf());
+    }
+    if let Some(role) = ctx.role_name {
+        for rdir in ctx.roles_paths {
+            candidates.push(rdir.join(role).join("files").join(raw_src));
+        }
     }
     if let Some(base) = ctx.base_dir {
         if let Some(role) = ctx.role_name {
@@ -7051,6 +7435,1863 @@ fn mod_sysctl(
                     res.stdout, res.stderr
                 )));
             }
+        }
+    }
+
+    Ok(out)
+}
+
+// ---------- Module: git ----------
+
+fn run_git_command(
+    args: &[String],
+    cwd: Option<&Path>,
+    ctx: &ModuleContext<'_>,
+) -> Result<crate::ssh::CommandResult, AnsibleError> {
+    if let Some(transport) = ctx.transport {
+        let mut argv = Vec::with_capacity(args.len() + 1);
+        argv.push("git".to_string());
+        argv.extend(args.iter().cloned());
+        return transport.exec_argv(&argv, cwd, ctx.use_become, ctx.become_user);
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    // Never hang waiting for interactive credentials in offline/automated runs.
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    let out = cmd
+        .output()
+        .map_err(|e| AnsibleError::module("git", format!("failed to spawn git: {e}")))?;
+    Ok(crate::ssh::CommandResult {
+        rc: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn git_ls_remote_resolve(
+    repo: &str,
+    version: &str,
+    ctx: &ModuleContext<'_>,
+) -> Result<Option<String>, AnsibleError> {
+    if version.len() == 40 && is_hex_sha(version) {
+        return Ok(Some(version.to_ascii_lowercase()));
+    }
+    let res = run_git_command(
+        &["ls-remote".to_string(), "--".to_string(), repo.to_string()],
+        None,
+        ctx,
+    )?;
+    if res.rc != 0 {
+        return Err(AnsibleError::module(
+            "git",
+            format!("git ls-remote failed for '{repo}': {}", res.stderr.trim()),
+        ));
+    }
+    let mut refs: BTreeMap<String, String> = BTreeMap::new();
+    for line in res.stdout.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(sha), Some(rname)) = (parts.next(), parts.next()) {
+            refs.insert(rname.to_string(), sha.to_string());
+        }
+    }
+    if version == "HEAD" {
+        if let Some(sha) = refs.get("HEAD") {
+            return Ok(Some(sha.clone()));
+        }
+    }
+    let candidates = [
+        format!("refs/tags/{version}^{{}}"),
+        format!("refs/tags/{version}"),
+        format!("refs/heads/{version}"),
+        version.to_string(),
+    ];
+    for cand in &candidates {
+        if let Some(sha) = refs.get(cand) {
+            return Ok(Some(sha.clone()));
+        }
+    }
+    // If version is a short SHA against a local repository path, resolve via rev-parse directly.
+    if is_hex_sha(version) && !repo.contains("://") && !repo.contains('@') {
+        let rp = run_git_command(
+            &[
+                "-C".to_string(),
+                repo.to_string(),
+                "rev-parse".to_string(),
+                "--verify".to_string(),
+                format!("{version}^{{commit}}"),
+            ],
+            None,
+            ctx,
+        )?;
+        if rp.rc == 0 {
+            let sha = rp.stdout.trim();
+            if !sha.is_empty() {
+                return Ok(Some(sha.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_git_repo_spec(raw_repo: &str, ctx: &ModuleContext<'_>) -> Result<String, AnsibleError> {
+    if ctx.transport.is_some() {
+        return Ok(raw_repo.to_string());
+    }
+    if let Some(file_part) = raw_repo.strip_prefix("file://") {
+        let direct = Path::new(file_part);
+        if direct.exists() {
+            return Ok(raw_repo.to_string());
+        }
+        if ctx.target_root.is_some() {
+            let resolved = resolve_target_path(file_part, ctx.target_root, ctx.base_dir)?;
+            if resolved.exists() {
+                return Ok(format!("file://{}", resolved.display()));
+            }
+        }
+        return Ok(raw_repo.to_string());
+    }
+    if raw_repo.contains("://") || raw_repo.contains('@') {
+        return Ok(raw_repo.to_string());
+    }
+    let direct = Path::new(raw_repo);
+    if direct.exists() {
+        return Ok(raw_repo.to_string());
+    }
+    if ctx.target_root.is_some() {
+        let resolved = resolve_target_path(raw_repo, ctx.target_root, ctx.base_dir)?;
+        if resolved.exists() {
+            return Ok(resolved.display().to_string());
+        }
+    }
+    Ok(raw_repo.to_string())
+}
+
+fn git_rev_parse_head(
+    dest_str: &str,
+    ctx: &ModuleContext<'_>,
+) -> Result<Option<String>, AnsibleError> {
+    let res = run_git_command(
+        &[
+            "-C".to_string(),
+            dest_str.to_string(),
+            "rev-parse".to_string(),
+            "HEAD".to_string(),
+        ],
+        None,
+        ctx,
+    )?;
+    if res.rc == 0 {
+        let sha = res.stdout.trim();
+        if !sha.is_empty() {
+            return Ok(Some(sha.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn git_is_repo(dest_str: &str, bare: bool, ctx: &ModuleContext<'_>) -> Result<bool, AnsibleError> {
+    if ctx.transport.is_none() && !Path::new(dest_str).exists() {
+        return Ok(false);
+    }
+    let flag = if bare {
+        "--is-bare-repository"
+    } else {
+        "--is-inside-work-tree"
+    };
+    let res = run_git_command(
+        &[
+            "-C".to_string(),
+            dest_str.to_string(),
+            "rev-parse".to_string(),
+            flag.to_string(),
+        ],
+        None,
+        ctx,
+    )?;
+    Ok(res.rc == 0 && res.stdout.trim() == "true")
+}
+
+fn mod_git(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let Some(raw_repo) = get_str_arg(args, &["repo", "name"]) else {
+        return Ok(ModuleOutput::failed("git module requires 'repo'"));
+    };
+    let Some(raw_dest) = get_str_arg(args, &["dest"]) else {
+        return Ok(ModuleOutput::failed("git module requires 'dest'"));
+    };
+    let version = get_str_arg(args, &["version"]).unwrap_or_else(|| "HEAD".to_string());
+    let force = get_bool_arg(args, "force", false);
+    let update = get_bool_arg(args, "update", true);
+    let clone = get_bool_arg(args, "clone", true);
+    let bare = get_bool_arg(args, "bare", false);
+    let single_branch = get_bool_arg(args, "single_branch", false);
+    let remote = get_str_arg(args, &["remote"]).unwrap_or_else(|| "origin".to_string());
+    let depth: Option<u64> = match args.get("depth") {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+
+    let repo_str = resolve_git_repo_spec(&raw_repo, ctx)?;
+    let dest_path = if ctx.transport.is_some() {
+        PathBuf::from(&raw_dest)
+    } else {
+        resolve_target_path(&raw_dest, ctx.target_root, ctx.base_dir)?
+    };
+    let dest_str = dest_path.display().to_string();
+
+    let already_repo = git_is_repo(&dest_str, bare, ctx)?;
+
+    if !already_repo {
+        if !clone {
+            let target_sha = match git_ls_remote_resolve(&repo_str, &version, ctx) {
+                Ok(s) => s,
+                Err(e) => return Ok(ModuleOutput::failed(e.to_string())),
+            };
+            let mut out = ModuleOutput::ok();
+            out.changed = true;
+            out.data.insert("before".to_string(), Value::Null);
+            out.data.insert(
+                "after".to_string(),
+                target_sha.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            if ctx.diff_mode {
+                let sha_disp = target_sha.as_deref().unwrap_or(&version);
+                out.diff = Some(format!(">> Newly checked out {sha_disp}\n"));
+            }
+            return Ok(out);
+        }
+
+        // Check if dest exists and is non-empty without being a git repo
+        let dest_non_empty = if let Some(transport) = ctx.transport {
+            let st = transport.stat_path(&dest_path, false, ctx.use_become, ctx.become_user)?;
+            if st.isdir {
+                let ls = transport.exec_command(
+                    &format!("ls -A -- {}", shell_escape(&dest_str)),
+                    None,
+                    ctx.use_become,
+                    ctx.become_user,
+                )?;
+                !ls.stdout.trim().is_empty()
+            } else {
+                st.exists
+            }
+        } else if dest_path.is_dir() {
+            fs::read_dir(&dest_path)
+                .map(|mut it| it.next().is_some())
+                .unwrap_or(false)
+        } else {
+            dest_path.exists()
+        };
+        if dest_non_empty {
+            return Ok(ModuleOutput::failed(format!(
+                "Destination directory {raw_dest} already exists and is not an empty directory or git repository"
+            )));
+        }
+
+        let target_sha = match git_ls_remote_resolve(&repo_str, &version, ctx) {
+            Ok(s) => s,
+            Err(e) => return Ok(ModuleOutput::failed(e.to_string())),
+        };
+
+        if ctx.check_mode {
+            let mut out = ModuleOutput::ok();
+            out.changed = true;
+            out.data.insert("before".to_string(), Value::Null);
+            out.data.insert(
+                "after".to_string(),
+                target_sha.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            if ctx.diff_mode {
+                let sha_disp = target_sha.as_deref().unwrap_or(&version);
+                out.diff = Some(format!(">> Newly checked out {sha_disp}\n"));
+            }
+            return Ok(out);
+        }
+
+        // Ensure parent directory exists
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Some(transport) = ctx.transport {
+                    transport.mkdir_all(parent, None, ctx.use_become, ctx.become_user)?;
+                } else if !parent.exists() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
+                }
+            }
+        }
+
+        let mut clone_args = vec!["clone".to_string()];
+        if bare {
+            clone_args.push("--bare".to_string());
+        } else {
+            clone_args.push("--origin".to_string());
+            clone_args.push(remote.clone());
+        }
+        if let Some(d) = depth {
+            clone_args.push("--depth".to_string());
+            clone_args.push(d.to_string());
+        }
+        if single_branch {
+            clone_args.push("--single-branch".to_string());
+        }
+        clone_args.push("--".to_string());
+        clone_args.push(repo_str.clone());
+        clone_args.push(dest_str.clone());
+
+        let clone_res = run_git_command(&clone_args, None, ctx)?;
+        if clone_res.rc != 0 {
+            return Ok(ModuleOutput::failed(format!(
+                "git clone failed (rc={}): {}",
+                clone_res.rc,
+                clone_res.stderr.trim()
+            )));
+        }
+
+        if !bare && version != "HEAD" {
+            if let Err(msg) = git_checkout_version(&dest_str, &remote, &version, force, ctx)? {
+                return Ok(ModuleOutput::failed(msg));
+            }
+        }
+
+        let after_sha = git_rev_parse_head(&dest_str, ctx)?;
+        let mut out = ModuleOutput::ok();
+        out.changed = true;
+        out.data.insert("before".to_string(), Value::Null);
+        out.data.insert(
+            "after".to_string(),
+            after_sha.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        if ctx.diff_mode {
+            let sha_disp = after_sha.as_deref().unwrap_or(&version);
+            out.diff = Some(format!(">> Newly checked out {sha_disp}\n"));
+        }
+        return Ok(out);
+    }
+
+    // Existing git repository at `dest`.
+    let before_sha = git_rev_parse_head(&dest_str, ctx)?;
+
+    if !update {
+        let mut out = ModuleOutput::ok();
+        out.changed = false;
+        out.data.insert(
+            "before".to_string(),
+            before_sha.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        out.data.insert(
+            "after".to_string(),
+            before_sha.map(Value::String).unwrap_or(Value::Null),
+        );
+        return Ok(out);
+    }
+
+    let cur_url_res = run_git_command(
+        &[
+            "-C".to_string(),
+            dest_str.clone(),
+            "remote".to_string(),
+            "get-url".to_string(),
+            remote.clone(),
+        ],
+        None,
+        ctx,
+    )?;
+    let remote_url_changed = cur_url_res.rc == 0 && cur_url_res.stdout.trim() != repo_str.trim();
+
+    let has_local_mods = if bare {
+        false
+    } else {
+        let st_res = run_git_command(
+            &[
+                "-C".to_string(),
+                dest_str.clone(),
+                "status".to_string(),
+                "--porcelain".to_string(),
+                "--untracked-files=no".to_string(),
+            ],
+            None,
+            ctx,
+        )?;
+        st_res.rc == 0 && !st_res.stdout.trim().is_empty()
+    };
+
+    if has_local_mods && !force {
+        return Ok(ModuleOutput::failed(format!(
+            "Local modifications exist in the destination: {raw_dest} (force=no)."
+        )));
+    }
+
+    if ctx.check_mode {
+        let mut target_sha = match git_ls_remote_resolve(&repo_str, &version, ctx) {
+            Ok(s) => s,
+            Err(e) => return Ok(ModuleOutput::failed(e.to_string())),
+        };
+        if target_sha.is_none() {
+            let rp = run_git_command(
+                &[
+                    "-C".to_string(),
+                    dest_str.clone(),
+                    "rev-parse".to_string(),
+                    "--verify".to_string(),
+                    format!("{version}^{{commit}}"),
+                ],
+                None,
+                ctx,
+            )?;
+            if rp.rc == 0 && !rp.stdout.trim().is_empty() {
+                target_sha = Some(rp.stdout.trim().to_string());
+            }
+        }
+        let after_sha = target_sha.or_else(|| before_sha.clone());
+        let sha_changed = before_sha != after_sha;
+        let changed = sha_changed || (has_local_mods && force) || remote_url_changed;
+
+        let mut out = ModuleOutput::ok();
+        out.changed = changed;
+        out.data.insert(
+            "before".to_string(),
+            before_sha.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        out.data.insert(
+            "after".to_string(),
+            after_sha.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        out.data.insert(
+            "remote_url_changed".to_string(),
+            Value::Bool(remote_url_changed),
+        );
+        if changed && ctx.diff_mode {
+            if let (Some(b), Some(a)) = (&before_sha, &after_sha) {
+                if b != a {
+                    let gd = run_git_command(
+                        &[
+                            "-C".to_string(),
+                            dest_str.clone(),
+                            "diff".to_string(),
+                            b.clone(),
+                            a.clone(),
+                        ],
+                        None,
+                        ctx,
+                    )?;
+                    if gd.rc == 0 && !gd.stdout.is_empty() {
+                        out.diff = Some(gd.stdout);
+                    } else {
+                        out.diff = Some(compute_unified_diff(
+                            &format!("before: {raw_dest}"),
+                            &format!("{b}\n"),
+                            &format!("after: {raw_dest}"),
+                            &format!("{a}\n"),
+                        ));
+                    }
+                } else if has_local_mods {
+                    let gd = run_git_command(
+                        &["-C".to_string(), dest_str.clone(), "diff".to_string()],
+                        None,
+                        ctx,
+                    )?;
+                    if gd.rc == 0 && !gd.stdout.is_empty() {
+                        out.diff = Some(gd.stdout);
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    if remote_url_changed {
+        let set_url = run_git_command(
+            &[
+                "-C".to_string(),
+                dest_str.clone(),
+                "remote".to_string(),
+                "set-url".to_string(),
+                remote.clone(),
+                repo_str.clone(),
+            ],
+            None,
+            ctx,
+        )?;
+        if set_url.rc != 0 {
+            return Ok(ModuleOutput::failed(format!(
+                "git remote set-url failed: {}",
+                set_url.stderr.trim()
+            )));
+        }
+    }
+
+    let local_mod_diff = if has_local_mods && force && ctx.diff_mode {
+        let gd = run_git_command(
+            &[
+                "-C".to_string(),
+                dest_str.clone(),
+                "diff".to_string(),
+                "-R".to_string(),
+            ],
+            None,
+            ctx,
+        )?;
+        if gd.rc == 0 && !gd.stdout.is_empty() {
+            Some(gd.stdout)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if has_local_mods && force {
+        let rst = run_git_command(
+            &[
+                "-C".to_string(),
+                dest_str.clone(),
+                "reset".to_string(),
+                "--hard".to_string(),
+                "HEAD".to_string(),
+            ],
+            None,
+            ctx,
+        )?;
+        if rst.rc != 0 {
+            return Ok(ModuleOutput::failed(format!(
+                "git reset --hard failed: {}",
+                rst.stderr.trim()
+            )));
+        }
+    }
+
+    let mut fetch_args = vec![
+        "-C".to_string(),
+        dest_str.clone(),
+        "fetch".to_string(),
+        "--tags".to_string(),
+        "--prune".to_string(),
+    ];
+    if force {
+        fetch_args.push("--force".to_string());
+    }
+    fetch_args.push(remote.clone());
+    let fetch_res = run_git_command(&fetch_args, None, ctx)?;
+    if fetch_res.rc != 0 {
+        return Ok(ModuleOutput::failed(format!(
+            "git fetch failed (rc={}): {}",
+            fetch_res.rc,
+            fetch_res.stderr.trim()
+        )));
+    }
+
+    if !bare {
+        let eff_version = if version == "HEAD" {
+            // Resolve remote HEAD symbolic ref or commit SHA
+            let sym = run_git_command(
+                &[
+                    "-C".to_string(),
+                    dest_str.clone(),
+                    "symbolic-ref".to_string(),
+                    "--short".to_string(),
+                    format!("refs/remotes/{remote}/HEAD"),
+                ],
+                None,
+                ctx,
+            )?;
+            if sym.rc == 0 {
+                let s = sym.stdout.trim();
+                s.strip_prefix(&format!("{remote}/"))
+                    .unwrap_or(s)
+                    .to_string()
+            } else {
+                git_ls_remote_resolve(&repo_str, "HEAD", ctx)?.unwrap_or_else(|| "HEAD".to_string())
+            }
+        } else {
+            version.clone()
+        };
+        if let Err(msg) = git_checkout_version(&dest_str, &remote, &eff_version, force, ctx)? {
+            return Ok(ModuleOutput::failed(msg));
+        }
+    }
+
+    let after_sha = git_rev_parse_head(&dest_str, ctx)?;
+    let sha_changed = before_sha != after_sha;
+    let changed = sha_changed || (has_local_mods && force) || remote_url_changed;
+
+    let mut out = ModuleOutput::ok();
+    out.changed = changed;
+    out.data.insert(
+        "before".to_string(),
+        before_sha.clone().map(Value::String).unwrap_or(Value::Null),
+    );
+    out.data.insert(
+        "after".to_string(),
+        after_sha.clone().map(Value::String).unwrap_or(Value::Null),
+    );
+    out.data.insert(
+        "remote_url_changed".to_string(),
+        Value::Bool(remote_url_changed),
+    );
+    if changed && ctx.diff_mode && !bare {
+        if let (Some(b), Some(a)) = (&before_sha, &after_sha) {
+            if b != a {
+                let gd = run_git_command(
+                    &[
+                        "-C".to_string(),
+                        dest_str.clone(),
+                        "diff".to_string(),
+                        b.clone(),
+                        a.clone(),
+                    ],
+                    None,
+                    ctx,
+                )?;
+                if gd.rc == 0 && !gd.stdout.is_empty() {
+                    out.diff = Some(gd.stdout);
+                }
+            } else if local_mod_diff.is_some() {
+                out.diff = local_mod_diff;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn git_checkout_version(
+    dest_str: &str,
+    remote: &str,
+    version: &str,
+    force: bool,
+    ctx: &ModuleContext<'_>,
+) -> Result<Result<(), String>, AnsibleError> {
+    // Prefer tracking remote branch if `refs/remotes/<remote>/<version>` exists.
+    let remote_branch_ref = format!("refs/remotes/{remote}/{version}");
+    let has_remote_branch = run_git_command(
+        &[
+            "-C".to_string(),
+            dest_str.to_string(),
+            "show-ref".to_string(),
+            "--verify".to_string(),
+            "--quiet".to_string(),
+            remote_branch_ref.clone(),
+        ],
+        None,
+        ctx,
+    )?
+    .rc == 0;
+
+    let mut args = vec![
+        "-C".to_string(),
+        dest_str.to_string(),
+        "checkout".to_string(),
+    ];
+    if force {
+        args.push("--force".to_string());
+    }
+    if has_remote_branch {
+        args.push("-B".to_string());
+        args.push(version.to_string());
+        args.push(remote_branch_ref);
+    } else {
+        args.push("--detach".to_string());
+        args.push(version.to_string());
+    }
+
+    let co = run_git_command(&args, None, ctx)?;
+    if co.rc != 0 {
+        return Ok(Err(format!(
+            "Failed to checkout '{version}' in '{dest_str}': {}",
+            co.stderr.trim()
+        )));
+    }
+    Ok(Ok(()))
+}
+
+// ---------- Module: wait_for_connection ----------
+
+fn mod_wait_for_connection(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let delay = get_f64_arg(args, "delay", 0.0).max(0.0);
+    let sleep_secs = get_f64_arg(args, "sleep", 1.0).clamp(0.01, 60.0);
+    let timeout_secs = get_f64_arg(args, "timeout", 600.0).max(0.0);
+    let _connect_timeout = get_f64_arg(args, "connect_timeout", 5.0).clamp(0.05, 60.0);
+
+    let start = Instant::now();
+    if delay > 0.0 {
+        std::thread::sleep(Duration::from_secs_f64(delay));
+    }
+    let deadline = start + Duration::from_secs_f64(delay + timeout_secs);
+    let sleep_dur = Duration::from_secs_f64(sleep_secs);
+
+    let mut last_err = String::new();
+    loop {
+        let ok = if let Some(transport) = ctx.transport {
+            match transport.exec_command("echo ansible_rs_conn_ok", None, false, None) {
+                Ok(res) if res.rc == 0 && res.stdout.contains("ansible_rs_conn_ok") => true,
+                Ok(res) => {
+                    last_err = format!("rc={} stderr={}", res.rc, res.stderr.trim());
+                    false
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    false
+                }
+            }
+        } else {
+            true
+        };
+
+        if ok {
+            let mut out = ModuleOutput::ok();
+            out.data.insert(
+                "elapsed".to_string(),
+                Value::Number(start.elapsed().as_secs().into()),
+            );
+            return Ok(out);
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            let mut out = ModuleOutput::failed(format!(
+                "timed out waiting for connection test after {}s: {last_err}",
+                start.elapsed().as_secs()
+            ));
+            out.data.insert(
+                "elapsed".to_string(),
+                Value::Number(start.elapsed().as_secs().into()),
+            );
+            return Ok(out);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(sleep_dur.min(remaining));
+    }
+}
+
+// ---------- Module: archive ----------
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Deterministic, zero-dependency, safe-Rust stored ZIP archive writer (compatible with `unzip` & Python `zipfile`).
+fn write_stored_zip_archive(
+    dest: &Path,
+    entries: &[(String, Vec<u8>, u32)],
+) -> Result<(), AnsibleError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut central_dir: Vec<u8> = Vec::new();
+
+    for (name, data, mode) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let size = u32::try_from(data.len()).map_err(|_| {
+            AnsibleError::module("archive", format!("zip entry '{name}' exceeds 4 GiB"))
+        })?;
+        let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
+            AnsibleError::module("archive", format!("zip entry name '{name}' too long"))
+        })?;
+        let local_offset = u32::try_from(buf.len()).map_err(|_| {
+            AnsibleError::module("archive", "zip archive offset exceeds 4 GiB".to_string())
+        })?;
+
+        // Local file header
+        buf.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+        buf.extend_from_slice(&0u16.to_le_bytes()); // method = store (0)
+        buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        buf.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date (deterministic)
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&name_len.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        buf.extend_from_slice(name_bytes);
+        buf.extend_from_slice(data);
+
+        // Central directory header
+        let ext_attr: u32 = ((0o100_000 | (mode & 0o7777)) << 16) | 0x20;
+        central_dir.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central_dir.extend_from_slice(&0x031Eu16.to_le_bytes()); // version made by (Unix)
+        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // method = store
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central_dir.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+        central_dir.extend_from_slice(&crc.to_le_bytes());
+        central_dir.extend_from_slice(&size.to_le_bytes());
+        central_dir.extend_from_slice(&size.to_le_bytes());
+        central_dir.extend_from_slice(&name_len.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        central_dir.extend_from_slice(&ext_attr.to_le_bytes());
+        central_dir.extend_from_slice(&local_offset.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = u32::try_from(buf.len()).map_err(|_| {
+        AnsibleError::module("archive", "zip central directory exceeds 4 GiB".to_string())
+    })?;
+    let cd_size = u32::try_from(central_dir.len()).map_err(|_| {
+        AnsibleError::module("archive", "zip central directory size overflow".to_string())
+    })?;
+    let count = u16::try_from(entries.len()).map_err(|_| {
+        AnsibleError::module("archive", "zip entry count exceeds 65535".to_string())
+    })?;
+
+    buf.extend_from_slice(&central_dir);
+    // End of central directory record
+    buf.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_offset.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    if let Some(parent) = dest.parent() {
+        if !parent.exists() {
+            fs::create_dir_all(parent)
+                .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
+        }
+    }
+    fs::write(dest, &buf).map_err(|e| AnsibleError::io(dest.display().to_string(), e))?;
+    Ok(())
+}
+
+fn read_zip_entry_names(archive_path: &Path) -> Option<Vec<String>> {
+    let bytes = fs::read(archive_path).ok()?;
+    let mut eocd_pos: Option<usize> = None;
+    if bytes.len() < 22 {
+        return None;
+    }
+    let min_pos = bytes.len().saturating_sub(65_557);
+    let mut pos = bytes.len() - 22;
+    loop {
+        if read_u32_le(&bytes, pos) == Some(0x0605_4B50) {
+            eocd_pos = Some(pos);
+            break;
+        }
+        if pos <= min_pos {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd_pos?;
+    let total_entries = usize::from(read_u16_le(&bytes, eocd + 10)?);
+    let cd_offset = usize::try_from(read_u32_le(&bytes, eocd + 16)?).ok()?;
+    let mut cursor = cd_offset;
+    let mut names = Vec::with_capacity(total_entries);
+    for _ in 0..total_entries {
+        if read_u32_le(&bytes, cursor) != Some(0x0201_4B50) {
+            return None;
+        }
+        let name_len = usize::from(read_u16_le(&bytes, cursor + 28)?);
+        let extra_len = usize::from(read_u16_le(&bytes, cursor + 30)?);
+        let comment_len = usize::from(read_u16_le(&bytes, cursor + 32)?);
+        let name_start = cursor + 46;
+        let name_end = name_start.checked_add(name_len)?;
+        let raw_name = bytes.get(name_start..name_end)?;
+        let name = String::from_utf8_lossy(raw_name)
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        if !name.is_empty() {
+            names.push(name);
+        }
+        cursor = name_end.checked_add(extra_len)?.checked_add(comment_len)?;
+    }
+    names.sort();
+    Some(names)
+}
+
+fn read_tar_entry_names(archive_path: &Path) -> Option<Vec<String>> {
+    let out = Command::new("tar")
+        .arg("-tf")
+        .arg(archive_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.ends_with('/'))
+        .map(|l| l.trim_start_matches("./").to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+fn expand_local_archive_glob(
+    raw_spec: &str,
+    ctx: &ModuleContext<'_>,
+) -> Result<Vec<PathBuf>, AnsibleError> {
+    if !raw_spec.contains('*') && !raw_spec.contains('?') && !raw_spec.contains('[') {
+        let p = resolve_target_path(raw_spec, ctx.target_root, ctx.base_dir)?;
+        if p.exists() {
+            return Ok(vec![p]);
+        }
+        return Ok(Vec::new());
+    }
+    let p_raw = Path::new(raw_spec);
+    let parent_str = p_raw.parent().and_then(|p| p.to_str()).unwrap_or(".");
+    let file_pat = p_raw.file_name().and_then(|n| n.to_str()).unwrap_or("*");
+    let parent_dir = resolve_target_path(parent_str, ctx.target_root, ctx.base_dir)?;
+    if !parent_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let re = compile_find_pattern(file_pat, false)?;
+    let mut matched = Vec::new();
+    for entry in fs::read_dir(&parent_dir)
+        .map_err(|e| AnsibleError::io(parent_dir.display().to_string(), e))?
+    {
+        let entry = entry.map_err(|e| AnsibleError::io(parent_dir.display().to_string(), e))?;
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if re.is_match(&fname) {
+            matched.push(entry.path());
+        }
+    }
+    matched.sort();
+    Ok(matched)
+}
+
+fn collect_archive_files_recursive(
+    root_path: &Path,
+    arc_root: &Path,
+    excludes: &[PathBuf],
+    exclude_res: &[Regex],
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), AnsibleError> {
+    if excludes
+        .iter()
+        .any(|ex| root_path == ex || root_path.starts_with(ex))
+    {
+        return Ok(());
+    }
+    let rel = root_path
+        .strip_prefix(arc_root)
+        .unwrap_or(root_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if exclude_res.iter().any(|re| re.is_match(&rel)) {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(root_path)
+        .map_err(|e| AnsibleError::io(root_path.display().to_string(), e))?;
+    if meta.is_dir() {
+        let mut children: Vec<PathBuf> = fs::read_dir(root_path)
+            .map_err(|e| AnsibleError::io(root_path.display().to_string(), e))?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .collect();
+        children.sort();
+        for ch in children {
+            collect_archive_files_recursive(&ch, arc_root, excludes, exclude_res, out)?;
+        }
+    } else if meta.is_file() {
+        out.push((rel, root_path.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn common_parent_dir(paths: &[PathBuf]) -> PathBuf {
+    let mut parents: Vec<Vec<std::ffi::OsString>> = paths
+        .iter()
+        .map(|p| {
+            p.parent()
+                .unwrap_or_else(|| Path::new("/"))
+                .components()
+                .map(|c| c.as_os_str().to_os_string())
+                .collect()
+        })
+        .collect();
+    let Some(first) = parents.first().cloned() else {
+        return PathBuf::from("/");
+    };
+    let mut common_len = first.len();
+    for p in parents.drain(1..) {
+        let mut i = 0;
+        while i < common_len && i < p.len() && first.get(i) == p.get(i) {
+            i += 1;
+        }
+        common_len = i;
+    }
+    let mut out = PathBuf::new();
+    for comp in first.into_iter().take(common_len) {
+        out.push(comp);
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+fn mod_archive(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let raw_paths = extract_find_str_list(args.get("path"), false);
+    if raw_paths.is_empty() {
+        return Ok(ModuleOutput::failed("archive module requires 'path'"));
+    }
+    let format = get_str_arg(args, &["format"])
+        .unwrap_or_else(|| "gz".to_string())
+        .to_ascii_lowercase();
+    if !matches!(format.as_str(), "gz" | "tgz" | "tar" | "bz2" | "xz" | "zip") {
+        return Ok(ModuleOutput::failed(format!(
+            "archive: unsupported format '{format}' (supported: gz, tgz, tar, bz2, xz, zip)"
+        )));
+    }
+    let remove = get_bool_arg(args, "remove", false);
+    let desired_mode = match args.get("mode") {
+        Some(v) if !v.is_null() => Some(parse_mode(v)?),
+        _ => None,
+    };
+    let raw_excludes = extract_find_str_list(args.get("exclude_path"), false);
+    let raw_excl_pats = extract_find_str_list(args.get("exclusion_patterns"), false);
+
+    let ext = match format.as_str() {
+        "gz" | "tgz" => "tar.gz",
+        "bz2" => "tar.bz2",
+        "xz" => "tar.xz",
+        "tar" => "tar",
+        "zip" => "zip",
+        _ => "tar.gz",
+    };
+    let raw_dest = get_str_arg(args, &["dest"]).unwrap_or_else(|| {
+        let first = raw_paths.first().map(String::as_str).unwrap_or("archive");
+        format!("{}.{ext}", first.trim_end_matches('/'))
+    });
+
+    // Remote SSH archive execution via python3/tar
+    if let Some(transport) = ctx.transport {
+        let paths_json = serde_json::to_string(&raw_paths)?;
+        let excl_json = serde_json::to_string(&raw_excludes)?;
+        let excl_pat_json = serde_json::to_string(&raw_excl_pats)?;
+        let py = "\
+import os, sys, glob, json, tarfile, zipfile, fnmatch
+paths = json.loads(sys.argv[1])
+dest = sys.argv[2]
+fmt = sys.argv[3]
+remove = sys.argv[4] == '1'
+check_mode = sys.argv[5] == '1'
+excl = set(json.loads(sys.argv[6]))
+excl_pats = json.loads(sys.argv[7])
+expanded = []
+missing = []
+for p in paths:
+    matches = sorted(glob.glob(p))
+    if matches:
+        expanded.extend(matches)
+    else:
+        missing.append(p)
+if not expanded:
+    print(json.dumps({'changed': False, 'archived': [], 'missing': missing, 'dest': dest, 'dest_state': 'absent'}))
+    sys.exit(0)
+arcroot = os.path.commonpath([os.path.dirname(p.rstrip('/')) or '/' for p in expanded])
+files = []
+for ep in expanded:
+    if ep in excl:
+        continue
+    if os.path.isdir(ep):
+        for dp, dns, fns in os.walk(ep):
+            dns.sort(); fns.sort()
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                rel = os.path.relpath(fp, arcroot)
+                if fp in excl or any(fnmatch.fnmatch(rel, pat) for pat in excl_pats):
+                    continue
+                files.append((rel, fp))
+    elif os.path.isfile(ep):
+        rel = os.path.relpath(ep, arcroot)
+        if not any(fnmatch.fnmatch(rel, pat) for pat in excl_pats):
+            files.append((rel, ep))
+files.sort()
+desired_rels = [r for r, _ in files]
+need_create = True
+if os.path.isfile(dest):
+    existing = None
+    try:
+        if fmt == 'zip':
+            with zipfile.ZipFile(dest, 'r') as zf:
+                existing = sorted(n.rstrip('/') for n in zf.namelist() if not n.endswith('/'))
+        else:
+            with tarfile.open(dest, 'r:*') as tf:
+                existing = sorted(m.name.lstrip('./') for m in tf.getmembers() if m.isfile())
+    except Exception:
+        existing = None
+    dest_mt = os.path.getmtime(dest)
+    src_mt = max((os.path.getmtime(fp) for _, fp in files), default=0.0)
+    if existing == desired_rels and dest_mt >= src_mt:
+        need_create = False
+if need_create and not check_mode:
+    parent = os.path.dirname(dest)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if fmt == 'zip':
+        with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for rel, fp in files:
+                zf.write(fp, rel)
+    else:
+        mode_map = {'gz': 'w:gz', 'tgz': 'w:gz', 'tar': 'w', 'bz2': 'w:bz2', 'xz': 'w:xz'}
+        with tarfile.open(dest, mode_map[fmt]) as tf:
+            for rel, fp in files:
+                tf.add(fp, arcname=rel)
+    if remove:
+        for _, fp in files:
+            try: os.remove(fp)
+            except OSError: pass
+print(json.dumps({
+    'changed': need_create,
+    'archived': [fp for _, fp in files],
+    'missing': missing,
+    'dest': dest,
+    'arcroot': arcroot + ('/' if not arcroot.endswith('/') else ''),
+    'dest_state': 'archive' if not missing else 'incomplete',
+    'expanded_paths': expanded,
+    'expanded_exclude_paths': sorted(excl),
+    'state': 'file' if (os.path.isfile(dest) or not check_mode) else 'absent'
+}))
+";
+        let argv = vec![
+            "python3".to_string(),
+            "-c".to_string(),
+            py.to_string(),
+            paths_json,
+            raw_dest.clone(),
+            format.clone(),
+            if remove { "1" } else { "0" }.to_string(),
+            if ctx.check_mode { "1" } else { "0" }.to_string(),
+            excl_json,
+            excl_pat_json,
+        ];
+        let res = transport.exec_argv(&argv, None, ctx.use_become, ctx.become_user)?;
+        if res.rc != 0 {
+            return Ok(ModuleOutput::failed(format!(
+                "remote archive failed (rc={}): {}",
+                res.rc,
+                res.stderr.trim()
+            )));
+        }
+        let parsed: Value = serde_json::from_str(res.stdout.trim()).map_err(|e| {
+            AnsibleError::module(
+                "archive",
+                format!("failed to parse remote archive JSON: {e}"),
+            )
+        })?;
+        let mut out = ModuleOutput::ok();
+        if let Value::Object(map) = parsed {
+            out.changed = map
+                .get("changed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            for (k, v) in map {
+                if k != "changed" {
+                    out.data.insert(k, v);
+                }
+            }
+        }
+        if let Some(m) = desired_mode {
+            if ensure_target_mode(&raw_dest, m, ctx)? {
+                out.changed = true;
+            }
+        }
+        return Ok(out);
+    }
+
+    // Local archive creation (with full sandbox support)
+    let dest_path = resolve_target_path(&raw_dest, ctx.target_root, ctx.base_dir)?;
+    let mut expanded_paths: Vec<PathBuf> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    for spec in &raw_paths {
+        let matches = expand_local_archive_glob(spec, ctx)?;
+        if matches.is_empty() {
+            missing.push(spec.clone());
+        } else {
+            expanded_paths.extend(matches);
+        }
+    }
+    let mut excluded_paths: Vec<PathBuf> = Vec::new();
+    for ex in &raw_excludes {
+        excluded_paths.extend(expand_local_archive_glob(ex, ctx)?);
+    }
+    let mut exclude_res: Vec<Regex> = Vec::new();
+    for pat in &raw_excl_pats {
+        exclude_res.push(compile_find_pattern(pat, false)?);
+    }
+
+    if expanded_paths.is_empty() {
+        let mut out = ModuleOutput::ok();
+        out.data.insert("dest".to_string(), Value::String(raw_dest));
+        out.data
+            .insert("archived".to_string(), Value::Array(Vec::new()));
+        out.data.insert(
+            "missing".to_string(),
+            Value::Array(missing.into_iter().map(Value::String).collect()),
+        );
+        out.data.insert(
+            "dest_state".to_string(),
+            Value::String("absent".to_string()),
+        );
+        return Ok(out);
+    }
+
+    let arc_root = common_parent_dir(&expanded_paths);
+    let mut collected: Vec<(String, PathBuf)> = Vec::new();
+    for ep in &expanded_paths {
+        collect_archive_files_recursive(
+            ep,
+            &arc_root,
+            &excluded_paths,
+            &exclude_res,
+            &mut collected,
+        )?;
+    }
+    collected.sort_by(|a, b| a.0.cmp(&b.0));
+    collected.dedup_by(|a, b| a.0 == b.0);
+
+    let desired_rels: Vec<String> = collected.iter().map(|(r, _)| r.clone()).collect();
+
+    // Idempotency check: if dest exists, entry names match, and dest mtime >= all source mtimes
+    let mut need_create = true;
+    if dest_path.is_file() {
+        let existing_names = if format == "zip" {
+            read_zip_entry_names(&dest_path)
+        } else {
+            read_tar_entry_names(&dest_path)
+        };
+        if existing_names.as_deref() == Some(desired_rels.as_slice()) {
+            let dest_mtime = fs::metadata(&dest_path).and_then(|m| m.modified()).ok();
+            let all_older_or_eq = match dest_mtime {
+                Some(dm) => collected.iter().all(|(_, p)| {
+                    fs::metadata(p)
+                        .and_then(|m| m.modified())
+                        .map(|sm| dm >= sm)
+                        .unwrap_or(false)
+                }),
+                None => false,
+            };
+            if all_older_or_eq {
+                need_create = false;
+            }
+        }
+    }
+
+    let mut out = ModuleOutput::ok();
+    out.changed = need_create;
+    if need_create && !ctx.check_mode {
+        if let Some(parent) = dest_path.parent() {
+            if !parent.exists() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| AnsibleError::io(parent.display().to_string(), e))?;
+            }
+        }
+        if format == "zip" {
+            let mut zip_entries: Vec<(String, Vec<u8>, u32)> = Vec::with_capacity(collected.len());
+            for (rel, fp) in &collected {
+                let data =
+                    fs::read(fp).map_err(|e| AnsibleError::io(fp.display().to_string(), e))?;
+                let mode = current_mode(fp).unwrap_or(0o644);
+                zip_entries.push((rel.clone(), data, mode));
+            }
+            write_stored_zip_archive(&dest_path, &zip_entries)?;
+        } else {
+            let tar_flag = match format.as_str() {
+                "gz" | "tgz" => "-czf",
+                "bz2" => "-cjf",
+                "xz" => "-cJf",
+                "tar" => "-cf",
+                _ => "-czf",
+            };
+            let mut cmd = Command::new("tar");
+            cmd.arg(tar_flag).arg(&dest_path).arg("-C").arg(&arc_root);
+            for (rel, _) in &collected {
+                cmd.arg(rel);
+            }
+            let tar_out = cmd
+                .output()
+                .map_err(|e| AnsibleError::module("archive", format!("failed to run tar: {e}")))?;
+            if !tar_out.status.success() {
+                return Ok(ModuleOutput::failed(format!(
+                    "tar archive creation failed: {}",
+                    String::from_utf8_lossy(&tar_out.stderr).trim()
+                )));
+            }
+        }
+        if remove {
+            for (_, fp) in &collected {
+                let _ = fs::remove_file(fp);
+            }
+        }
+    }
+
+    if let Some(m) = desired_mode {
+        if dest_path.exists() && apply_mode(&dest_path, m, ctx.check_mode)? {
+            out.changed = true;
+        }
+    }
+
+    let archived_display: Vec<Value> = collected
+        .iter()
+        .map(|(_, fp)| {
+            let display = match ctx.target_root {
+                Some(root) => fp
+                    .strip_prefix(root)
+                    .map(|r| format!("/{}", r.display()))
+                    .unwrap_or_else(|_| fp.display().to_string()),
+                None => fp.display().to_string(),
+            };
+            Value::String(display)
+        })
+        .collect();
+    let arcroot_str = match ctx.target_root {
+        Some(root) => arc_root
+            .strip_prefix(root)
+            .map(|r| format!("/{}/", r.display().to_string().trim_matches('/')))
+            .unwrap_or_else(|_| format!("{}/", arc_root.display())),
+        None => format!("{}/", arc_root.display().to_string().trim_end_matches('/')),
+    };
+
+    out.data.insert("dest".to_string(), Value::String(raw_dest));
+    out.data
+        .insert("archived".to_string(), Value::Array(archived_display));
+    out.data.insert(
+        "missing".to_string(),
+        Value::Array(missing.iter().cloned().map(Value::String).collect()),
+    );
+    out.data
+        .insert("arcroot".to_string(), Value::String(arcroot_str));
+    out.data.insert(
+        "dest_state".to_string(),
+        Value::String(if missing.is_empty() {
+            "archive".to_string()
+        } else {
+            "incomplete".to_string()
+        }),
+    );
+    out.data.insert(
+        "state".to_string(),
+        Value::String(if dest_path.exists() || !ctx.check_mode {
+            "file".to_string()
+        } else {
+            "absent".to_string()
+        }),
+    );
+    Ok(out)
+}
+
+// ---------- Module: systemd_service / systemd ----------
+
+fn normalize_systemd_unit_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('.') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.service")
+    }
+}
+
+fn parse_wanted_by_targets(unit_content: &str) -> Vec<String> {
+    let mut in_install = false;
+    let mut targets = Vec::new();
+    for line in unit_content.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            in_install = t.eq_ignore_ascii_case("[Install]");
+            continue;
+        }
+        if in_install {
+            if let Some((k, v)) = t.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("WantedBy") {
+                    for tok in v.split_whitespace() {
+                        if !tok.is_empty() {
+                            targets.push(tok.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        targets.push("multi-user.target".to_string());
+    }
+    targets
+}
+
+fn mod_systemd_service(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let raw_name = get_str_arg(args, &["name", "unit", "service"]);
+    let state = get_str_arg(args, &["state"]);
+    let enabled = args.get("enabled").map(to_ansible_bool);
+    let masked = args.get("masked").map(to_ansible_bool);
+    let daemon_reload =
+        get_bool_arg(args, "daemon_reload", false) || get_bool_arg(args, "daemon-reload", false);
+    let daemon_reexec =
+        get_bool_arg(args, "daemon_reexec", false) || get_bool_arg(args, "daemon-reexec", false);
+    let scope = get_str_arg(args, &["scope"]).unwrap_or_else(|| "system".to_string());
+    let unit_content = get_str_arg(args, &["unit_content", "content"]);
+    let dropin_name = get_str_arg(args, &["dropin_name"]);
+    let dropin_content = get_str_arg(args, &["dropin_content"]);
+
+    if let Some(ref st) = state {
+        if !matches!(
+            st.as_str(),
+            "started" | "stopped" | "restarted" | "reloaded"
+        ) {
+            return Ok(ModuleOutput::failed(format!(
+                "systemd_service: invalid state '{st}' (expected started, stopped, restarted, or reloaded)"
+            )));
+        }
+    }
+    if !matches!(scope.as_str(), "system" | "user" | "global") {
+        return Ok(ModuleOutput::failed(format!(
+            "systemd_service: invalid scope '{scope}' (expected system, user, or global)"
+        )));
+    }
+    if raw_name.is_none() && !daemon_reload && !daemon_reexec {
+        return Ok(ModuleOutput::failed(
+            "systemd_service requires 'name' (or daemon_reload/daemon_reexec: true)",
+        ));
+    }
+
+    let unit_name = raw_name.as_deref().map(normalize_systemd_unit_name);
+    let base_unit_dir = get_str_arg(args, &["unit_dir"]).unwrap_or_else(|| {
+        if scope == "user" {
+            "/etc/systemd/user".to_string()
+        } else {
+            "/etc/systemd/system".to_string()
+        }
+    });
+
+    let mut out = ModuleOutput::ok();
+    if let Some(ref u) = unit_name {
+        out.data
+            .insert("name".to_string(), Value::String(u.clone()));
+    }
+    if daemon_reload {
+        out.data
+            .insert("daemon_reload".to_string(), Value::Bool(true));
+    }
+
+    // Optional declarative unit file & drop-in management (works identically locally & over SSH).
+    if let Some(ref u) = unit_name {
+        let unit_file_raw = format!("{}/{u}", base_unit_dir.trim_end_matches('/'));
+        if let Some(ref ucontent) = unit_content {
+            let res = write_content_idempotent(
+                &unit_file_raw,
+                ucontent.as_bytes(),
+                Some(0o644),
+                true,
+                false,
+                false,
+                None,
+                ctx,
+            )?;
+            if res.failed {
+                return Ok(res);
+            }
+            if res.changed {
+                out.changed = true;
+                if out.diff.is_none() {
+                    out.diff = res.diff;
+                }
+            }
+            out.data.insert(
+                "unit_path".to_string(),
+                Value::String(unit_file_raw.clone()),
+            );
+        }
+
+        if let (Some(ref dname), Some(ref dcontent)) = (&dropin_name, &dropin_content) {
+            let clean_dname = if dname.ends_with(".conf") {
+                dname.clone()
+            } else {
+                format!("{dname}.conf")
+            };
+            let dropin_raw = format!(
+                "{}/{u}.d/{clean_dname}",
+                base_unit_dir.trim_end_matches('/')
+            );
+            let res = write_content_idempotent(
+                &dropin_raw,
+                dcontent.as_bytes(),
+                Some(0o644),
+                true,
+                false,
+                false,
+                None,
+                ctx,
+            )?;
+            if res.failed {
+                return Ok(res);
+            }
+            if res.changed {
+                out.changed = true;
+                if let Some(d) = res.diff {
+                    match &mut out.diff {
+                        Some(existing) => existing.push_str(&d),
+                        None => out.diff = Some(d),
+                    }
+                }
+            }
+            out.data
+                .insert("dropin_path".to_string(), Value::String(dropin_raw));
+        }
+    }
+
+    // Offline / sandboxed systemd unit/symlink management (when target_root is set OR when
+    // running without live systemd PID 1 while only managing unit/drop-in/enabled/masked/daemon_reload).
+    let live_systemd_available = ctx.target_root.is_none()
+        && if let Some(transport) = ctx.transport {
+            transport
+                .exec_command(
+                    "test -d /run/systemd/system && command -v systemctl >/dev/null",
+                    None,
+                    false,
+                    None,
+                )
+                .map(|r| r.rc == 0)
+                .unwrap_or(false)
+        } else {
+            Path::new("/run/systemd/system").is_dir()
+                && Command::new("systemctl")
+                    .arg("--version")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+        };
+
+    if !live_systemd_available {
+        if let Some(ref u) = unit_name {
+            let unit_raw = format!("{}/{u}", base_unit_dir.trim_end_matches('/'));
+            // Handle masked: true/false via `/dev/null` symlink
+            if let Some(want_masked) = masked {
+                if let Some(transport) = ctx.transport {
+                    let st = transport.stat_path(
+                        Path::new(&unit_raw),
+                        false,
+                        ctx.use_become,
+                        ctx.become_user,
+                    )?;
+                    let is_masked = st.islnk && st.link_target.as_deref() == Some("/dev/null");
+                    if want_masked && !is_masked {
+                        out.changed = true;
+                        if !ctx.check_mode {
+                            if st.exists {
+                                transport.remove_path(
+                                    Path::new(&unit_raw),
+                                    ctx.use_become,
+                                    ctx.become_user,
+                                )?;
+                            }
+                            transport.symlink(
+                                Path::new("/dev/null"),
+                                Path::new(&unit_raw),
+                                ctx.use_become,
+                                ctx.become_user,
+                            )?;
+                        }
+                    } else if !want_masked && is_masked {
+                        out.changed = true;
+                        if !ctx.check_mode {
+                            transport.remove_path(
+                                Path::new(&unit_raw),
+                                ctx.use_become,
+                                ctx.become_user,
+                            )?;
+                        }
+                    }
+                } else {
+                    let unit_path = resolve_target_path(&unit_raw, ctx.target_root, ctx.base_dir)?;
+                    let is_masked = fs::read_link(&unit_path)
+                        .map(|t| t == Path::new("/dev/null"))
+                        .unwrap_or(false);
+                    if want_masked && !is_masked {
+                        out.changed = true;
+                        if !ctx.check_mode {
+                            if let Some(parent) = unit_path.parent() {
+                                fs::create_dir_all(parent).map_err(|e| {
+                                    AnsibleError::io(parent.display().to_string(), e)
+                                })?;
+                            }
+                            if fs::symlink_metadata(&unit_path).is_ok() {
+                                fs::remove_file(&unit_path).map_err(|e| {
+                                    AnsibleError::io(unit_path.display().to_string(), e)
+                                })?;
+                            }
+                            create_symlink(Path::new("/dev/null"), &unit_path)?;
+                        }
+                    } else if !want_masked && is_masked {
+                        out.changed = true;
+                        if !ctx.check_mode {
+                            fs::remove_file(&unit_path).map_err(|e| {
+                                AnsibleError::io(unit_path.display().to_string(), e)
+                            })?;
+                        }
+                    }
+                }
+                out.data
+                    .insert("masked".to_string(), Value::Bool(want_masked));
+            }
+
+            // Handle enabled: true/false via `<target>.wants/<unit>` symlinks
+            if let Some(want_enabled) = enabled {
+                let unit_text = read_target_bytes(&unit_raw, ctx)?
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                let targets = parse_wanted_by_targets(&unit_text);
+                for tgt in &targets {
+                    let link_raw =
+                        format!("{}/{tgt}.wants/{u}", base_unit_dir.trim_end_matches('/'));
+                    if let Some(transport) = ctx.transport {
+                        let st = transport.stat_path(
+                            Path::new(&link_raw),
+                            false,
+                            ctx.use_become,
+                            ctx.become_user,
+                        )?;
+                        let is_linked =
+                            st.islnk && st.link_target.as_deref() == Some(unit_raw.as_str());
+                        if want_enabled && !is_linked {
+                            out.changed = true;
+                            if !ctx.check_mode {
+                                transport.symlink(
+                                    Path::new(&unit_raw),
+                                    Path::new(&link_raw),
+                                    ctx.use_become,
+                                    ctx.become_user,
+                                )?;
+                            }
+                        } else if !want_enabled && st.exists {
+                            out.changed = true;
+                            if !ctx.check_mode {
+                                transport.remove_path(
+                                    Path::new(&link_raw),
+                                    ctx.use_become,
+                                    ctx.become_user,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let link_path =
+                            resolve_target_path(&link_raw, ctx.target_root, ctx.base_dir)?;
+                        let existing_link = fs::read_link(&link_path).ok();
+                        let is_linked = existing_link.as_deref() == Some(Path::new(&unit_raw));
+                        if want_enabled && !is_linked {
+                            out.changed = true;
+                            if !ctx.check_mode {
+                                if let Some(parent) = link_path.parent() {
+                                    fs::create_dir_all(parent).map_err(|e| {
+                                        AnsibleError::io(parent.display().to_string(), e)
+                                    })?;
+                                }
+                                if fs::symlink_metadata(&link_path).is_ok() {
+                                    fs::remove_file(&link_path).map_err(|e| {
+                                        AnsibleError::io(link_path.display().to_string(), e)
+                                    })?;
+                                }
+                                create_symlink(Path::new(&unit_raw), &link_path)?;
+                            }
+                        } else if !want_enabled && fs::symlink_metadata(&link_path).is_ok() {
+                            out.changed = true;
+                            if !ctx.check_mode {
+                                fs::remove_file(&link_path).map_err(|e| {
+                                    AnsibleError::io(link_path.display().to_string(), e)
+                                })?;
+                            }
+                        }
+                    }
+                }
+                out.data
+                    .insert("enabled".to_string(), Value::Bool(want_enabled));
+            }
+
+            if let Some(ref st) = state {
+                if ctx.target_root.is_none() {
+                    return Ok(ModuleOutput::failed(format!(
+                        "Service is in unknown state (systemd PID 1 is not running for unit '{u}', requested state='{st}')"
+                    )));
+                }
+                // In sandboxed mode, record deterministic unit runtime state marker cleanly.
+                let state_file_raw =
+                    format!("{}/.state/{u}.state", base_unit_dir.trim_end_matches('/'));
+                let prev = read_target_bytes(&state_file_raw, ctx)?
+                    .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                    .unwrap_or_else(|| "stopped".to_string());
+                let (next_state, state_changed) = match st.as_str() {
+                    "started" => ("started", prev != "started"),
+                    "stopped" => ("stopped", prev != "stopped"),
+                    "restarted" => ("started", true),
+                    "reloaded" => (
+                        if prev == "started" {
+                            "started"
+                        } else {
+                            "stopped"
+                        },
+                        true,
+                    ),
+                    _ => (prev.as_str(), false),
+                };
+                if state_changed {
+                    out.changed = true;
+                    if !ctx.check_mode {
+                        let _ = write_content_idempotent(
+                            &state_file_raw,
+                            format!("{next_state}\n").as_bytes(),
+                            Some(0o644),
+                            true,
+                            false,
+                            false,
+                            None,
+                            ctx,
+                        )?;
+                    }
+                }
+                out.data
+                    .insert("state".to_string(), Value::String(next_state.to_string()));
+            }
+        }
+        return Ok(out);
+    }
+
+    // Live systemd host execution via `systemctl`
+    let run_systemctl = |sub_args: &[&str]| -> Result<crate::ssh::CommandResult, AnsibleError> {
+        let mut argv = vec!["systemctl".to_string()];
+        if scope == "user" {
+            argv.push("--user".to_string());
+        } else if scope == "global" {
+            argv.push("--global".to_string());
+        }
+        for a in sub_args {
+            argv.push((*a).to_string());
+        }
+        if let Some(transport) = ctx.transport {
+            transport.exec_argv(&argv, None, ctx.use_become, ctx.become_user)
+        } else {
+            let o = Command::new("systemctl")
+                .args(argv.get(1..).unwrap_or(&[]))
+                .output()
+                .map_err(|e| {
+                    AnsibleError::module("systemd_service", format!("systemctl failed: {e}"))
+                })?;
+            Ok(crate::ssh::CommandResult {
+                rc: o.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+            })
+        }
+    };
+
+    if daemon_reload && !ctx.check_mode {
+        let r = run_systemctl(&["daemon-reload"])?;
+        if r.rc != 0 {
+            return Ok(ModuleOutput::failed(format!(
+                "systemctl daemon-reload failed: {}",
+                r.stderr.trim()
+            )));
+        }
+    }
+    if daemon_reexec && !ctx.check_mode {
+        let r = run_systemctl(&["daemon-reexec"])?;
+        if r.rc != 0 {
+            return Ok(ModuleOutput::failed(format!(
+                "systemctl daemon-reexec failed: {}",
+                r.stderr.trim()
+            )));
+        }
+    }
+
+    if let Some(ref u) = unit_name {
+        if let Some(want_masked) = masked {
+            let cur = run_systemctl(&["is-enabled", u])?;
+            let is_masked = cur.stdout.trim() == "masked";
+            if want_masked != is_masked {
+                out.changed = true;
+                if !ctx.check_mode {
+                    let action = if want_masked { "mask" } else { "unmask" };
+                    let r = run_systemctl(&[action, u])?;
+                    if r.rc != 0 {
+                        return Ok(ModuleOutput::failed(format!(
+                            "systemctl {action} {u} failed: {}",
+                            r.stderr.trim()
+                        )));
+                    }
+                }
+            }
+            out.data
+                .insert("masked".to_string(), Value::Bool(want_masked));
+        }
+
+        if let Some(want_enabled) = enabled {
+            let cur = run_systemctl(&["is-enabled", u])?;
+            let is_enabled = cur.rc == 0 && cur.stdout.trim() == "enabled";
+            if want_enabled != is_enabled {
+                out.changed = true;
+                if !ctx.check_mode {
+                    let action = if want_enabled { "enable" } else { "disable" };
+                    let r = run_systemctl(&[action, u])?;
+                    if r.rc != 0 {
+                        return Ok(ModuleOutput::failed(format!(
+                            "systemctl {action} {u} failed: {}",
+                            r.stderr.trim()
+                        )));
+                    }
+                }
+            }
+            out.data
+                .insert("enabled".to_string(), Value::Bool(want_enabled));
+        }
+
+        if let Some(ref st) = state {
+            let active_res = run_systemctl(&["is-active", u])?;
+            let is_active = active_res.rc == 0 && active_res.stdout.trim() == "active";
+            let action_opt = match st.as_str() {
+                "started" if !is_active => Some("start"),
+                "stopped" if is_active => Some("stop"),
+                "restarted" => Some("restart"),
+                "reloaded" => Some("reload"),
+                _ => None,
+            };
+            if let Some(act) = action_opt {
+                out.changed = true;
+                if !ctx.check_mode {
+                    let r = run_systemctl(&[act, u])?;
+                    if r.rc != 0 {
+                        return Ok(ModuleOutput::failed(format!(
+                            "systemctl {act} {u} failed: {}",
+                            r.stderr.trim()
+                        )));
+                    }
+                }
+            }
+            out.data
+                .insert("state".to_string(), Value::String(st.clone()));
         }
     }
 

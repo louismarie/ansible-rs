@@ -1,0 +1,22 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/deploy.sh": "#!/bin/sh\necho original\n"
+  },
+  "playbook": "- name: Copy validate guard safety proof\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Copy valid script with sh -n validation\n      ansible.builtin.copy:\n        content: |\n          #!/bin/sh\n          echo validated_v2\n        dest: /etc/deploy.sh\n        mode: '0755'\n        validate: 'sh -n %s'\n      register: cp_ok\n    - name: Reject broken shell script BEFORE touching target\n      ansible.builtin.copy:\n        content: |\n          #!/bin/sh\n          if [ true\n        dest: /etc/deploy.sh\n        mode: '0755'\n        validate: 'sh -n %s'\n      ignore_errors: true\n      register: cp_bad\n    - name: Assert broken script failed validation\n      ansible.builtin.assert:\n        that:\n          - cp_ok.changed\n          - cp_bad is failed\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 1,
+      "failed": 0,
+      "ignored": 1
+    }
+  },
+  "expected_files": {
+    "etc/deploy.sh": {
+      "exists": true,
+      "mode": "0755",
+      "exact_content": "#!/bin/sh\necho validated_v2\n"
+    }
+  }
+}

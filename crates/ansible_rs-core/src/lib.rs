@@ -4,6 +4,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod config;
 pub mod error;
 pub mod facts;
 pub mod galaxy;
@@ -19,6 +20,11 @@ pub mod template;
 pub mod value;
 pub mod vault;
 
+pub use config::{
+    discover_config_path, discover_config_path_with_system, normalize_lexical_path,
+    parse_ansible_cfg, parse_ansible_cfg_with_home, AnsibleConfig, GatheringPolicy,
+    SshConnectionConfig,
+};
 pub use error::AnsibleError;
 pub use facts::{
     filter_facts, gather_local_facts, gather_local_facts_with_options, gather_remote_facts,
@@ -55,7 +61,7 @@ pub use runner::{
 };
 pub use ssh::{
     shell_escape, CommandResult, LocalTransport, MockSshTransport, RemoteDirEntry, RemoteStat,
-    SshConfig, SshControlPool, SshTransport, Transport,
+    SshConfig, SshControlPool, SshPoolDefaults, SshTransport, Transport,
 };
 pub use template::{LookupContext, LookupGuard, TemplateEngine};
 pub use value::{is_jinja_truthy, parse_extra_var, parse_ini_value, to_ansible_bool};

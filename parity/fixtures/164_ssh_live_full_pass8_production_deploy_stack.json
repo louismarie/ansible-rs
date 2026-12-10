@@ -1,0 +1,39 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "preseed_git_repos": {
+    "repos/prod.git": {
+      "default_branch": "main",
+      "commits": [
+        {
+          "message": "Initial v1.0.0 release",
+          "files": {
+            "app.txt": "version=1.0.0\n",
+            "README.md": "# Demo\n"
+          },
+          "tag": "v1.0.0"
+        },
+        {
+          "message": "Main v2.0.0 update",
+          "files": {
+            "app.txt": "version=2.0.0\n",
+            "CHANGELOG.md": "- v2.0.0\n"
+          },
+          "tag": "v2.0.0"
+        },
+        {
+          "message": "Release hotfix branch",
+          "branch": "release",
+          "files": {
+            "app.txt": "version=2.0.1-rc1\n",
+            "hotfix.txt": "applied\n"
+          }
+        }
+      ]
+    }
+  },
+  "inline_files": {
+    "templates/env.sh.j2": "#!/bin/sh\nHOST={{ api_url | urlsplit('hostname') }}\nPORT={{ api_url | urlsplit('port') }}\nMEM={{ mem | human_to_bytes }}\nEXT={{ (pkg | splitext)[1] }}\n"
+  },
+  "playbook": "- name: Full Pass 8 Live Docker OpenSSH production deploy\n  hosts: targets\n  gather_facts: false\n  vars:\n    api_url: 'https://edge.prod.local:9443/api'\n    mem: '32M'\n    pkg: 'app-2.0.0.tar.gz'\n    ver: '2.10'\n    pairs: \"{{ ['a', 'b'] | product([1, 2]) | map('join', ':') | join(',') }}\"\n  tasks:\n    - name: Wait for SSH connection\n      ansible.builtin.wait_for_connection:\n        timeout: 15\n    - name: Create remote root\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}\"\n        state: directory\n        mode: '0755'\n    - name: Clone prod bare repo at tag v2.0.0 over SSH\n      ansible.builtin.git:\n        repo: \"{{ ssh_repos }}/prod.git\"\n        dest: \"{{ ssh_root }}/release\"\n        version: v2.0.0\n      when: ver is version('2.9', '>=')\n      register: g_prod\n    - name: Deploy validated env script over SSH\n      ansible.builtin.template:\n        src: env.sh.j2\n        dest: \"{{ ssh_root }}/env.sh\"\n        mode: '0755'\n        validate: 'sh -n %s'\n    - name: Create hardlink for active env script over SSH\n      ansible.builtin.file:\n        src: \"{{ ssh_root }}/env.sh\"\n        dest: \"{{ ssh_root }}/env_active.sh\"\n        state: hard\n    - name: Write computed product summary\n      ansible.builtin.copy:\n        content: \"pairs={{ pairs }}\\nsha={{ g_prod.after }}\\n\"\n        dest: \"{{ ssh_root }}/summary.txt\"\n        mode: '0644'\n"
+}

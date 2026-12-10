@@ -4,8 +4,8 @@ use ansible_rs_core::{
     check_galaxy_requirements, discover_installed_roles, is_vault_encrypted, lint_playbook_file,
     parse_extra_var, parse_ini_inventory_full, parse_inventory_file_with_keyring,
     parse_playbook_file_with_keyring, parse_requirements_file, plan_playbook, run_adhoc,
-    run_playbook, write_junit_xml, AdhocReport, ExecutionPlan, GalaxyCheckReport, LintReport,
-    LintSeverity, PlaybookReport, RunOptions, TaskRecord, TaskStatus, VaultKeyring,
+    run_playbook, write_junit_xml, AdhocReport, AnsibleConfig, ExecutionPlan, GalaxyCheckReport,
+    LintReport, LintSeverity, PlaybookReport, RunOptions, TaskRecord, TaskStatus, VaultKeyring,
 };
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value};
@@ -46,13 +46,31 @@ enum Command {
     Plan(PlanArgs),
     /// Static playbook analyzer detecting syntax errors, duplicate keys, risky modes, shell-vs-command, truthy `when`, and hardcoded secrets
     Lint(LintArgs),
+    /// Inspect resolved `ansible.cfg` and `ANSIBLE_*` environment configuration (`ansible-config` compatible)
+    Config(ConfigArgs),
+}
+
+#[derive(Debug, Args)]
+struct ConfigArgs {
+    #[command(subcommand)]
+    action: ConfigAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Dump the effective resolved configuration (following ANSIBLE_CONFIG -> ./ansible.cfg -> ~/.ansible.cfg -> /etc/ansible/ansible.cfg + env overrides)
+    Dump {
+        /// Emit machine-readable JSON configuration
+        #[arg(long = "json")]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
 struct PlaybookArgs {
-    /// Inventory file path (INI or YAML)
+    /// Inventory file path (INI or YAML; defaults to `[defaults] inventory` from `ansible.cfg` / `ANSIBLE_INVENTORY`)
     #[arg(short = 'i', long = "inventory")]
-    inventory: PathBuf,
+    inventory: Option<PathBuf>,
 
     /// Playbook YAML file path
     playbook: PathBuf,
@@ -89,9 +107,9 @@ struct PlaybookArgs {
     #[arg(short = 'c', long = "connection", default_value = "local")]
     connection: String,
 
-    /// Number of parallel host execution forks
-    #[arg(short = 'f', long = "forks", default_value_t = 5)]
-    forks: usize,
+    /// Number of parallel host execution forks (defaults to `[defaults] forks` from `ansible.cfg` / `ANSIBLE_FORKS`, or 5)
+    #[arg(short = 'f', long = "forks")]
+    forks: Option<usize>,
 
     /// Privilege escalation (`--become`)
     #[arg(short = 'b', long = "become")]
@@ -127,9 +145,9 @@ struct PlanArgs {
     /// Playbook YAML file path
     playbook: PathBuf,
 
-    /// Inventory file path (INI, YAML, JSON, or executable script)
+    /// Inventory file path (INI, YAML, JSON, or executable script; defaults to `ansible.cfg`)
     #[arg(short = 'i', long = "inventory")]
-    inventory: PathBuf,
+    inventory: Option<PathBuf>,
 
     /// Limit execution plan to hosts matching this Ansible host pattern
     #[arg(short = 'l', long = "limit")]
@@ -201,9 +219,9 @@ struct AdhocArgs {
     #[arg(short = 'c', long = "connection", default_value = "local")]
     connection: String,
 
-    /// Number of parallel host execution forks
-    #[arg(short = 'f', long = "forks", default_value_t = 5)]
-    forks: usize,
+    /// Number of parallel host execution forks (defaults to `[defaults] forks` from `ansible.cfg` / `ANSIBLE_FORKS`, or 5)
+    #[arg(short = 'f', long = "forks")]
+    forks: Option<usize>,
 
     /// Privilege escalation (`--become`)
     #[arg(short = 'b', long = "become")]
@@ -270,9 +288,9 @@ enum GalaxyAction {
 
 #[derive(Debug, Args)]
 struct InventoryArgs {
-    /// Inventory file path (INI, YAML, JSON, or executable dynamic inventory script)
+    /// Inventory file path (INI, YAML, JSON, or executable dynamic inventory script; defaults to `ansible.cfg`)
     #[arg(short = 'i', long = "inventory")]
-    inventory: PathBuf,
+    inventory: Option<PathBuf>,
 
     /// Output Ansible-compatible JSON inventory (`_meta.hostvars` + groups)
     #[arg(long = "list")]
@@ -473,9 +491,16 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some(Command::Config(args)) => match handle_config(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("ERROR! {err}");
+                ExitCode::from(1)
+            }
+        },
         None => {
             println!(
-                "ansible-rs v{} — use `ansible-rs playbook ...`, `ansible-rs plan ...`, `ansible-rs adhoc ...`, `ansible-rs inventory ...`, `ansible-rs vault ...`, `ansible-rs galaxy ...`, or `ansible-rs lint ...` (see `--help`).",
+                "ansible-rs v{} — use `ansible-rs playbook ...`, `ansible-rs plan ...`, `ansible-rs adhoc ...`, `ansible-rs inventory ...`, `ansible-rs vault ...`, `ansible-rs galaxy ...`, `ansible-rs config ...`, or `ansible-rs lint ...` (see `--help`).",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -483,9 +508,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn build_keyring(
+fn build_keyring_with_config(
     vault_password_file: Option<&PathBuf>,
     vault_ids: &[String],
+    cfg: Option<&AnsibleConfig>,
 ) -> Result<VaultKeyring, Box<dyn std::error::Error>> {
     let mut keyring = VaultKeyring::new();
     for spec in vault_ids {
@@ -494,7 +520,86 @@ fn build_keyring(
     if let Some(p) = vault_password_file {
         keyring.add_password_file(p)?;
     }
+    if let Some(c) = cfg {
+        if vault_ids.is_empty() {
+            for spec in &c.vault_identity_list {
+                if spec.contains('@') {
+                    keyring.add_vault_id_spec(spec)?;
+                } else {
+                    keyring.add_password_file(std::path::Path::new(spec))?;
+                }
+            }
+        }
+        if vault_password_file.is_none() {
+            if let Some(p) = &c.vault_password_file {
+                keyring.add_password_file(p)?;
+            }
+        }
+    }
     Ok(keyring)
+}
+
+fn build_keyring(
+    vault_password_file: Option<&PathBuf>,
+    vault_ids: &[String],
+) -> Result<VaultKeyring, Box<dyn std::error::Error>> {
+    build_keyring_with_config(vault_password_file, vault_ids, None)
+}
+
+fn handle_config(args: ConfigArgs) -> Result<(), Box<dyn std::error::Error>> {
+    match args.action {
+        ConfigAction::Dump { json } => {
+            let cfg = AnsibleConfig::load(None)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            } else {
+                println!(
+                    "CONFIG_FILE() = {}",
+                    cfg.source_file
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "None".to_string())
+                );
+                if let Some(inv) = &cfg.inventory {
+                    println!("DEFAULT_HOST_LIST = ['{}']", inv.display());
+                }
+                if !cfg.roles_path.is_empty() {
+                    let list: Vec<String> = cfg
+                        .roles_path
+                        .iter()
+                        .map(|p| format!("'{}'", p.display()))
+                        .collect();
+                    println!("DEFAULT_ROLES_PATH = [{}]", list.join(", "));
+                }
+                println!("DEFAULT_FORKS = {}", cfg.forks);
+                println!("DEFAULT_TIMEOUT = {}", cfg.timeout);
+                println!("DEFAULT_STDOUT_CALLBACK = {}", cfg.stdout_callback);
+                println!("DEFAULT_GATHERING = {}", cfg.gathering.as_str());
+                if let Some(fp) = &cfg.fact_path {
+                    println!("DEFAULT_FACT_PATH = {}", fp.display());
+                }
+                println!("HOST_KEY_CHECKING = {}", cfg.host_key_checking);
+                if let Some(vp) = &cfg.vault_password_file {
+                    println!("DEFAULT_VAULT_PASSWORD_FILE = {}", vp.display());
+                }
+                if !cfg.vault_identity_list.is_empty() {
+                    println!(
+                        "DEFAULT_VAULT_IDENTITY_LIST = {:?}",
+                        cfg.vault_identity_list
+                    );
+                }
+                println!("ANSIBLE_PIPELINING = {}", cfg.ssh_connection.pipelining);
+                if let Some(sa) = &cfg.ssh_connection.ssh_args {
+                    println!("ANSIBLE_SSH_ARGS = {sa}");
+                }
+                if let Some(cp) = &cfg.ssh_connection.control_path {
+                    println!("ANSIBLE_SSH_CONTROL_PATH = {cp}");
+                }
+                println!("ANSIBLE_SSH_RETRIES = {}", cfg.ssh_connection.retries);
+            }
+            Ok(())
+        }
+    }
 }
 
 fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error>> {
@@ -506,14 +611,23 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
         .into());
     }
 
-    let keyring = build_keyring(args.vault_password_file.as_ref(), &args.vault_ids)?;
+    let cfg = AnsibleConfig::load(None)?;
+    let keyring = build_keyring_with_config(
+        args.vault_password_file.as_ref(),
+        &args.vault_ids,
+        Some(&cfg),
+    )?;
     let kr_opt = if keyring.is_empty() {
         None
     } else {
         Some(&keyring)
     };
 
-    let inventory = parse_inventory_file_with_keyring(&args.inventory, kr_opt)?;
+    let inv_path = args
+        .inventory
+        .or_else(|| cfg.inventory.clone())
+        .ok_or("no inventory specified (pass `-i <path>` or set `inventory` in ansible.cfg / ANSIBLE_INVENTORY)")?;
+    let inventory = parse_inventory_file_with_keyring(&inv_path, kr_opt)?;
     let playbook = parse_playbook_file_with_keyring(&args.playbook, kr_opt)?;
 
     let mut extra_vars: BTreeMap<String, Value> = BTreeMap::new();
@@ -525,7 +639,7 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
     }
 
     let base_dir = args.playbook.parent().map(PathBuf::from);
-    let options = RunOptions {
+    let mut options = RunOptions {
         check_mode: args.check,
         diff_mode: args.diff,
         limit: args.limit,
@@ -536,7 +650,7 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
         target_root: args.sandbox,
         base_dir,
         allow_commands: true,
-        forks: args.forks.max(1),
+        forks: args.forks.unwrap_or(cfg.forks).max(1),
         connection: args.connection,
         vault_password: None,
         vault_keyring: keyring,
@@ -544,7 +658,12 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
         become_user: args.become_user,
         inline_files: BTreeMap::new(),
         mock_ssh: None,
+        ..Default::default()
     };
+    options.apply_config(&cfg);
+    if let Some(cli_forks) = args.forks {
+        options.forks = cli_forks.max(1);
+    }
 
     let report = run_playbook(&inventory, &playbook, &options)?;
 
@@ -552,11 +671,9 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
         write_junit_xml(&report, junit_path)?;
     }
 
-    let env_json_callback = std::env::var("ANSIBLE_STDOUT_CALLBACK")
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+    let cfg_json_callback = cfg.stdout_callback.trim().eq_ignore_ascii_case("json");
 
-    if args.json || env_json_callback {
+    if args.json || cfg_json_callback {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print_ansible_output(&report);
@@ -566,14 +683,23 @@ fn handle_playbook(args: PlaybookArgs) -> Result<bool, Box<dyn std::error::Error
 }
 
 fn handle_plan(args: PlanArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let keyring = build_keyring(args.vault_password_file.as_ref(), &args.vault_ids)?;
+    let cfg = AnsibleConfig::load(None)?;
+    let keyring = build_keyring_with_config(
+        args.vault_password_file.as_ref(),
+        &args.vault_ids,
+        Some(&cfg),
+    )?;
     let kr_opt = if keyring.is_empty() {
         None
     } else {
         Some(&keyring)
     };
 
-    let inventory = parse_inventory_file_with_keyring(&args.inventory, kr_opt)?;
+    let inv_path = args
+        .inventory
+        .or_else(|| cfg.inventory.clone())
+        .ok_or("no inventory specified (pass `-i <path>` or set `inventory` in ansible.cfg / ANSIBLE_INVENTORY)")?;
+    let inventory = parse_inventory_file_with_keyring(&inv_path, kr_opt)?;
     let playbook = parse_playbook_file_with_keyring(&args.playbook, kr_opt)?;
 
     let mut extra_vars: BTreeMap<String, Value> = BTreeMap::new();
@@ -585,7 +711,7 @@ fn handle_plan(args: PlanArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let base_dir = args.playbook.parent().map(PathBuf::from);
-    let options = RunOptions {
+    let mut options = RunOptions {
         limit: args.limit,
         tags: args.tags,
         skip_tags: args.skip_tags,
@@ -595,6 +721,7 @@ fn handle_plan(args: PlanArgs) -> Result<(), Box<dyn std::error::Error>> {
         vault_keyring: keyring,
         ..Default::default()
     };
+    options.apply_config(&cfg);
 
     let plan = plan_playbook(&inventory, &playbook, &options)?;
     if args.json {
@@ -688,14 +815,23 @@ fn handle_adhoc(args: AdhocArgs) -> Result<bool, Box<dyn std::error::Error>> {
         .into());
     }
 
-    let keyring = build_keyring(args.vault_password_file.as_ref(), &args.vault_ids)?;
+    let cfg = AnsibleConfig::load(None)?;
+    let keyring = build_keyring_with_config(
+        args.vault_password_file.as_ref(),
+        &args.vault_ids,
+        Some(&cfg),
+    )?;
     let kr_opt = if keyring.is_empty() {
         None
     } else {
         Some(&keyring)
     };
 
-    let (inventory, base_dir) = match &args.inventory {
+    let effective_inv_spec = args
+        .inventory
+        .clone()
+        .or_else(|| cfg.inventory.as_ref().map(|p| p.display().to_string()));
+    let (inventory, base_dir) = match &effective_inv_spec {
         Some(inv_spec) => {
             let p = PathBuf::from(inv_spec);
             if p.exists() {
@@ -732,7 +868,7 @@ fn handle_adhoc(args: AdhocArgs) -> Result<bool, Box<dyn std::error::Error>> {
         }
     }
 
-    let options = RunOptions {
+    let mut options = RunOptions {
         check_mode: args.check,
         diff_mode: args.diff,
         limit: args.limit,
@@ -743,7 +879,7 @@ fn handle_adhoc(args: AdhocArgs) -> Result<bool, Box<dyn std::error::Error>> {
         target_root: args.sandbox,
         base_dir,
         allow_commands: true,
-        forks: args.forks.max(1),
+        forks: args.forks.unwrap_or(cfg.forks).max(1),
         connection: args.connection,
         vault_password: None,
         vault_keyring: keyring,
@@ -751,7 +887,12 @@ fn handle_adhoc(args: AdhocArgs) -> Result<bool, Box<dyn std::error::Error>> {
         become_user: args.become_user,
         inline_files: BTreeMap::new(),
         mock_ssh: None,
+        ..Default::default()
     };
+    options.apply_config(&cfg);
+    if let Some(cli_forks) = args.forks {
+        options.forks = cli_forks.max(1);
+    }
 
     let report = run_adhoc(
         &inventory,
@@ -761,11 +902,9 @@ fn handle_adhoc(args: AdhocArgs) -> Result<bool, Box<dyn std::error::Error>> {
         &options,
     )?;
 
-    let env_json_callback = std::env::var("ANSIBLE_STDOUT_CALLBACK")
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+    let cfg_json_callback = cfg.stdout_callback.trim().eq_ignore_ascii_case("json");
 
-    if args.json || env_json_callback {
+    if args.json || cfg_json_callback {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print_adhoc_output(&report, args.one_line)?;
@@ -956,13 +1095,22 @@ fn handle_galaxy(args: GalaxyArgs) -> Result<bool, Box<dyn std::error::Error>> {
 }
 
 fn handle_inventory(args: InventoryArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let keyring = build_keyring(args.vault_password_file.as_ref(), &args.vault_ids)?;
+    let cfg = AnsibleConfig::load(None)?;
+    let keyring = build_keyring_with_config(
+        args.vault_password_file.as_ref(),
+        &args.vault_ids,
+        Some(&cfg),
+    )?;
     let kr_opt = if keyring.is_empty() {
         None
     } else {
         Some(&keyring)
     };
-    let inventory = parse_inventory_file_with_keyring(&args.inventory, kr_opt)?;
+    let inv_path = args
+        .inventory
+        .or_else(|| cfg.inventory.clone())
+        .ok_or("no inventory specified (pass `-i <path>` or set `inventory` in ansible.cfg / ANSIBLE_INVENTORY)")?;
+    let inventory = parse_inventory_file_with_keyring(&inv_path, kr_opt)?;
 
     if let Some(host) = args.host {
         let vars = inventory.inventory_vars_for_host_checked(&host)?;

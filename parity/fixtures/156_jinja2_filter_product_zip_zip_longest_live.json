@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Test product, zip, zip_longest filters\n  hosts: localhost\n  gather_facts: false\n  vars:\n    envs: [dev, prod]\n    tiers: [web, db]\n    short_list: [1, 2]\n    long_list: [a, b, c]\n  tasks:\n    - name: Render product, zip, and zip_longest\n      ansible.builtin.copy:\n        content: |\n          product={{ envs | product(tiers) | map('join', '-') | join(',') }}\n          zip={{ short_list | zip(long_list) | map('join', ':') | join(',') }}\n          zip_longest={{ short_list | zip_longest(long_list, fillvalue='X') | map('join', ':') | join(',') }}\n        dest: /etc/combinators.txt\n        mode: '0644'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/combinators.txt": {
+      "exists": true,
+      "exact_content": "product=dev-web,dev-db,prod-web,prod-db\nzip=1:a,2:b\nzip_longest=1:a,2:b,X:c\n"
+    }
+  },
+  "verify_idempotent": true,
+  "preseed_dirs": [
+    "etc"
+  ]
+}

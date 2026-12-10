@@ -1,0 +1,26 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "srv/origin.txt": "shared inode payload\n",
+    "srv/stale.txt": "old separate file\n"
+  },
+  "playbook": "- name: File hardlink lifecycle\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Create hardlink to origin.txt\n      ansible.builtin.file:\n        src: /srv/origin.txt\n        dest: /srv/link_hard.txt\n        state: hard\n    - name: Force-replace stale file with hardlink\n      ansible.builtin.file:\n        src: /srv/origin.txt\n        dest: /srv/stale.txt\n        state: hard\n        force: true\n    - name: Stat both files\n      ansible.builtin.stat:\n        path: /srv/link_hard.txt\n      register: hst\n    - name: Assert hardlink exists\n      ansible.builtin.assert:\n        that:\n          - hst.stat.exists\n          - hst.stat.isreg\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "srv/link_hard.txt": {
+      "exists": true,
+      "exact_content": "shared inode payload\n"
+    },
+    "srv/stale.txt": {
+      "exists": true,
+      "exact_content": "shared inode payload\n"
+    }
+  },
+  "verify_idempotent": true
+}

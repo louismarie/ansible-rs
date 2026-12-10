@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Test json_query dotpath and filter expressions\n  hosts: localhost\n  gather_facts: false\n  vars:\n    cluster:\n      region: eu-west-1\n      nodes:\n        - name: web-01\n          status: active\n          port: 8080\n        - name: web-02\n          status: drained\n          port: 8081\n        - name: api-01\n          status: active\n          port: 9000\n  tasks:\n    - name: Render json_query outputs\n      ansible.builtin.copy:\n        content: |\n          region={{ cluster | community.general.json_query('region') }}\n          first={{ cluster | community.general.json_query('nodes[0].name') }}\n          last={{ cluster | community.general.json_query('nodes[-1].name') }}\n          all_ports={{ cluster | community.general.json_query('nodes[*].port') | join(',') }}\n          active={{ cluster | community.general.json_query(\"nodes[?status=='active'].name\") | join(',') }}\n          high_port={{ cluster | community.general.json_query('nodes[?port>`8080`].name') | join(',') }}\n        dest: /etc/jmes.txt\n        mode: '0644'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/jmes.txt": {
+      "exists": true,
+      "exact_content": "region=eu-west-1\nfirst=web-01\nlast=api-01\nall_ports=8080,8081,9000\nactive=web-01,api-01\nhigh_port=web-02,api-01\n"
+    }
+  },
+  "verify_idempotent": true,
+  "preseed_dirs": [
+    "etc"
+  ]
+}

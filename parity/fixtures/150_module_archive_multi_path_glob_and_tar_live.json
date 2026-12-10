@@ -1,0 +1,34 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "srv/logs/a.log": "log-a\n",
+    "srv/logs/b.log": "log-b\n",
+    "srv/logs/ignore.tmp": "tmp\n"
+  },
+  "playbook": "- name: Multi-path glob tar archive\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Ensure output dir\n      ansible.builtin.file:\n        path: /out/tar_out\n        state: directory\n        mode: '0755'\n    - name: Archive log files as tar\n      community.general.archive:\n        path:\n          - /srv/logs/*.log\n        dest: /out/logs.tar\n        format: tar\n        remove: false\n      register: tarc\n    - name: Extract tar to verify\n      ansible.builtin.unarchive:\n        src: /out/logs.tar\n        dest: /out/tar_out\n        remote_src: true\n        creates: /out/tar_out/a.log\n    - name: Assert 2 log files archived\n      ansible.builtin.assert:\n        that:\n          - tarc.archived | length == 2\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "out/logs.tar": {
+      "exists": true
+    },
+    "out/tar_out/a.log": {
+      "exists": true,
+      "exact_content": "log-a\n"
+    },
+    "out/tar_out/b.log": {
+      "exists": true,
+      "exact_content": "log-b\n"
+    },
+    "out/tar_out/ignore.tmp": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": true,
+  "skip_live_oracle_fs": true
+}

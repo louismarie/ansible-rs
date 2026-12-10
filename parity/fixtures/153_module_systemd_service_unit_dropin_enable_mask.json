@@ -1,0 +1,34 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "playbook": "- name: Systemd unit and drop-in lifecycle\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Configure myapp unit with drop-in override, enable, and start\n      ansible.builtin.systemd_service:\n        name: myapp\n        unit_content: |\n          [Unit]\n          Description=MyApp Service\n          [Service]\n          ExecStart=/usr/bin/myapp\n          [Install]\n          WantedBy=multi-user.target\n        dropin_name: override\n        dropin_content: |\n          [Service]\n          Restart=always\n          LimitNOFILE=65536\n        enabled: true\n        masked: false\n        state: started\n        daemon_reload: true\n      register: svc\n    - name: Mask legacy service\n      ansible.builtin.systemd_service:\n        name: legacy-daemon.service\n        masked: true\n    - name: Assert systemd return metadata\n      ansible.builtin.assert:\n        that:\n          - svc.name == 'myapp.service'\n          - svc.enabled\n          - svc.daemon_reload\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/systemd/system/myapp.service": {
+      "exists": true,
+      "contains": [
+        "ExecStart=/usr/bin/myapp"
+      ]
+    },
+    "etc/systemd/system/myapp.service.d/override.conf": {
+      "exists": true,
+      "contains": [
+        "LimitNOFILE=65536"
+      ]
+    },
+    "etc/systemd/system/multi-user.target.wants/myapp.service": {
+      "exists": true
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true,
+  "skip_live_oracle_playbook": true
+}

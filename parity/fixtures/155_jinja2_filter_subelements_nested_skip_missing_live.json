@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Test subelements Jinja2 filter\n  hosts: localhost\n  gather_facts: false\n  vars:\n    accounts:\n      - name: alice\n        meta:\n          roles: [admin, ops]\n      - name: bob\n        meta:\n          roles: [viewer]\n      - name: carol\n  tasks:\n    - name: Render subelements output\n      ansible.builtin.copy:\n        content: |\n          {% for pair in accounts | ansible.builtin.subelements('meta.roles', skip_missing=true) %}\n          {{ pair[0].name }}:{{ pair[1] }}\n          {% endfor %}\n        dest: /etc/subelements.txt\n        mode: '0644'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/subelements.txt": {
+      "exists": true,
+      "exact_content": "alice:admin\nalice:ops\nbob:viewer\n"
+    }
+  },
+  "verify_idempotent": true,
+  "preseed_dirs": [
+    "etc"
+  ]
+}

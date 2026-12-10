@@ -1,0 +1,49 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_git_repos": {
+    "srv/repos/demo.git": {
+      "default_branch": "main",
+      "commits": [
+        {
+          "message": "Initial v1.0.0 release",
+          "files": {
+            "app.txt": "version=1.0.0\n",
+            "README.md": "# Demo\n"
+          },
+          "tag": "v1.0.0"
+        },
+        {
+          "message": "Main v2.0.0 update",
+          "files": {
+            "app.txt": "version=2.0.0\n",
+            "CHANGELOG.md": "- v2.0.0\n"
+          },
+          "tag": "v2.0.0"
+        },
+        {
+          "message": "Release hotfix branch",
+          "branch": "release",
+          "files": {
+            "app.txt": "version=2.0.1-rc1\n",
+            "hotfix.txt": "applied\n"
+          }
+        }
+      ]
+    }
+  },
+  "playbook": "- name: Git update=false and force reset guard\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Initial checkout at tag v1.0.0\n      ansible.builtin.git:\n        repo: /srv/repos/demo.git\n        dest: /opt/managed\n        version: v1.0.0\n      register: g_init\n    - name: Update false ignores target main branch\n      ansible.builtin.git:\n        repo: /srv/repos/demo.git\n        dest: /opt/managed\n        version: main\n        update: false\n      register: g_noupdate\n    - name: Assert update=false made zero changes\n      ansible.builtin.assert:\n        that:\n          - not g_noupdate.changed\n          - g_noupdate.after == g_init.after\n        quiet: true\n    - name: Dirty tracked file in checkout\n      ansible.builtin.copy:\n        content: \"LOCAL_DIRTY_EDIT\\n\"\n        dest: /opt/managed/app.txt\n    - name: Git update with force=false must fail on dirty tree\n      ansible.builtin.git:\n        repo: /srv/repos/demo.git\n        dest: /opt/managed\n        version: v2.0.0\n        force: false\n      ignore_errors: true\n      register: g_dirty_fail\n    - name: Assert force=false failed cleanly\n      ansible.builtin.assert:\n        that:\n          - g_dirty_fail is failed\n        quiet: true\n    - name: Git update with force=true discards dirty edit and moves to v2.0.0\n      ansible.builtin.git:\n        repo: /srv/repos/demo.git\n        dest: /opt/managed\n        version: v2.0.0\n        force: true\n      register: g_forced\n    - name: Assert force=true succeeded and changed\n      ansible.builtin.assert:\n        that:\n          - g_forced.changed\n          - g_forced.before == g_init.after\n          - g_forced.after != g_init.after\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 8,
+      "changed": 3,
+      "failed": 0,
+      "ignored": 1
+    }
+  },
+  "expected_files": {
+    "opt/managed/app.txt": {
+      "exists": true,
+      "exact_content": "version=2.0.0\n"
+    }
+  }
+}

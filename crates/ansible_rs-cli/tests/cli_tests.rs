@@ -927,3 +927,76 @@ fn cli_plan_json_and_text_and_playbook_junit_xml_reporter() {
     assert!(!xml.contains("CLI_SECRET_VALUE_42"));
     assert!(xml.contains("no_log: true"));
 }
+
+#[test]
+fn cli_ansible_cfg_discovery_and_playbook_defaults() {
+    let tmp = TempDir::new().expect("tmp");
+    let sandbox = tmp.path().join("sandbox");
+    let custom_roles = tmp.path().join("custom_roles/greeter/tasks");
+    fs::create_dir_all(&sandbox).expect("sandbox");
+    fs::create_dir_all(&custom_roles).expect("custom roles");
+
+    fs::write(tmp.path().join("hosts.ini"), "[app]\nlocalhost\n").expect("inv");
+    fs::write(
+        custom_roles.join("main.yml"),
+        "- name: Role task from custom roles_path\n  copy:\n    content: \"from_cfg_role\\n\"\n    dest: /etc/role_cfg.txt\n    mode: '0644'\n",
+    )
+    .expect("role");
+    fs::write(
+        tmp.path().join("ansible.cfg"),
+        "[defaults]\ninventory = ./hosts.ini\nroles_path = ./custom_roles\nforks = 9\ntimeout = 22\nstdout_callback = json\ngathering = explicit\nhost_key_checking = False\n[ssh_connection]\npipelining = True\nretries = 2\n",
+    )
+    .expect("cfg");
+    let pb = tmp.path().join("site.yml");
+    fs::write(
+        &pb,
+        "- name: Config-driven play\n  hosts: app\n  roles:\n    - greeter\n",
+    )
+    .expect("pb");
+
+    // 1. `ansible-rs config dump --json` discovers ./ansible.cfg
+    let cfg_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["config", "dump", "--json"])
+        .current_dir(tmp.path())
+        .env_remove("ANSIBLE_CONFIG")
+        .env_remove("ANSIBLE_FORKS")
+        .output()
+        .expect("config dump");
+    assert!(
+        cfg_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cfg_out.stderr)
+    );
+    let cfg_json: Value = serde_json::from_slice(&cfg_out.stdout).expect("cfg json");
+    assert_eq!(cfg_json["forks"], 9);
+    assert_eq!(cfg_json["timeout"], 22);
+    assert_eq!(cfg_json["stdout_callback"], "json");
+    assert_eq!(cfg_json["gathering"], "explicit");
+    assert_eq!(cfg_json["host_key_checking"], false);
+    assert_eq!(cfg_json["ssh_connection"]["pipelining"], true);
+    assert_eq!(cfg_json["ssh_connection"]["retries"], 2);
+
+    // 2. `ansible-rs playbook site.yml` WITHOUT `-i` uses inventory, roles_path, and stdout_callback=json from ansible.cfg!
+    let run = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["playbook"])
+        .arg(&pb)
+        .args(["--sandbox"])
+        .arg(&sandbox)
+        .current_dir(tmp.path())
+        .env_remove("ANSIBLE_CONFIG")
+        .env_remove("ANSIBLE_STDOUT_CALLBACK")
+        .output()
+        .expect("run playbook");
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&run.stdout).expect("json callback report");
+    assert_eq!(rep["recap"]["localhost"]["ok"], 1);
+    assert_eq!(rep["recap"]["localhost"]["changed"], 1);
+    assert_eq!(
+        fs::read_to_string(sandbox.join("etc/role_cfg.txt")).expect("read"),
+        "from_cfg_role\n"
+    );
+}

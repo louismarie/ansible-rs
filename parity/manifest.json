@@ -794,6 +794,198 @@
       "category": "playbook",
       "description": "Full-stack Pass 7 integration exercising with_sequence, with_dict, authorized_key, known_hosts, sysctl, execution plan, and JUnit XML live against ansible-core",
       "fixture": "fixtures/132_fullstack_with_loops_system_modules_plan_junit_live.json"
+    },
+    {
+      "id": "133_config_ansible_cfg_defaults_and_ssh_live",
+      "category": "config",
+      "description": "Full ansible.cfg [defaults] and [ssh_connection] parser verified live against ansible-config dump",
+      "fixture": "fixtures/133_config_ansible_cfg_defaults_and_ssh_live.json"
+    },
+    {
+      "id": "134_config_env_overrides_precedence_live",
+      "category": "config",
+      "description": "ANSIBLE_* environment variable overrides taking precedence over ansible.cfg verified live against ansible-config dump",
+      "fixture": "fixtures/134_config_env_overrides_precedence_live.json"
+    },
+    {
+      "id": "135_config_roles_path_and_gathering_explicit_live",
+      "category": "config",
+      "description": "Playbook loading role from ansible.cfg custom roles_path with gathering=explicit verified live against ansible-core",
+      "fixture": "fixtures/135_config_roles_path_and_gathering_explicit_live.json"
+    },
+    {
+      "id": "136_config_gathering_implicit_and_fact_path_live",
+      "category": "config",
+      "description": "Playbook omitting gather_facts under ansible.cfg gathering=implicit gathers facts automatically verified live against ansible-core",
+      "fixture": "fixtures/136_config_gathering_implicit_and_fact_path_live.json"
+    },
+    {
+      "id": "137_config_vault_password_file_and_callback_live",
+      "category": "config",
+      "description": "ansible.cfg vault_password_file, vault_identity_list, stdout_callback, and ssh_args verified live against ansible-config",
+      "fixture": "fixtures/137_config_vault_password_file_and_callback_live.json"
+    },
+    {
+      "id": "138_module_git_clone_branch_and_idempotent_live",
+      "category": "modules",
+      "description": "ansible.builtin.git local bare-repo clone on main branch with exact before/after SHAs, check/diff, and idempotency live against ansible-core",
+      "fixture": "fixtures/138_module_git_clone_branch_and_idempotent_live.json"
+    },
+    {
+      "id": "139_module_git_checkout_tag_and_branch_switch_live",
+      "category": "modules",
+      "description": "ansible.builtin.git tag v1.0.0 and release branch switching with exact before/after SHA transitions live against ansible-core",
+      "fixture": "fixtures/139_module_git_checkout_tag_and_branch_switch_live.json"
+    },
+    {
+      "id": "140_module_git_exact_commit_sha_and_depth_live",
+      "category": "modules",
+      "description": "ansible.builtin.git exact 40-char commit SHA pinning and shallow depth clone verified live against ansible-core",
+      "fixture": "fixtures/140_module_git_exact_commit_sha_and_depth_live.json"
+    },
+    {
+      "id": "141_module_git_update_false_and_force_reset_live",
+      "category": "modules",
+      "description": "ansible.builtin.git update=false no-op, force=false rejection on dirty tree, and force=true clean reset live against ansible-core",
+      "fixture": "fixtures/141_module_git_update_false_and_force_reset_live.json"
+    },
+    {
+      "id": "142_module_git_check_diff_and_clone_false_live",
+      "category": "modules",
+      "description": "ansible.builtin.git clone=false no-op on absent destination and full check/diff parity live against ansible-core",
+      "fixture": "fixtures/142_module_git_check_diff_and_clone_false_live.json"
+    },
+    {
+      "id": "143_ssh_live_git_clone_tag_and_wait_for_connection",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH container parity for wait_for_connection and ansible.builtin.git clone, tag checkout, and idempotency",
+      "fixture": "fixtures/143_ssh_live_git_clone_tag_and_wait_for_connection.json"
+    },
+    {
+      "id": "144_module_wait_for_connection_local_live",
+      "category": "modules",
+      "description": "ansible.builtin.wait_for_connection local transport reachability with timeout, delay, sleep, and elapsed return value live against ansible-core",
+      "fixture": "fixtures/144_module_wait_for_connection_local_live.json"
+    },
+    {
+      "id": "145_module_copy_validate_pass_and_reject_live",
+      "category": "modules",
+      "description": "ansible.builtin.copy validate guard rejecting broken shell script before overwriting target file verified live against ansible-core",
+      "fixture": "fixtures/145_module_copy_validate_pass_and_reject_live.json"
+    },
+    {
+      "id": "146_module_template_validate_json_and_sh_live",
+      "category": "modules",
+      "description": "ansible.builtin.template validate guard with python3 -m json.tool and sh -n rejecting invalid rendered configs live against ansible-core",
+      "fixture": "fixtures/146_module_template_validate_json_and_sh_live.json"
+    },
+    {
+      "id": "147_module_copy_template_backup_and_validate_live",
+      "category": "modules",
+      "description": "ansible.builtin.copy and template with validate guard, check/diff mode, and 2nd-run idempotency live against ansible-core",
+      "fixture": "fixtures/147_module_copy_template_backup_and_validate_live.json"
+    },
+    {
+      "id": "148_module_archive_tar_gz_idempotent_live",
+      "category": "modules",
+      "description": "archive module creating .tar.gz with remove=false, idempotent 2nd run, and unarchive round-trip live against ansible-core + community.general",
+      "fixture": "fixtures/148_module_archive_tar_gz_idempotent_live.json"
+    },
+    {
+      "id": "149_module_archive_zip_and_exclude_live",
+      "category": "modules",
+      "description": "archive module creating .zip with exclude_path, remove=false, idempotent 2nd run, and unarchive round-trip live against ansible-core + community.general",
+      "fixture": "fixtures/149_module_archive_zip_and_exclude_live.json"
+    },
+    {
+      "id": "150_module_archive_multi_path_glob_and_tar_live",
+      "category": "modules",
+      "description": "archive module with multi-path list and plain tar format plus idempotent 2nd run live against ansible-core + community.general",
+      "fixture": "fixtures/150_module_archive_multi_path_glob_and_tar_live.json"
+    },
+    {
+      "id": "151_module_file_hardlink_and_force_replace_live",
+      "category": "modules",
+      "description": "ansible.builtin.file state=hard hardlink creation, force replacement, and idempotency live against ansible-core",
+      "fixture": "fixtures/151_module_file_hardlink_and_force_replace_live.json"
+    },
+    {
+      "id": "152_module_file_recurse_directory_modes_live",
+      "category": "modules",
+      "description": "ansible.builtin.file state=directory recurse=true mode propagation across nested tree live against ansible-core",
+      "fixture": "fixtures/152_module_file_recurse_directory_modes_live.json"
+    },
+    {
+      "id": "153_module_systemd_service_unit_dropin_enable_mask",
+      "category": "modules",
+      "description": "ansible.builtin.systemd_service unit file, drop-in override, enable symlink, mask/unmask, daemon_reload, check/diff, and idempotency",
+      "fixture": "fixtures/153_module_systemd_service_unit_dropin_enable_mask.json"
+    },
+    {
+      "id": "154_ssh_live_copy_validate_file_hard_and_recurse",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH parity for wait_for_connection, copy/template validate guard, file hardlink, and recursive directory modes",
+      "fixture": "fixtures/154_ssh_live_copy_validate_file_hard_and_recurse.json"
+    },
+    {
+      "id": "155_jinja2_filter_subelements_nested_skip_missing_live",
+      "category": "templates",
+      "description": "Jinja2 subelements and ansible.builtin.subelements filter with nested dot-key and skip_missing verified live against ansible-core",
+      "fixture": "fixtures/155_jinja2_filter_subelements_nested_skip_missing_live.json"
+    },
+    {
+      "id": "156_jinja2_filter_product_zip_zip_longest_live",
+      "category": "templates",
+      "description": "Jinja2 product, zip, and zip_longest filters with custom fillvalue verified live against ansible-core",
+      "fixture": "fixtures/156_jinja2_filter_product_zip_zip_longest_live.json"
+    },
+    {
+      "id": "157_jinja2_filter_path_splitext_expanduser_relpath_realpath_live",
+      "category": "templates",
+      "description": "Jinja2 splitext (incl. dotfiles), expanduser, relpath, and realpath path filters verified live against ansible-core",
+      "fixture": "fixtures/157_jinja2_filter_path_splitext_expanduser_relpath_realpath_live.json"
+    },
+    {
+      "id": "158_jinja2_filter_urlsplit_components_and_ipv6_live",
+      "category": "templates",
+      "description": "Jinja2 urlsplit filter full dict and component extraction including userinfo, port, query, fragment, and IPv6 live against ansible-core",
+      "fixture": "fixtures/158_jinja2_filter_urlsplit_components_and_ipv6_live.json"
+    },
+    {
+      "id": "159_jinja2_filter_human_to_bytes_units_and_bits_live",
+      "category": "templates",
+      "description": "Jinja2 human_to_bytes filter across B/KB/MB/GB/TiB, fractional sizes, default_unit, and isbits=true verified live against ansible-core",
+      "fixture": "fixtures/159_jinja2_filter_human_to_bytes_units_and_bits_live.json"
+    },
+    {
+      "id": "160_jinja2_test_version_loose_and_operators_live",
+      "category": "templates",
+      "description": "Jinja2 version and version_compare tests with >=, >, <=, <, ==, !=, ge, lt, and FQCN syntax live against ansible-core",
+      "fixture": "fixtures/160_jinja2_test_version_loose_and_operators_live.json"
+    },
+    {
+      "id": "161_jinja2_test_version_semver_strict_pep440_live",
+      "category": "templates",
+      "description": "Jinja2 version test with semver prerelease ordering, strict mode, and pep440 normalization live against ansible-core",
+      "fixture": "fixtures/161_jinja2_test_version_semver_strict_pep440_live.json"
+    },
+    {
+      "id": "162_jinja2_filter_json_query_dotpath_wildcards_filters_live",
+      "category": "templates",
+      "description": "Jinja2 community.general.json_query dotpath, index, wildcard [*], filter projection [?], and pipe verified live against ansible-core + community.general",
+      "fixture": "fixtures/162_jinja2_filter_json_query_dotpath_wildcards_filters_live.json"
+    },
+    {
+      "id": "163_playbook_end_to_end_git_validate_version_gate_live",
+      "category": "playbook",
+      "description": "End-to-end Pass 8 deployment combining wait_for_connection, git tag checkout, version test gate, template validate guard, Jinja2 filters, and hardlink live against ansible-core",
+      "fixture": "fixtures/163_playbook_end_to_end_git_validate_version_gate_live.json"
+    },
+    {
+      "id": "164_ssh_live_full_pass8_production_deploy_stack",
+      "category": "ssh",
+      "description": "Full Pass 8 live Docker OpenSSH production stack combining wait_for_connection, git checkout, validated template, hardlink, and version/urlsplit/human_to_bytes filters",
+      "fixture": "fixtures/164_ssh_live_full_pass8_production_deploy_stack.json"
     }
   ]
 }

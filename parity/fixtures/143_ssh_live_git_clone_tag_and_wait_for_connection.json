@@ -1,0 +1,36 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "preseed_git_repos": {
+    "repos/app.git": {
+      "default_branch": "main",
+      "commits": [
+        {
+          "message": "Initial v1.0.0 release",
+          "files": {
+            "app.txt": "version=1.0.0\n",
+            "README.md": "# Demo\n"
+          },
+          "tag": "v1.0.0"
+        },
+        {
+          "message": "Main v2.0.0 update",
+          "files": {
+            "app.txt": "version=2.0.0\n",
+            "CHANGELOG.md": "- v2.0.0\n"
+          },
+          "tag": "v2.0.0"
+        },
+        {
+          "message": "Release hotfix branch",
+          "branch": "release",
+          "files": {
+            "app.txt": "version=2.0.1-rc1\n",
+            "hotfix.txt": "applied\n"
+          }
+        }
+      ]
+    }
+  },
+  "playbook": "- name: Live Docker OpenSSH wait_for_connection and git deploy\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Wait for SSH transport connection\n      ansible.builtin.wait_for_connection:\n        timeout: 15\n        sleep: 1\n      register: wfc\n    - name: Assert wait_for_connection elapsed reported\n      ansible.builtin.assert:\n        that:\n          - not wfc.changed\n          - wfc.elapsed is defined\n          - wfc.elapsed >= 0\n        quiet: true\n    - name: Ensure remote root directory\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}\"\n        state: directory\n        mode: '0755'\n    - name: Clone bare repo tag v1.0.0 over SSH\n      ansible.builtin.git:\n        repo: \"{{ ssh_repos }}/app.git\"\n        dest: \"{{ ssh_root }}/app_v1\"\n        version: v1.0.0\n      register: g_ssh\n    - name: Clone bare repo release branch over SSH\n      ansible.builtin.git:\n        repo: \"{{ ssh_repos }}/app.git\"\n        dest: \"{{ ssh_root }}/app_rel\"\n        version: release\n      register: g_rel\n    - name: Assert remote git SHAs are 40-char and distinct\n      ansible.builtin.assert:\n        that:\n          - g_ssh.after | length == 40\n          - g_rel.after | length == 40\n          - g_ssh.after != g_rel.after\n        quiet: true\n"
+}

@@ -1,0 +1,26 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "ansible_cfg": "[defaults]\nroles_path = ./custom_roles\ngathering = explicit\nforks = 8\n",
+  "inline_files": {
+    "custom_roles/cfg_role/defaults/main.yml": "cfg_role_msg: from_custom_roles_path\n",
+    "custom_roles/cfg_role/tasks/main.yml": "- name: Write role marker from custom roles_path\n  ansible.builtin.copy:\n    content: \"{{ cfg_role_msg }}\\n\"\n    dest: /etc/cfg_role.txt\n    mode: '0644'\n"
+  },
+  "playbook": "- name: Play using ansible.cfg roles_path and gathering=explicit\n  hosts: localhost\n  roles:\n    - cfg_role\n  tasks:\n    - name: Verify facts were not implicitly gathered\n      ansible.builtin.assert:\n        that:\n          - ansible_os_family is not defined\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/cfg_role.txt": {
+      "exists": true,
+      "exact_content": "from_custom_roles_path\n"
+    }
+  },
+  "verify_idempotent": true,
+  "preseed_dirs": [
+    "etc"
+  ]
+}

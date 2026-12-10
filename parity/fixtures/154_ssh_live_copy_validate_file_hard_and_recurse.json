@@ -1,0 +1,11 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "inline_files": {
+    "templates/health.sh.j2": "#!/bin/sh\necho \"healthy={{ env_label }}\"\n"
+  },
+  "playbook": "- name: Live Docker OpenSSH validate guard and file extended parity\n  hosts: targets\n  gather_facts: false\n  vars:\n    env_label: prod\n  tasks:\n    - name: Verify SSH reachability\n      ansible.builtin.wait_for_connection:\n        timeout: 15\n    - name: Create remote directories\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}/scripts\"\n        state: directory\n        mode: '0755'\n    - name: Deploy validated shell template over SSH\n      ansible.builtin.template:\n        src: health.sh.j2\n        dest: \"{{ ssh_root }}/scripts/health.sh\"\n        mode: '0755'\n        validate: 'sh -n %s'\n    - name: Reject broken script over SSH preserving original\n      ansible.builtin.copy:\n        content: \"#!/bin/sh\\nif [ broken\\n\"\n        dest: \"{{ ssh_root }}/scripts/health.sh\"\n        validate: 'sh -n %s'\n      ignore_errors: true\n      register: bad_ssh_val\n    - name: Assert remote validation rejected broken script\n      ansible.builtin.assert:\n        that:\n          - bad_ssh_val is failed\n        quiet: true\n    - name: Create hardlink to health.sh over SSH\n      ansible.builtin.file:\n        src: \"{{ ssh_root }}/scripts/health.sh\"\n        dest: \"{{ ssh_root }}/scripts/health_hard.sh\"\n        state: hard\n    - name: Ensure recursive mode 0755 on scripts dir\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}/scripts\"\n        state: directory\n        mode: '0755'\n        recurse: true\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/scripts/health.sh"
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_git_repos": {
+    "srv/repos/service.git": {
+      "default_branch": "main",
+      "commits": [
+        {
+          "message": "Initial v1.0.0 release",
+          "files": {
+            "app.txt": "version=1.0.0\n",
+            "README.md": "# Demo\n"
+          },
+          "tag": "v1.0.0"
+        },
+        {
+          "message": "Main v2.0.0 update",
+          "files": {
+            "app.txt": "version=2.0.0\n",
+            "CHANGELOG.md": "- v2.0.0\n"
+          },
+          "tag": "v2.0.0"
+        },
+        {
+          "message": "Release hotfix branch",
+          "branch": "release",
+          "files": {
+            "app.txt": "version=2.0.1-rc1\n",
+            "hotfix.txt": "applied\n"
+          }
+        }
+      ]
+    }
+  },
+  "inline_files": {
+    "templates/launch.sh.j2": "#!/bin/sh\n# host={{ endpoint | urlsplit('hostname') }} mem={{ mem_limit | human_to_bytes }} ext={{ (artifact | splitext)[1] }}\necho \"deploying={{ release_tag }}\"\n"
+  },
+  "playbook": "- name: End-to-end Pass 8 deployment pipeline\n  hosts: localhost\n  gather_facts: false\n  vars:\n    release_tag: v2.0.0\n    current_engine: '2.10'\n    endpoint: 'https://api.prod.internal:8443/v1'\n    mem_limit: '64M'\n    artifact: '/dist/service-2.0.0.tar.gz'\n  tasks:\n    - name: Verify connection before deploy\n      ansible.builtin.wait_for_connection:\n        timeout: 10\n    - name: Checkout release tag from bare git repo\n      ansible.builtin.git:\n        repo: /srv/repos/service.git\n        dest: /opt/service\n        version: \"{{ release_tag }}\"\n      when: current_engine is version('2.9', '>=')\n      register: git_deploy\n    - name: Render and validate launch script\n      ansible.builtin.template:\n        src: launch.sh.j2\n        dest: /opt/service/launch.sh\n        mode: '0755'\n        validate: 'sh -n %s'\n    - name: Link launch script into bin via hardlink\n      ansible.builtin.file:\n        src: /opt/service/launch.sh\n        dest: /opt/launch_current.sh\n        state: hard\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "opt/service/app.txt": {
+      "exists": true,
+      "exact_content": "version=2.0.0\n"
+    },
+    "opt/service/launch.sh": {
+      "exists": true,
+      "mode": "0755",
+      "exact_content": "#!/bin/sh\n# host=api.prod.internal mem=67108864 ext=.gz\necho \"deploying=v2.0.0\"\n"
+    },
+    "opt/launch_current.sh": {
+      "exists": true,
+      "exact_content": "#!/bin/sh\n# host=api.prod.internal mem=67108864 ext=.gz\necho \"deploying=v2.0.0\"\n"
+    }
+  },
+  "verify_idempotent": true
+}

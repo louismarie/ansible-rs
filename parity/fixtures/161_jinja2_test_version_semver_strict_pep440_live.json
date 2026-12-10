@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Test semver, strict, and pep440 version_type\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Assert semver, strict, and pep440 comparisons\n      ansible.builtin.assert:\n        that:\n          - \"'1.0.0-alpha' is version('1.0.0', '<', version_type='semver')\"\n          - \"'1.0.0-alpha.1' is version('1.0.0-beta.1', '<', version_type='semver')\"\n          - \"'1.2.3' is version('1.2.2', '>', strict=true)\"\n          - \"'2.0' is version('2.0.0', '==', version_type='pep440')\"\n          - \"'1.0a1' is version('1.0', '<', version_type='pep440')\"\n        quiet: true\n    - name: Write passed marker\n      ansible.builtin.copy:\n        content: \"semver_pep440=ok\\n\"\n        dest: /etc/ver_types.txt\n        mode: '0644'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/ver_types.txt": {
+      "exists": true,
+      "exact_content": "semver_pep440=ok\n"
+    }
+  },
+  "verify_idempotent": true,
+  "preseed_dirs": [
+    "etc"
+  ]
+}

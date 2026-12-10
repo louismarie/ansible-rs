@@ -1,0 +1,60 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_git_repos": {
+    "srv/repos/demo.git": {
+      "default_branch": "main",
+      "commits": [
+        {
+          "message": "Initial v1.0.0 release",
+          "files": {
+            "app.txt": "version=1.0.0\n",
+            "README.md": "# Demo\n"
+          },
+          "tag": "v1.0.0"
+        },
+        {
+          "message": "Main v2.0.0 update",
+          "files": {
+            "app.txt": "version=2.0.0\n",
+            "CHANGELOG.md": "- v2.0.0\n"
+          },
+          "tag": "v2.0.0"
+        },
+        {
+          "message": "Release hotfix branch",
+          "branch": "release",
+          "files": {
+            "app.txt": "version=2.0.1-rc1\n",
+            "hotfix.txt": "applied\n"
+          }
+        }
+      ]
+    }
+  },
+  "playbook": "- name: Git tag and branch switching\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Checkout tag v1.0.0\n      ansible.builtin.git:\n        repo: /srv/repos/demo.git\n        dest: /opt/demo_tag\n        version: v1.0.0\n      register: g_tag\n    - name: Checkout release branch\n      ansible.builtin.git:\n        repo: /srv/repos/demo.git\n        dest: /opt/demo_rel\n        version: release\n      register: g_rel\n    - name: Assert distinct commits between tag and release\n      ansible.builtin.assert:\n        that:\n          - g_tag.after != g_rel.after\n          - g_tag.after | length == 40\n          - g_rel.after | length == 40\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "opt/demo_tag/app.txt": {
+      "exists": true,
+      "exact_content": "version=1.0.0\n"
+    },
+    "opt/demo_rel/app.txt": {
+      "exists": true,
+      "exact_content": "version=2.0.1-rc1\n"
+    },
+    "opt/demo_rel/hotfix.txt": {
+      "exists": true,
+      "exact_content": "applied\n"
+    }
+  },
+  "verify_idempotent": true
+}

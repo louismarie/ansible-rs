@@ -1,0 +1,26 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "inline_files": {
+    "templates/config.json.j2": "{\"service\": \"{{ svc_name }}\", \"port\": {{ svc_port }}}\n",
+    "templates/broken.json.j2": "{\"service\": \"{{ svc_name }}\", \"port\": }\n"
+  },
+  "preseed_files": {
+    "etc/app.json": "{\"service\": \"old\", \"port\": 80}\n"
+  },
+  "playbook": "- name: Template validate guard JSON safety\n  hosts: localhost\n  gather_facts: false\n  vars:\n    svc_name: billing\n    svc_port: 8443\n  tasks:\n    - name: Render valid JSON config with json.tool validate\n      ansible.builtin.template:\n        src: config.json.j2\n        dest: /etc/app.json\n        mode: '0644'\n        validate: 'python3 -m json.tool %s'\n    - name: Reject broken rendered JSON before overwriting target\n      ansible.builtin.template:\n        src: broken.json.j2\n        dest: /etc/app.json\n        mode: '0644'\n        validate: 'python3 -m json.tool %s'\n      ignore_errors: true\n      register: tpl_bad\n    - name: Assert invalid JSON template failed\n      ansible.builtin.assert:\n        that:\n          - tpl_bad is failed\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 1,
+      "failed": 0,
+      "ignored": 1
+    }
+  },
+  "expected_files": {
+    "etc/app.json": {
+      "exists": true,
+      "mode": "0644",
+      "exact_content": "{\"service\": \"billing\", \"port\": 8443}\n"
+    }
+  }
+}

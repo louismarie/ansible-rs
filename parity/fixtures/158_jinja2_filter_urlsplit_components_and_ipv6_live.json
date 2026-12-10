@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Test urlsplit filter\n  hosts: localhost\n  gather_facts: false\n  vars:\n    svc_url: 'https://svc:s3cr3t@api.example.org:8443/v2/items?limit=50#top'\n    v6_url: 'http://[::1]:9090/metrics'\n  tasks:\n    - name: Render urlsplit components\n      ansible.builtin.copy:\n        content: |\n          scheme={{ svc_url | urlsplit('scheme') }}\n          host={{ svc_url | urlsplit('hostname') }}\n          port={{ svc_url | urlsplit('port') }}\n          user={{ svc_url | urlsplit('username') }}\n          path={{ svc_url | urlsplit('path') }}\n          query={{ svc_url | urlsplit('query') }}\n          frag={{ svc_url | urlsplit('fragment') }}\n          v6_host={{ v6_url | urlsplit('hostname') }}\n          v6_port={{ v6_url | urlsplit('port') }}\n        dest: /etc/urlsplit.txt\n        mode: '0644'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/urlsplit.txt": {
+      "exists": true,
+      "exact_content": "scheme=https\nhost=api.example.org\nport=8443\nuser=svc\npath=/v2/items\nquery=limit=50\nfrag=top\nv6_host=::1\nv6_port=9090\n"
+    }
+  },
+  "verify_idempotent": true,
+  "preseed_dirs": [
+    "etc"
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "srv/tree/a.sh": "echo a\n",
+    "srv/tree/sub/b.sh": "echo b\n"
+  },
+  "preseed_modes": {
+    "srv/tree/a.sh": "0600",
+    "srv/tree/sub/b.sh": "0600"
+  },
+  "playbook": "- name: Recursive directory permissions\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Apply mode 0755 recursively to tree\n      ansible.builtin.file:\n        path: /srv/tree\n        state: directory\n        mode: '0755'\n        recurse: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "srv/tree/a.sh": {
+      "exists": true,
+      "mode": "0755"
+    },
+    "srv/tree/sub/b.sh": {
+      "exists": true,
+      "mode": "0755"
+    }
+  },
+  "verify_idempotent": true
+}

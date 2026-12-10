@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Test human_to_bytes filter\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Render human_to_bytes conversions\n      ansible.builtin.copy:\n        content: |\n          raw={{ '100' | human_to_bytes }}\n          kib={{ '1.5KB' | human_to_bytes }}\n          mb={{ '10M' | human_to_bytes }}\n          gb={{ '2GB' | human_to_bytes }}\n          def_m={{ '4' | human_to_bytes(default_unit='M') }}\n          bits={{ '1Kb' | human_to_bytes(isbits=true) }}\n        dest: /etc/sizes.txt\n        mode: '0644'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/sizes.txt": {
+      "exists": true,
+      "exact_content": "raw=100\nkib=1536\nmb=10485760\ngb=2147483648\ndef_m=4194304\nbits=1024\n"
+    }
+  },
+  "verify_idempotent": true,
+  "preseed_dirs": [
+    "etc"
+  ]
+}

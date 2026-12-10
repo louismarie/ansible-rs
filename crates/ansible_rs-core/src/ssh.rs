@@ -557,6 +557,10 @@ pub struct SshConfig {
     pub connect_timeout_secs: u64,
     pub strict_host_key_checking: String,
     pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub retries: usize,
+    #[serde(default)]
+    pub pipelining: bool,
 }
 
 impl SshConfig {
@@ -629,6 +633,78 @@ impl SshConfig {
             connect_timeout_secs: 10,
             strict_host_key_checking: "accept-new".to_string(),
             extra_args,
+            retries: 0,
+            pipelining: false,
+        }
+    }
+
+    /// Apply `[defaults]` / `[ssh_connection]` overrides from `ansible.cfg` / env onto this `SshConfig`.
+    pub fn apply_ssh_defaults(
+        &mut self,
+        timeout_secs: u64,
+        host_key_checking: bool,
+        pipelining: bool,
+        ssh_args: Option<&str>,
+        control_path: Option<&str>,
+        retries: usize,
+    ) {
+        self.connect_timeout_secs = timeout_secs;
+        self.pipelining = pipelining;
+        self.retries = retries;
+        if !host_key_checking {
+            self.strict_host_key_checking = "no".to_string();
+            if !self
+                .extra_args
+                .iter()
+                .any(|a| a.contains("UserKnownHostsFile"))
+            {
+                self.extra_args.push("-o".to_string());
+                self.extra_args
+                    .push("UserKnownHostsFile=/dev/null".to_string());
+            }
+        }
+        if let Some(raw_args) = ssh_args {
+            let mut prefix_args = Vec::new();
+            for tok in split_tokens(raw_args) {
+                let unquoted = if tok.len() >= 2
+                    && ((tok.starts_with('\'') && tok.ends_with('\''))
+                        || (tok.starts_with('"') && tok.ends_with('"')))
+                {
+                    tok[1..tok.len() - 1].to_string()
+                } else {
+                    tok
+                };
+                if !unquoted.is_empty() {
+                    prefix_args.push(unquoted);
+                }
+            }
+            if !prefix_args.is_empty() {
+                prefix_args.extend(std::mem::take(&mut self.extra_args));
+                self.extra_args = prefix_args;
+                let explicit_disable = self.extra_args.iter().any(|a| {
+                    let lower = a.to_ascii_lowercase();
+                    lower == "controlmaster=no" || lower == "controlpath=none"
+                });
+                if explicit_disable {
+                    self.control_master = false;
+                }
+            }
+        }
+        if let Some(cp) = control_path {
+            let trimmed = cp.trim();
+            if trimmed.eq_ignore_ascii_case("none") {
+                self.control_master = false;
+            } else if !trimmed.is_empty() {
+                let parent_dir = self
+                    .control_path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "/tmp".to_string());
+                let expanded = trimmed
+                    .replace("%(directory)s", &parent_dir)
+                    .replace("%%", "%");
+                self.control_path = PathBuf::from(expanded);
+            }
         }
     }
 
@@ -1035,6 +1111,29 @@ impl SshTransport {
 
 type SshPoolKey = (String, u16, Option<String>, Option<PathBuf>, bool);
 
+#[derive(Debug, Clone)]
+pub struct SshPoolDefaults {
+    pub timeout_secs: u64,
+    pub host_key_checking: bool,
+    pub pipelining: bool,
+    pub ssh_args: Option<String>,
+    pub control_path: Option<String>,
+    pub retries: usize,
+}
+
+impl Default for SshPoolDefaults {
+    fn default() -> Self {
+        Self {
+            timeout_secs: 10,
+            host_key_checking: true,
+            pipelining: false,
+            ssh_args: None,
+            control_path: None,
+            retries: 0,
+        }
+    }
+}
+
 /// Per-run SSH ControlMaster connection pool that reuses a single persistent ControlMaster
 /// socket per target host across all tasks, handlers, and facts, and guarantees clean
 /// RAII `ssh -O exit` teardown + socket directory cleanup on `Drop`.
@@ -1042,6 +1141,7 @@ type SshPoolKey = (String, u16, Option<String>, Option<PathBuf>, bool);
 pub struct SshControlPool {
     control_dir: PathBuf,
     created: AtomicBool,
+    defaults: SshPoolDefaults,
     transports: Mutex<BTreeMap<SshPoolKey, SshTransport>>,
 }
 
@@ -1053,11 +1153,16 @@ impl Default for SshControlPool {
 
 impl SshControlPool {
     pub fn new() -> Self {
+        Self::with_defaults(SshPoolDefaults::default())
+    }
+
+    pub fn with_defaults(defaults: SshPoolDefaults) -> Self {
         let seq = SSH_CONTROL_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("ars-{}-{seq}", std::process::id()));
         Self {
             control_dir: dir,
             created: AtomicBool::new(false),
+            defaults,
             transports: Mutex::new(BTreeMap::new()),
         }
     }
@@ -1071,7 +1176,15 @@ impl SshControlPool {
         if !self.created.swap(true, Ordering::SeqCst) {
             create_private_dir(&self.control_dir)?;
         }
-        let cfg = SshConfig::from_host_vars(host, vars, &self.control_dir);
+        let mut cfg = SshConfig::from_host_vars(host, vars, &self.control_dir);
+        cfg.apply_ssh_defaults(
+            self.defaults.timeout_secs,
+            self.defaults.host_key_checking,
+            self.defaults.pipelining,
+            self.defaults.ssh_args.as_deref(),
+            self.defaults.control_path.as_deref(),
+            self.defaults.retries,
+        );
         let key = (
             cfg.host.clone(),
             cfg.port,
@@ -1131,33 +1244,48 @@ impl Transport for SshTransport {
         become_user: Option<&str>,
     ) -> Result<CommandResult, AnsibleError> {
         self.master.ensure_control_dir()?;
-        let had_socket = self.config.multiplexing_enabled() && self.config.control_path.exists();
         let wrapped = Self::wrap_remote_command(cmd, chdir, use_become, become_user);
         let args = self.config.build_ssh_args(&wrapped);
-        let out = Command::new(&self.ssh_binary)
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| {
-                AnsibleError::Ssh(format!(
-                    "failed to spawn '{}' for host '{}': {e}",
-                    self.ssh_binary, self.config.host
-                ))
-            })?;
-        if self.config.multiplexing_enabled() {
-            self.master.master_active.store(true, Ordering::SeqCst);
+        let max_attempts = self.config.retries.saturating_add(1);
+        let mut last_result = CommandResult {
+            rc: -1,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        for attempt in 0..max_attempts {
+            let had_socket =
+                self.config.multiplexing_enabled() && self.config.control_path.exists();
+            let out = Command::new(&self.ssh_binary)
+                .args(&args)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| {
+                    AnsibleError::Ssh(format!(
+                        "failed to spawn '{}' for host '{}': {e}",
+                        self.ssh_binary, self.config.host
+                    ))
+                })?;
+            if self.config.multiplexing_enabled() {
+                self.master.master_active.store(true, Ordering::SeqCst);
+            }
+            self.master
+                .commands_executed
+                .fetch_add(1, Ordering::Relaxed);
+            if had_socket {
+                self.master.mux_reuses.fetch_add(1, Ordering::Relaxed);
+            }
+            let rc = out.status.code().unwrap_or(-1);
+            last_result = CommandResult {
+                rc,
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            };
+            if rc != 255 || attempt + 1 >= max_attempts {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        self.master
-            .commands_executed
-            .fetch_add(1, Ordering::Relaxed);
-        if had_socket {
-            self.master.mux_reuses.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(CommandResult {
-            rc: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        Ok(last_result)
     }
 
     fn write_file(

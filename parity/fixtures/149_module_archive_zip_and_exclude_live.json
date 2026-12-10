@@ -1,0 +1,32 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "srv/pkg/keep.txt": "keep me\n",
+    "srv/pkg/skip.txt": "excluded\n"
+  },
+  "playbook": "- name: Archive zip with exclude_path\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Ensure output dirs\n      ansible.builtin.file:\n        path: /out/unzipped\n        state: directory\n        mode: '0755'\n    - name: Create zip archive excluding skip.txt\n      community.general.archive:\n        path: /srv/pkg/*\n        dest: /out/pkg.zip\n        format: zip\n        exclude_path:\n          - /srv/pkg/skip.txt\n        remove: false\n      register: zarc\n    - name: Unarchive zip to verify contents\n      ansible.builtin.unarchive:\n        src: /out/pkg.zip\n        dest: /out/unzipped\n        remote_src: true\n        creates: /out/unzipped/keep.txt\n    - name: Assert zip archived only kept file\n      ansible.builtin.assert:\n        that:\n          - zarc.archived | length == 1\n          - zarc.dest_state == 'archive'\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "srv/pkg/keep.txt": {
+      "exists": true
+    },
+    "out/pkg.zip": {
+      "exists": true
+    },
+    "out/unzipped/keep.txt": {
+      "exists": true,
+      "exact_content": "keep me\n"
+    },
+    "out/unzipped/skip.txt": {
+      "exists": false
+    }
+  },
+  "verify_idempotent": true,
+  "skip_live_oracle_fs": true
+}

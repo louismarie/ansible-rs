@@ -4,7 +4,7 @@ use ansible_rs_core::{
     check_galaxy_requirements, decrypt_bytes, encrypt_bytes, lint_playbook_str,
     parse_ini_inventory_full, parse_inventory_file_with_keyring, parse_inventory_with_keyring,
     parse_playbook_with_keyring, parse_requirements_yaml, parse_yaml_inventory_with_keyring,
-    plan_playbook, render_junit_xml, run_adhoc, run_playbook, HostRecap, Inventory,
+    plan_playbook, render_junit_xml, run_adhoc, run_playbook, AnsibleConfig, HostRecap, Inventory,
     MockSshTransport, PlaybookReport, RunOptions, SshConfig, SshTransport, TaskStatus,
     TemplateEngine, Transport, VaultKeyring,
 };
@@ -273,6 +273,45 @@ struct ExpectedJunitCheck {
     forbidden: Vec<String>,
 }
 
+fn default_main_branch() -> String {
+    "main".to_string()
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct PreseedGitCommit {
+    message: String,
+    files: BTreeMap<String, String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct PreseedGitRepoSpec {
+    #[serde(default = "default_main_branch")]
+    default_branch: String,
+    commits: Vec<PreseedGitCommit>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct ExpectedConfigCheck {
+    forks: Option<usize>,
+    timeout: Option<u64>,
+    stdout_callback: Option<String>,
+    gathering: Option<String>,
+    host_key_checking: Option<bool>,
+    fact_path_contains: Option<String>,
+    roles_path_count: Option<usize>,
+    has_inventory: Option<bool>,
+    has_vault_password_file: Option<bool>,
+    vault_identity_count: Option<usize>,
+    ssh_pipelining: Option<bool>,
+    ssh_args: Option<String>,
+    control_path: Option<String>,
+    ssh_retries: Option<usize>,
+}
+
 #[derive(Debug, Deserialize)]
 struct FixtureSpec {
     #[serde(default)]
@@ -282,6 +321,8 @@ struct FixtureSpec {
     #[serde(default)]
     inventory_extra_files: BTreeMap<String, String>,
     playbook: Option<String>,
+    ansible_cfg: Option<String>,
+    expected_config: Option<ExpectedConfigCheck>,
     vault_password: Option<String>,
     #[serde(default)]
     vault_ids: BTreeMap<String, String>,
@@ -316,6 +357,8 @@ struct FixtureSpec {
     preseed_archives: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     preseed_raw_archives: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    preseed_git_repos: BTreeMap<String, PreseedGitRepoSpec>,
     #[serde(default)]
     forbidden_in_report_and_stdout: Vec<String>,
     #[serde(default)]
@@ -831,6 +874,151 @@ fn seed_raw_archives(
             return Err(format!(
                 "failed to create raw archive '{archive_rel}': {}",
                 String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn seed_git_repos(
+    root: &Path,
+    repos: &BTreeMap<String, PreseedGitRepoSpec>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if repos.is_empty() {
+        return Ok(());
+    }
+    let git_env = [
+        ("GIT_AUTHOR_NAME", "Parity Test"),
+        ("GIT_AUTHOR_EMAIL", "parity@example.com"),
+        ("GIT_COMMITTER_NAME", "Parity Test"),
+        ("GIT_COMMITTER_EMAIL", "parity@example.com"),
+        ("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z"),
+        ("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z"),
+    ];
+    for (rel, spec) in repos {
+        let bare_path = root.join(rel.trim_start_matches('/'));
+        if let Some(parent) = bare_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let init = Command::new("git")
+            .args(["init", "--bare", "-b", &spec.default_branch])
+            .arg(&bare_path)
+            .output()?;
+        if !init.status.success() {
+            return Err(format!(
+                "git init --bare failed: {}",
+                String::from_utf8_lossy(&init.stderr)
+            )
+            .into());
+        }
+        let stage = TempDir::new()?;
+        let work = stage.path().join("work");
+        let cl = Command::new("git")
+            .arg("clone")
+            .arg(&bare_path)
+            .arg(&work)
+            .output()?;
+        if !cl.status.success() {
+            return Err(format!(
+                "git clone stage failed: {}",
+                String::from_utf8_lossy(&cl.stderr)
+            )
+            .into());
+        }
+        let mut current_branch = spec.default_branch.clone();
+        let mut created_branches = std::collections::BTreeSet::new();
+        for (idx, commit) in spec.commits.iter().enumerate() {
+            if let Some(ref br) = commit.branch {
+                if br != &current_branch {
+                    let mut co = Command::new("git");
+                    co.arg("-C").arg(&work).arg("checkout");
+                    if !created_branches.contains(br) {
+                        co.arg("-b");
+                        created_branches.insert(br.clone());
+                    }
+                    co.arg(br);
+                    let out = co.envs(git_env).output()?;
+                    if !out.status.success() {
+                        return Err(format!(
+                            "git checkout branch '{br}' failed: {}",
+                            String::from_utf8_lossy(&out.stderr)
+                        )
+                        .into());
+                    }
+                    current_branch = br.clone();
+                }
+            } else if idx == 0 {
+                created_branches.insert(current_branch.clone());
+            }
+            for (fpath, content) in &commit.files {
+                let p = work.join(fpath.trim_start_matches('/'));
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&p, content)?;
+            }
+            let add = Command::new("git")
+                .args(["-C"])
+                .arg(&work)
+                .args(["add", "-A"])
+                .envs(git_env)
+                .output()?;
+            if !add.status.success() {
+                return Err(
+                    format!("git add failed: {}", String::from_utf8_lossy(&add.stderr)).into(),
+                );
+            }
+            let cm = Command::new("git")
+                .args(["-C"])
+                .arg(&work)
+                .args(["commit", "--allow-empty", "-m", &commit.message])
+                .envs(git_env)
+                .output()?;
+            if !cm.status.success() {
+                return Err(
+                    format!("git commit failed: {}", String::from_utf8_lossy(&cm.stderr)).into(),
+                );
+            }
+            if let Some(ref tag) = commit.tag {
+                let tg = Command::new("git")
+                    .args(["-C"])
+                    .arg(&work)
+                    .args(["tag", tag])
+                    .envs(git_env)
+                    .output()?;
+                if !tg.status.success() {
+                    return Err(format!(
+                        "git tag '{tag}' failed: {}",
+                        String::from_utf8_lossy(&tg.stderr)
+                    )
+                    .into());
+                }
+            }
+        }
+        let push = Command::new("git")
+            .args(["-C"])
+            .arg(&work)
+            .args(["push", "--all", "origin"])
+            .envs(git_env)
+            .output()?;
+        if !push.status.success() {
+            return Err(format!(
+                "git push --all failed: {}",
+                String::from_utf8_lossy(&push.stderr)
+            )
+            .into());
+        }
+        let push_tags = Command::new("git")
+            .args(["-C"])
+            .arg(&work)
+            .args(["push", "--tags", "origin"])
+            .envs(git_env)
+            .output()?;
+        if !push_tags.status.success() {
+            return Err(format!(
+                "git push --tags failed: {}",
+                String::from_utf8_lossy(&push_tags.stderr)
             )
             .into());
         }
@@ -1630,6 +1818,208 @@ fn eval_fixture(
         });
     }
 
+    // 8f. `ansible.cfg` configuration parser & live `ansible-config dump` parity checks
+    if let Some(cfg_text) = &spec.ansible_cfg {
+        let cfg_tmp = TempDir::new()?;
+        let cfg_path = cfg_tmp.path().join("ansible.cfg");
+        fs::write(&cfg_path, cfg_text)?;
+        let mut cfg_env: BTreeMap<String, String> = std::env::vars().collect();
+        cfg_env.insert("ANSIBLE_CONFIG".to_string(), cfg_path.display().to_string());
+        for (k, v) in &spec.env_vars {
+            cfg_env.insert(k.clone(), v.clone());
+        }
+        let t_cfg = Instant::now();
+        let parsed_cfg = AnsibleConfig::load_with_env(Some(cfg_tmp.path()), &cfg_env)?;
+        let cfg_rs_ms = t_cfg.elapsed().as_secs_f64() * 1000.0;
+        rust_ms = Some(rust_ms.unwrap_or(0.0) + cfg_rs_ms);
+
+        if let Some(exp) = &spec.expected_config {
+            if let Some(f) = exp.forks {
+                c.check(parsed_cfg.forks == f, || {
+                    format!("config forks: expected {f}, got {}", parsed_cfg.forks)
+                });
+            }
+            if let Some(t) = exp.timeout {
+                c.check(parsed_cfg.timeout == t, || {
+                    format!("config timeout: expected {t}, got {}", parsed_cfg.timeout)
+                });
+            }
+            if let Some(ref cb) = exp.stdout_callback {
+                c.check(&parsed_cfg.stdout_callback == cb, || {
+                    format!(
+                        "config stdout_callback: expected {cb:?}, got {:?}",
+                        parsed_cfg.stdout_callback
+                    )
+                });
+            }
+            if let Some(ref g) = exp.gathering {
+                c.check(parsed_cfg.gathering.as_str() == g.as_str(), || {
+                    format!(
+                        "config gathering: expected {g:?}, got {:?}",
+                        parsed_cfg.gathering.as_str()
+                    )
+                });
+            }
+            if let Some(hkc) = exp.host_key_checking {
+                c.check(parsed_cfg.host_key_checking == hkc, || {
+                    format!(
+                        "config host_key_checking: expected {hkc}, got {}",
+                        parsed_cfg.host_key_checking
+                    )
+                });
+            }
+            if let Some(ref fp_sub) = exp.fact_path_contains {
+                let got_fp = parsed_cfg
+                    .fact_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                c.check(got_fp.contains(fp_sub), || {
+                    format!("config fact_path '{got_fp}' missing '{fp_sub}'")
+                });
+            }
+            if let Some(rc) = exp.roles_path_count {
+                c.check(parsed_cfg.roles_path.len() == rc, || {
+                    format!(
+                        "config roles_path len: expected {rc}, got {}",
+                        parsed_cfg.roles_path.len()
+                    )
+                });
+            }
+            if let Some(hi) = exp.has_inventory {
+                c.check(parsed_cfg.inventory.is_some() == hi, || {
+                    format!("config has_inventory expected {hi}")
+                });
+            }
+            if let Some(hv) = exp.has_vault_password_file {
+                c.check(parsed_cfg.vault_password_file.is_some() == hv, || {
+                    format!("config has_vault_password_file expected {hv}")
+                });
+            }
+            if let Some(vc) = exp.vault_identity_count {
+                c.check(parsed_cfg.vault_identity_list.len() == vc, || {
+                    format!(
+                        "config vault_identity_list len expected {vc}, got {}",
+                        parsed_cfg.vault_identity_list.len()
+                    )
+                });
+            }
+            if let Some(pp) = exp.ssh_pipelining {
+                c.check(parsed_cfg.ssh_connection.pipelining == pp, || {
+                    format!(
+                        "config ssh_connection.pipelining expected {pp}, got {}",
+                        parsed_cfg.ssh_connection.pipelining
+                    )
+                });
+            }
+            if let Some(ref sa) = exp.ssh_args {
+                c.check(
+                    parsed_cfg.ssh_connection.ssh_args.as_deref() == Some(sa.as_str()),
+                    || {
+                        format!(
+                            "config ssh_args expected {sa:?}, got {:?}",
+                            parsed_cfg.ssh_connection.ssh_args
+                        )
+                    },
+                );
+            }
+            if let Some(ref cp) = exp.control_path {
+                c.check(
+                    parsed_cfg.ssh_connection.control_path.as_deref() == Some(cp.as_str()),
+                    || {
+                        format!(
+                            "config control_path expected {cp:?}, got {:?}",
+                            parsed_cfg.ssh_connection.control_path
+                        )
+                    },
+                );
+            }
+            if let Some(sr) = exp.ssh_retries {
+                c.check(parsed_cfg.ssh_connection.retries == sr, || {
+                    format!(
+                        "config ssh_retries expected {sr}, got {}",
+                        parsed_cfg.ssh_connection.retries
+                    )
+                });
+            }
+        }
+
+        // Live oracle `ansible-config dump --only-changed` cross-verification!
+        if let Some(OracleBackend::HostBinaries { playbook_bin, .. }) = oracle {
+            if let Some(ac_bin) = playbook_bin.parent().map(|d| d.join("ansible-config")) {
+                if ac_bin.is_file() {
+                    let mut py_ac = Command::new(&ac_bin);
+                    py_ac
+                        .args(["dump", "--only-changed"])
+                        .current_dir(cfg_tmp.path())
+                        .env("ANSIBLE_CONFIG", &cfg_path)
+                        .env("ANSIBLE_DEPRECATION_WARNINGS", "False")
+                        .env("ANSIBLE_NOCOLOR", "True");
+                    for (k, v) in &spec.env_vars {
+                        py_ac.env(k, v);
+                    }
+                    let t_py = Instant::now();
+                    let py_out = py_ac.output()?;
+                    let py_ms = t_py.elapsed().as_secs_f64() * 1000.0;
+                    oracle_ms = Some(oracle_ms.unwrap_or(0.0) + py_ms);
+                    live_verified = true;
+                    let py_stdout = String::from_utf8_lossy(&py_out.stdout);
+                    c.check(py_out.status.success(), || {
+                        format!(
+                            "live ansible-config dump failed: {}",
+                            String::from_utf8_lossy(&py_out.stderr)
+                        )
+                    });
+                    if let Some(exp) = &spec.expected_config {
+                        if let Some(f) = exp.forks {
+                            c.check(py_stdout.contains(&format!("= {f}")), || {
+                                format!("live ansible-config dump missing forks={f}:\n{py_stdout}")
+                            });
+                        }
+                        if let Some(t) = exp.timeout {
+                            c.check(py_stdout.contains(&format!("= {t}")), || {
+                                format!(
+                                    "live ansible-config dump missing timeout={t}:\n{py_stdout}"
+                                )
+                            });
+                        }
+                        if let Some(ref g) = exp.gathering {
+                            c.check(py_stdout.contains(&format!("= {g}")), || {
+                                format!(
+                                    "live ansible-config dump missing gathering={g}:\n{py_stdout}"
+                                )
+                            });
+                        }
+                        if let Some(hkc) = exp.host_key_checking {
+                            let py_bool = if hkc { "True" } else { "False" };
+                            c.check(py_stdout.contains(&format!("= {py_bool}")), || {
+                                format!(
+                                    "live ansible-config dump missing host_key_checking={py_bool}:\n{py_stdout}"
+                                )
+                            });
+                        }
+                        if let Some(pp) = exp.ssh_pipelining {
+                            let py_bool = if pp { "True" } else { "False" };
+                            c.check(py_stdout.contains(&format!("= {py_bool}")), || {
+                                format!(
+                                    "live ansible-config dump missing pipelining={py_bool}:\n{py_stdout}"
+                                )
+                            });
+                        }
+                        if let Some(sr) = exp.ssh_retries {
+                            c.check(py_stdout.contains(&format!("= {sr}")), || {
+                                format!(
+                                    "live ansible-config dump missing retries={sr}:\n{py_stdout}"
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        summary_parts.push("ansible.cfg OK".to_string());
+    }
+
     // 9. Playbook execution (Rust engine + optional check/diff + idempotency)
     let mut rs_sandbox_snapshot: Option<BTreeMap<String, TreeEntry>> = None;
     let mut rs_recap_run1: Option<BTreeMap<String, HostRecap>> = None;
@@ -1649,6 +2039,7 @@ fn eval_fixture(
         )?;
         seed_archives(tmp.path(), &spec.preseed_archives)?;
         seed_raw_archives(tmp.path(), &spec.preseed_raw_archives)?;
+        seed_git_repos(tmp.path(), &spec.preseed_git_repos)?;
 
         let mut extra_vars = spec.options.extra_vars.clone();
         if let Some(srv) = &mock_http {
@@ -1659,7 +2050,21 @@ fn eval_fixture(
             extra_vars.insert("mock_http_port".to_string(), Value::Number(srv.port.into()));
         }
 
-        let base_opts = RunOptions {
+        let cfg_work_dir = if spec.ansible_cfg.is_some() {
+            let wd = TempDir::new()?;
+            for (rel, content) in &spec.inline_files {
+                let p = wd.path().join(rel.trim_start_matches('/'));
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&p, content)?;
+            }
+            Some(wd)
+        } else {
+            None
+        };
+
+        let mut base_opts = RunOptions {
             check_mode: spec.options.check_mode,
             diff_mode: spec.options.diff_mode,
             limit: spec.options.limit.clone(),
@@ -1668,7 +2073,12 @@ fn eval_fixture(
             start_at_task: spec.options.start_at_task.clone(),
             extra_vars: extra_vars.clone(),
             target_root: Some(tmp.path().to_path_buf()),
-            base_dir: Some(tmp.path().to_path_buf()),
+            base_dir: Some(
+                cfg_work_dir
+                    .as_ref()
+                    .map(|d| d.path().to_path_buf())
+                    .unwrap_or_else(|| tmp.path().to_path_buf()),
+            ),
             allow_commands: spec.options.allow_commands,
             forks: spec.options.forks.unwrap_or(5),
             vault_password: spec.vault_password.clone(),
@@ -1676,6 +2086,20 @@ fn eval_fixture(
             inline_files: spec.inline_files.clone(),
             ..Default::default()
         };
+        if let (Some(cfg_text), Some(wd)) = (&spec.ansible_cfg, &cfg_work_dir) {
+            let cfg_file = wd.path().join("ansible.cfg");
+            fs::write(&cfg_file, cfg_text)?;
+            let mut cfg_env: BTreeMap<String, String> = std::env::vars().collect();
+            cfg_env.insert("ANSIBLE_CONFIG".to_string(), cfg_file.display().to_string());
+            for (k, v) in &spec.env_vars {
+                cfg_env.insert(k.clone(), v.clone());
+            }
+            let cfg = AnsibleConfig::load_with_env(Some(wd.path()), &cfg_env)?;
+            base_opts.apply_config(&cfg);
+            if let Some(f) = spec.options.forks {
+                base_opts.forks = f;
+            }
+        }
 
         // Optional `--check --diff` pre-flight verification
         if spec.verify_check_diff {
@@ -2221,8 +2645,22 @@ fn run_live_playbook_oracle(
         vault_id_specs.push(format!("{lbl}@{}", p.display()));
     }
 
+    let oracle_cfg_path = if let Some(cfg_text) = &spec.ansible_cfg {
+        let name = ".oracle_ansible.cfg".to_string();
+        let p = work_dir.join(&name);
+        fs::write(&p, cfg_text)?;
+        harness_entries.insert(name);
+        Some(p)
+    } else {
+        None
+    };
+
     // Prepare upstream playbook with sandboxed paths & explicit gather_facts default parity
-    let py_pb_text = prepare_oracle_playbook(pb_yaml, py_sandbox.path());
+    let py_pb_text = if spec.ansible_cfg.is_some() {
+        rewrite_sandbox_paths_for_oracle(pb_yaml, py_sandbox.path())
+    } else {
+        prepare_oracle_playbook(pb_yaml, py_sandbox.path())
+    };
     let pb_name = ".oracle_playbook.yml".to_string();
     let py_pb_path = work_dir.join(&pb_name);
     fs::write(&py_pb_path, &py_pb_text)?;
@@ -2264,10 +2702,15 @@ fn run_live_playbook_oracle(
             .env("ANSIBLE_PYTHON_INTERPRETER", "auto_silent")
             .env("ANSIBLE_NOCOLOR", "True")
             .env("ANSIBLE_FORCE_COLOR", "False")
-            .env("ANSIBLE_DEPRECATION_WARNINGS", "False")
-            .env("ANSIBLE_ROLES_PATH", work_dir.join("roles"));
+            .env("ANSIBLE_DEPRECATION_WARNINGS", "False");
+        if spec.ansible_cfg.is_none() {
+            cmd.env("ANSIBLE_ROLES_PATH", work_dir.join("roles"));
+        }
         if let Some(ref cdir) = collections_path_opt {
             cmd.env("ANSIBLE_COLLECTIONS_PATH", cdir);
+        }
+        if let Some(ref cfgp) = oracle_cfg_path {
+            cmd.env("ANSIBLE_CONFIG", cfgp);
         }
         for (k, v) in &spec.env_vars {
             cmd.env(k, v);
@@ -2317,6 +2760,7 @@ fn run_live_playbook_oracle(
     )?;
     seed_archives(py_sandbox.path(), &spec.preseed_archives)?;
     seed_raw_archives(py_sandbox.path(), &spec.preseed_raw_archives)?;
+    seed_git_repos(py_sandbox.path(), &spec.preseed_git_repos)?;
     for archive_rel in spec
         .preseed_archives
         .keys()
@@ -2352,7 +2796,9 @@ fn run_live_playbook_oracle(
         }
         if spec.forbidden_in_report_and_stdout.is_empty() {
             c.check(
-                stdout_check.contains("--- before:") || stdout_check.contains("@@"),
+                stdout_check.contains("--- before:")
+                    || stdout_check.contains("@@")
+                    || stdout_check.contains(">> Newly checked out"),
                 || "live oracle --check --diff emitted no unified diff".to_string(),
             );
         } else {
@@ -2429,10 +2875,19 @@ fn run_live_playbook_oracle(
             {
                 rt.remove(archive_rel.trim_start_matches('/'));
             }
+            for git_rel in spec.preseed_git_repos.keys() {
+                let prefix = git_rel.trim_start_matches('/').trim_end_matches('/');
+                rt.retain(|k, _| k != prefix && !k.starts_with(&format!("{prefix}/")));
+            }
+            rt.remove("ansible.cfg");
         }
         if let Some(rs_tree) = rs_tree_norm.as_ref() {
             let mut py_tree = snapshot_tree_with_modes(py_sandbox.path(), py_sandbox.path())?;
             py_tree.retain(|k, _| !harness_entries.contains(k));
+            for git_rel in spec.preseed_git_repos.keys() {
+                let prefix = git_rel.trim_start_matches('/').trim_end_matches('/');
+                py_tree.retain(|k, _| k != prefix && !k.starts_with(&format!("{prefix}/")));
+            }
             c.check(&py_tree == rs_tree, || {
                 format!(
                     "live oracle filesystem tree mismatch!\noracle keys: {:?}\nrust   keys: {:?}\ndiff: {}",
@@ -2487,6 +2942,10 @@ fn run_live_playbook_oracle(
         seed_archives(rs_work.path(), &spec.preseed_archives)?;
         seed_raw_archives(rs_sandbox.path(), &spec.preseed_raw_archives)?;
         seed_raw_archives(rs_work.path(), &spec.preseed_raw_archives)?;
+        seed_git_repos(rs_sandbox.path(), &spec.preseed_git_repos)?;
+        if let Some(cfg_text) = &spec.ansible_cfg {
+            fs::write(rs_work.path().join("ansible.cfg"), cfg_text)?;
+        }
         for (rel, content) in &spec.inventory_extra_files {
             let p = rs_work.path().join(rel.trim_start_matches('/'));
             if let Some(parent) = p.parent() {
@@ -2527,6 +2986,9 @@ fn run_live_playbook_oracle(
             .arg(rs_sandbox.path());
         for (k, v) in &spec.env_vars {
             rs_cmd.env(k, v);
+        }
+        if spec.ansible_cfg.is_some() {
+            rs_cmd.env("ANSIBLE_CONFIG", rs_work.path().join("ansible.cfg"));
         }
         if let Some(f) = spec.options.forks {
             rs_cmd.arg("--forks").arg(f.to_string());
@@ -2620,7 +3082,7 @@ fn rewrite_sandbox_paths_for_oracle(yaml: &str, sandbox: &Path) -> String {
     let sb = sandbox.display().to_string();
     let sb = sb.trim_end_matches('/');
     // Single-pass regex prevents double-rewriting `/tmp/...` after prepending `/tmp/.tmpXXX`.
-    let Ok(re) = Regex::new(r#"(?P<lead>"|'|: )(?P<path>/(?:etc|opt|srv|var|out|tmp)/)"#) else {
+    let Ok(re) = Regex::new(r#"(?P<lead>"|'|: |- )(?P<path>/(?:etc|opt|srv|var|out|tmp)/)"#) else {
         return yaml.to_string();
     };
     re.replace_all(yaml, |caps: &regex::Captures<'_>| {
@@ -3027,6 +3489,9 @@ fn collect_tree_snapshot(
         let mode = 0o644;
 
         if meta.file_type().is_dir() {
+            if entry.file_name() == ".git" {
+                continue;
+            }
             out.insert(format!("{rel}/"), TreeEntry::Dir { mode });
             collect_tree_snapshot(base, &p, base_prefix, out)?;
         } else if meta.file_type().is_file() {
@@ -3277,7 +3742,7 @@ impl EphemeralSshContainer {
 
         let bootstrap = "\
 set -e
-apk add --no-cache -q openssh-server python3 sudo tar
+apk add --no-cache -q openssh-server python3 sudo tar git
 ssh-keygen -A >/dev/null 2>&1
 adduser -D -s /bin/sh deploy
 sed -i 's/^deploy:!/deploy:*/' /etc/shadow
@@ -3401,7 +3866,7 @@ import os, sys, stat, json, base64
 root = sys.argv[1]
 out = {}
 for dirpath, dirnames, filenames in os.walk(root):
-    dirnames.sort()
+    dirnames[:] = sorted(d for d in dirnames if d != '.git' and not d.endswith('.git'))
     filenames.sort()
     for d in dirnames:
         p = os.path.join(dirpath, d)
@@ -3477,10 +3942,71 @@ fn eval_live_ssh_fixture(
     let inv = parse_inventory_with_keyring(&spec.inventory, kr_opt)?;
     let playbook = parse_playbook_with_keyring(pb_yaml, kr_opt)?;
 
-    // Offline / deterministic CI mode: run full multi-task playbook through MockSshTransport!
+    // Offline / deterministic CI mode: run full multi-task playbook through MockSshTransport (or local sandbox when git repos are preseeded)!
     if oracle.is_none() {
         let tmp = TempDir::new()?;
         seed_archives(tmp.path(), &spec.preseed_archives)?;
+        seed_git_repos(tmp.path(), &spec.preseed_git_repos)?;
+        if !spec.preseed_git_repos.is_empty() || pb_yaml.contains("validate:") {
+            let mut extra_vars = spec.options.extra_vars.clone();
+            extra_vars.insert(
+                "ssh_root".to_string(),
+                Value::String("/srv/app".to_string()),
+            );
+            extra_vars.insert(
+                "ssh_repos".to_string(),
+                Value::String(tmp.path().join("repos").display().to_string()),
+            );
+            let opts = RunOptions {
+                target_root: Some(tmp.path().to_path_buf()),
+                base_dir: Some(tmp.path().to_path_buf()),
+                allow_commands: true,
+                connection: "local".to_string(),
+                extra_vars,
+                vault_password: spec.vault_password.clone(),
+                vault_keyring: vault_kr.clone(),
+                inline_files: spec.inline_files.clone(),
+                ..Default::default()
+            };
+            let t0 = Instant::now();
+            let report1 = run_playbook(&inv, &playbook, &opts)?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            c.check(report1.succeeded(), || {
+                format!("offline git-ssh run 1 failed: {report1:?}")
+            });
+            verify_playbook_report(&report1, spec, &mut c);
+            let report2 = run_playbook(&inv, &playbook, &opts)?;
+            c.check(report2.succeeded() && report2.total_changed() == 0, || {
+                format!(
+                    "offline git-ssh run 2 not idempotent: changed={}",
+                    report2.total_changed()
+                )
+            });
+            let detail = if c.failures.is_empty() {
+                format!(
+                    "{}/{} checks (offline local git fallback, {} tasks, idempotent (run2=0))",
+                    c.passed,
+                    c.total,
+                    report1.tasks.len()
+                )
+            } else {
+                format!(
+                    "{}/{} checks — {}",
+                    c.passed,
+                    c.total,
+                    c.failures.join("; ")
+                )
+            };
+            return Ok(EvalResult {
+                passed: c.failures.is_empty(),
+                checks_passed: c.passed,
+                checks_total: c.total,
+                rust_ms: Some(elapsed_ms),
+                oracle_ms: None,
+                live_verified: false,
+                detail,
+            });
+        }
         let mock = Arc::new(MockSshTransport::new());
         let mut extra_vars = spec.options.extra_vars.clone();
         extra_vars.insert(
@@ -3598,6 +4124,34 @@ fn eval_live_ssh_fixture(
     };
 
     let container = EphemeralSshContainer::start()?;
+    if !spec.preseed_git_repos.is_empty() {
+        let host_repos = TempDir::new()?;
+        seed_git_repos(host_repos.path(), &spec.preseed_git_repos)?;
+        let cp_out = Command::new("docker")
+            .args([
+                "cp",
+                &format!("{}/repos", host_repos.path().display()),
+                &format!("{}:/tmp/ssh_repos", container.container_name),
+            ])
+            .output()?;
+        if !cp_out.status.success() {
+            return Err(format!(
+                "docker cp ssh_repos failed: {}",
+                String::from_utf8_lossy(&cp_out.stderr)
+            )
+            .into());
+        }
+        let _ = Command::new("docker")
+            .args([
+                "exec",
+                &container.container_name,
+                "chown",
+                "-R",
+                "deploy:deploy",
+                "/tmp/ssh_repos",
+            ])
+            .output();
+    }
     let ssh_common_args = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null";
     let live_inv_text = format!(
         "[targets]\nsshnode ansible_host=127.0.0.1 ansible_port={} ansible_user=deploy ansible_ssh_private_key_file={} ansible_ssh_common_args=\"{}\"\n",
@@ -3616,6 +4170,10 @@ fn eval_live_ssh_fixture(
     rs_extra.insert(
         "ssh_root".to_string(),
         Value::String("/tmp/ssh_rs".to_string()),
+    );
+    rs_extra.insert(
+        "ssh_repos".to_string(),
+        Value::String("/tmp/ssh_repos".to_string()),
     );
     rs_extra.insert(
         "fetch_dest".to_string(),
@@ -3679,6 +4237,10 @@ fn eval_live_ssh_fixture(
     py_extra.insert(
         "ssh_root".to_string(),
         Value::String("/tmp/ssh_py".to_string()),
+    );
+    py_extra.insert(
+        "ssh_repos".to_string(),
+        Value::String("/tmp/ssh_repos".to_string()),
     );
     py_extra.insert(
         "fetch_dest".to_string(),

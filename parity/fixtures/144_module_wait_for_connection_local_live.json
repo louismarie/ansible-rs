@@ -1,0 +1,12 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "playbook": "- name: Test wait_for_connection locally\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Verify connection is reachable immediately\n      ansible.builtin.wait_for_connection:\n        connect_timeout: 5\n        delay: 0\n        sleep: 1\n        timeout: 10\n      register: wfc\n    - name: Assert wait_for_connection return structure\n      ansible.builtin.assert:\n        that:\n          - not wfc.changed\n          - wfc.elapsed is defined\n          - wfc.elapsed >= 0\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 0,
+      "failed": 0
+    }
+  },
+  "verify_idempotent": true
+}

@@ -1,0 +1,20 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "ansible_cfg": "[defaults]\ninventory = ./hosts.ini\nroles_path = ./roles_a:./roles_b\nforks = 12\ntimeout = 25\nstdout_callback = default\ngathering = explicit\nfact_path = /tmp/custom_facts.d\nhost_key_checking = False\nvault_password_file = ./vault.pass\nvault_identity_list = dev@./dev.pass, prod@./prod.pass\n\n[ssh_connection]\npipelining = True\nssh_args = -o ControlMaster=auto -o ControlPersist=120s\ncontrol_path = %(directory)s/%%h-%%p-%%r\nretries = 3\n",
+  "expected_config": {
+    "forks": 12,
+    "timeout": 25,
+    "stdout_callback": "default",
+    "gathering": "explicit",
+    "host_key_checking": false,
+    "fact_path_contains": "custom_facts.d",
+    "roles_path_count": 2,
+    "has_inventory": true,
+    "has_vault_password_file": true,
+    "vault_identity_count": 2,
+    "ssh_pipelining": true,
+    "ssh_args": "-o ControlMaster=auto -o ControlPersist=120s",
+    "control_path": "%(directory)s/%%h-%%p-%%r",
+    "ssh_retries": 3
+  }
+}
