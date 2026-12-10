@@ -1,0 +1,22 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/fstab": "# initial\n"
+  },
+  "playbook": "- name: Backup, multi-volume loop, and validation error rescue\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Add primary volume with backup=true\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: /mnt/primary\n        src: UUID=0001\n        fstype: ext4\n        opts: defaults\n        backup: true\n        state: present\n      register: bak_mnt\n    - name: Remove ephemeral backup file for clean tree comparison\n      ansible.builtin.file:\n        path: \"{{ bak_mnt.backup_file }}\"\n        state: absent\n      when: bak_mnt.backup_file is defined and bak_mnt.backup_file != ''\n    - name: Configure additional volumes in a loop\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: \"{{ item.path }}\"\n        src: \"{{ item.src }}\"\n        fstype: \"{{ item.fstype }}\"\n        opts: \"{{ item.opts }}\"\n        dump: '0'\n        passno: \"{{ item.passno }}\"\n        state: present\n      loop:\n        - { path: /mnt/scratch, src: tmpfs, fstype: tmpfs, opts: 'size=1G,mode=1777', passno: '0' }\n        - { path: /mnt/archive, src: 'LABEL=ARCHIVE', fstype: xfs, opts: 'noatime', passno: '2' }\n    - name: Rescue missing src/fstype for state=present\n      block:\n        - name: Invalid mount without src or fstype\n          ansible.posix.mount:\n            fstab: /etc/fstab\n            path: /mnt/invalid\n            state: present\n      rescue:\n        - name: Record validation rescue\n          ansible.builtin.set_fact:\n            mount_err_rescued: true\n    - name: Assert validation error rescued\n      ansible.builtin.assert:\n        that:\n          - mount_err_rescued\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 5,
+      "changed": 3,
+      "failed": 0,
+      "rescued": 1
+    }
+  },
+  "expected_files": {
+    "etc/fstab": {
+      "exists": true,
+      "content": "# initial\nUUID=0001 /mnt/primary ext4 defaults 0 0\ntmpfs /mnt/scratch tmpfs size=1G,mode=1777 0 0\nLABEL=ARCHIVE /mnt/archive xfs noatime 0 2\n"
+    }
+  },
+  "verify_idempotent": true
+}

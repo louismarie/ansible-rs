@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/fstab": "/swapfile1 none swap sw 0 0\n/swapfile2 none swap sw 0 0\n/dev/nvme0n1p2 /mnt/fast xfs defaults\n"
+  },
+  "playbook": "- name: Multi-swap discrimination and 4-field canonicalization\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Update priority on /swapfile1 without touching /swapfile2\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: none\n        src: /swapfile1\n        fstype: swap\n        opts: sw,pri=10\n        state: present\n    - name: Remove /swapfile2 leaving /swapfile1 intact\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: none\n        src: /swapfile2\n        fstype: swap\n        state: absent_from_fstab\n    - name: Canonicalize 4-field /mnt/fast to 6 fields\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: /mnt/fast\n        src: /dev/nvme0n1p2\n        fstype: xfs\n        opts: defaults\n        dump: '0'\n        passno: '0'\n        state: present\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/fstab": {
+      "exists": true,
+      "content": "/swapfile1 none swap sw,pri=10 0 0\n/dev/nvme0n1p2 /mnt/fast xfs defaults 0 0\n"
+    }
+  },
+  "verify_idempotent": true
+}

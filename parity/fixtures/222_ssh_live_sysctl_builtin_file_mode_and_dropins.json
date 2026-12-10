@@ -1,0 +1,8 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "playbook": "- name: Live Docker OpenSSH ansible.builtin.sysctl file-mode parity\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Ensure remote sysctl.d dir\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}/sysctl.d\"\n        state: directory\n        mode: '0755'\n    - name: Seed initial remote sysctl file with duplicates\n      ansible.builtin.copy:\n        content: \"# remote tuning\\nvm.swappiness = 60\\nkernel.panic = 5\\nvm.swappiness = 30\\n\"\n        dest: \"{{ ssh_root }}/sysctl.d/99-app.conf\"\n        mode: '0644'\n        force: false\n    - name: Set vm.swappiness=10 via ansible.builtin.sysctl over SSH\n      ansible.builtin.sysctl:\n        name: vm.swappiness\n        value: '10'\n        sysctl_file: \"{{ ssh_root }}/sysctl.d/99-app.conf\"\n        reload: false\n        state: present\n    - name: Set multi-word port range over SSH\n      ansible.builtin.sysctl:\n        name: net.ipv4.ip_local_port_range\n        value: '10240 65535'\n        sysctl_file: \"{{ ssh_root }}/sysctl.d/99-app.conf\"\n        reload: false\n        state: present\n    - name: Remove kernel.panic over SSH\n      ansible.builtin.sysctl:\n        name: kernel.panic\n        sysctl_file: \"{{ ssh_root }}/sysctl.d/99-app.conf\"\n        reload: false\n        state: absent\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/sysctl.d/99-app.conf"
+  ]
+}

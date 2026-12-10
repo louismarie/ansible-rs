@@ -17,6 +17,5 @@
     }
   },
   "verify_check_diff": true,
-  "verify_idempotent": true,
-  "skip_live_oracle_playbook": true
+  "verify_idempotent": true
 }

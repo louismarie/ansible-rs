@@ -1,0 +1,20 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/ssh/kh_upgrade": "vault.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\nkeep.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\n"
+  },
+  "playbook": "- name: Upgrade plaintext host entry to hashed and remove via key\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Upgrade vault.internal entry to hashed format\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/kh_upgrade\n        name: vault.internal\n        key: \"vault.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n        hash_host: true\n        state: present\n      register: up1\n    - name: Re-apply hashed vault.internal (must be idempotent)\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/kh_upgrade\n        name: vault.internal\n        key: \"vault.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n        hash_host: true\n        state: present\n      register: up2\n    - name: Remove hashed vault.internal by specifying exact key\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/kh_upgrade\n        name: vault.internal\n        key: \"vault.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n        state: absent\n      register: rm1\n    - name: Assert upgrade, idempotency, and hashed removal\n      ansible.builtin.assert:\n        that:\n          - up1.changed\n          - not up2.changed\n          - rm1.changed\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/ssh/kh_upgrade": {
+      "exists": true,
+      "content": "keep.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\n"
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/ssh/known_hosts": "git.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\ngit.internal ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=\nkeep.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\n"
+  },
+  "playbook": "- name: Specific key absent and @cert-authority handling\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Remove only ed25519 key for git.internal leaving ecdsa intact\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/known_hosts\n        name: git.internal\n        key: \"git.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n        state: absent\n    - name: Add @cert-authority entry for corp domain\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/known_hosts\n        name: ca.internal\n        key: \"@cert-authority ca.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC4x8Q7gH0R3sL2aN9oK6yW5dM1uZ3iS7fX0vC2bD4eG\"\n        state: present\n    - name: Removing non-matching key type (ecdsa) for keep.internal is no-op\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/known_hosts\n        name: keep.internal\n        key: \"keep.internal ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=\"\n        state: absent\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/ssh/known_hosts": {
+      "exists": true,
+      "content": "git.internal ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=\nkeep.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\n@cert-authority ca.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC4x8Q7gH0R3sL2aN9oK6yW5dM1uZ3iS7fX0vC2bD4eG\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

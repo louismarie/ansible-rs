@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "etc/sysctl.d"
+  ],
+  "playbook": "- name: Sysctl aliases, absent no-op, and validation rescue\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Absent on nonexistent file is clean no-op\n      ansible.builtin.sysctl:\n        name: net.ipv4.tcp_syncookies\n        sysctl_file: /etc/sysctl.d/40-noop.conf\n        reload: false\n        state: absent\n      register: noop_abs\n    - name: Use key/val aliases to persist tcp_syncookies\n      ansible.builtin.sysctl:\n        key: net.ipv4.tcp_syncookies\n        val: '1'\n        sysctl_file: /etc/sysctl.d/40-alias.conf\n        reload: false\n        state: present\n    - name: Rescue blank value error on state=present\n      block:\n        - name: Trigger blank value error\n          ansible.builtin.sysctl:\n            name: vm.swappiness\n            value: ''\n            sysctl_file: /etc/sysctl.d/40-alias.conf\n            reload: false\n            state: present\n      rescue:\n        - name: Record blank value failure rescued\n          ansible.builtin.set_fact:\n            blank_val_rescued: true\n    - name: Assert no-op and rescue\n      ansible.builtin.assert:\n        that:\n          - not noop_abs.changed\n          - blank_val_rescued\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 1,
+      "failed": 0,
+      "rescued": 1
+    }
+  },
+  "expected_files": {
+    "etc/sysctl.d/40-noop.conf": {
+      "exists": false
+    },
+    "etc/sysctl.d/40-alias.conf": {
+      "exists": true,
+      "content": "net.ipv4.tcp_syncookies=1\n"
+    }
+  },
+  "verify_idempotent": true
+}

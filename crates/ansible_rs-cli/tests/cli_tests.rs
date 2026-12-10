@@ -1000,3 +1000,121 @@ fn cli_ansible_cfg_discovery_and_playbook_defaults() {
         "from_cfg_role\n"
     );
 }
+
+#[test]
+fn cli_galaxy_resolve_lockfile_and_lint_sarif_210() {
+    let tmp = TempDir::new().expect("tmp");
+    let req_path = tmp.path().join("requirements.yml");
+    let cat_path = tmp.path().join("catalog.yml");
+    let lock_path = tmp.path().join("locks/galaxy.lock.json");
+    let col_dir = tmp.path().join("collections/ansible_collections/local/ops");
+    fs::create_dir_all(&col_dir).expect("mkdir");
+    fs::write(
+        col_dir.join("galaxy.yml"),
+        "namespace: local\nname: ops\nversion: 1.3.2\ndependencies:\n  core.util: \"~=1.2.0\"\n",
+    )
+    .expect("galaxy.yml");
+    fs::write(
+        &cat_path,
+        "collections:\n  core.util:\n    - version: \"1.2.4\"\n    - version: \"1.2.0\"\n    - version: \"2.0.0\"\n",
+    )
+    .expect("catalog");
+    fs::write(
+        &req_path,
+        "collections:\n  - name: local.ops\n    version: \">=1.0.0,<2.0.0\"\n",
+    )
+    .expect("reqs");
+
+    // 1. `ansible-rs galaxy resolve` succeeds and writes deterministic lockfile
+    let res = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["galaxy", "resolve", "-r"])
+        .arg(&req_path)
+        .args(["-c"])
+        .arg(tmp.path().join("collections"))
+        .args(["--catalog"])
+        .arg(&cat_path)
+        .args(["--lockfile"])
+        .arg(&lock_path)
+        .arg("--json")
+        .output()
+        .expect("galaxy resolve");
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let manifest: Value = serde_json::from_slice(&res.stdout).expect("manifest json");
+    assert_eq!(manifest["passed"], true);
+    assert_eq!(
+        manifest["resolved_collections"]["local.ops"]["version"],
+        "1.3.2"
+    );
+    assert_eq!(
+        manifest["resolved_collections"]["core.util"]["version"],
+        "1.2.4"
+    );
+    assert!(lock_path.is_file());
+
+    // 2. Conflicting constraints return exit code 2
+    let bad_req = tmp.path().join("bad_requirements.yml");
+    fs::write(
+        &bad_req,
+        "collections:\n  - name: core.util\n    version: \">=2.0.0\"\n  - name: local.ops\n    version: \"==1.3.2\"\n",
+    )
+    .expect("bad_req");
+    let fail = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["galaxy", "resolve", "-r"])
+        .arg(&bad_req)
+        .args(["-c"])
+        .arg(tmp.path().join("collections"))
+        .args(["--catalog"])
+        .arg(&cat_path)
+        .arg("--json")
+        .output()
+        .expect("galaxy resolve fail");
+    assert_eq!(fail.status.code(), Some(2));
+    let fail_json: Value = serde_json::from_slice(&fail.stdout).expect("fail json");
+    assert_eq!(fail_json["passed"], false);
+    assert!(!fail_json["conflicts"]
+        .as_array()
+        .expect("conflicts")
+        .is_empty());
+
+    // 3. `ansible-rs lint --format sarif` on dirty playbook
+    let dirty_pb = tmp.path().join("dirty.yml");
+    fs::write(
+        &dirty_pb,
+        "---\n- name: Dirty\n  hosts: all\n  vars:\n    db_password: \"plain-demo\"\n  tasks:\n    - copy:\n        content: \"x\\n\"\n        dest: /etc/x.conf\n    - name: Unchecked cmd\n      command: /bin/true\n      ignore_errors: true\n",
+    )
+    .expect("dirty pb");
+    let sarif_out = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["lint", "--format", "sarif"])
+        .arg(&dirty_pb)
+        .output()
+        .expect("lint sarif");
+    assert_eq!(sarif_out.status.code(), Some(2));
+    let sarif: Value = serde_json::from_slice(&sarif_out.stdout).expect("sarif json");
+    assert_eq!(sarif["version"], "2.1.0");
+    let res_arr = sarif["runs"][0]["results"].as_array().expect("results");
+    assert!(res_arr.len() >= 5, "results={res_arr:?}");
+
+    // 4. `ansible-rs lint --format sarif --strict` fails on `no-changed-when` note alone
+    let note_pb = tmp.path().join("note_only.yml");
+    fs::write(
+        &note_pb,
+        "---\n- name: Note only\n  hosts: all\n  gather_facts: false\n  tasks:\n    - name: Command without creates\n      ansible.builtin.command: /bin/true\n",
+    )
+    .expect("note pb");
+    let non_strict = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["lint", "--format", "sarif"])
+        .arg(&note_pb)
+        .output()
+        .expect("lint non-strict");
+    assert_eq!(non_strict.status.code(), Some(0));
+    let strict = Command::new(env!("CARGO_BIN_EXE_ansible-rs"))
+        .args(["lint", "--format", "sarif", "--strict"])
+        .arg(&note_pb)
+        .output()
+        .expect("lint strict");
+    assert_eq!(strict.status.code(), Some(2));
+}

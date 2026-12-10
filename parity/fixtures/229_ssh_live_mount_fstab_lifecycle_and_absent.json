@@ -1,0 +1,8 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "playbook": "- name: Live Docker OpenSSH ansible.posix.mount fstab file-mode parity\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Ensure remote root dir\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}\"\n        state: directory\n        mode: '0755'\n    - name: Seed initial remote fstab\n      ansible.builtin.copy:\n        content: \"# remote fstab\\n/dev/sda1 / ext4 defaults 0 1\\n/dev/sde1 /mnt/retire ext4 defaults 0 0\\n\"\n        dest: \"{{ ssh_root }}/fstab\"\n        mode: '0644'\n        force: false\n    - name: Add UUID data mount over SSH\n      ansible.posix.mount:\n        fstab: \"{{ ssh_root }}/fstab\"\n        path: /mnt/data\n        src: UUID=9999-8888\n        fstype: ext4\n        opts: defaults,noatime\n        dump: '0'\n        passno: '2'\n        state: present\n    - name: Add noauto NFS mount with boot=false over SSH\n      ansible.posix.mount:\n        fstab: \"{{ ssh_root }}/fstab\"\n        path: /mnt/share\n        src: 10.0.0.5:/srv/share\n        fstype: nfs\n        opts: rw,hard\n        boot: false\n        state: present\n    - name: Remove retired mount entry over SSH\n      ansible.posix.mount:\n        fstab: \"{{ ssh_root }}/fstab\"\n        path: /mnt/retire\n        state: absent_from_fstab\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/fstab"
+  ]
+}

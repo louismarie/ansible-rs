@@ -1,0 +1,44 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "galaxy_resolve_checks": [
+    {
+      "requirements_yaml": "collections:\n  - name: core.net\n    version: '>=2.0.0'\n  - name: core.net\n    version: '<1.5.0'\n",
+      "catalog_yaml": "collections:\n  core.net:\n    - version: '2.0.0'\n    - version: '1.0.0'\n",
+      "expect_passed": false,
+      "expect_conflict": true,
+      "expected_conflict_packages": [
+        "core.net"
+      ],
+      "expect_cycle": false
+    },
+    {
+      "requirements_yaml": "collections:\n  - name: svc.a\n    version: '==1.0.0'\n  - name: svc.b\n    version: '==1.0.0'\n",
+      "catalog_yaml": "collections:\n  svc.a:\n    - version: '1.0.0'\n      dependencies:\n        shared.lib: '~=1.2.0'\n  svc.b:\n    - version: '1.0.0'\n      dependencies:\n        shared.lib: '>=1.5.0'\n  shared.lib:\n    - version: '1.5.0'\n    - version: '1.2.4'\n",
+      "expect_passed": false,
+      "expect_conflict": true,
+      "expected_conflict_packages": [
+        "shared.lib"
+      ],
+      "expect_cycle": false
+    },
+    {
+      "requirements_yaml": "collections:\n  - name: cyc.alpha\n",
+      "catalog_yaml": "collections:\n  cyc.alpha:\n    - version: '1.0.0'\n      dependencies:\n        cyc.beta: '>=1.0.0'\n  cyc.beta:\n    - version: '1.0.0'\n      dependencies:\n        cyc.alpha: '>=1.0.0'\n",
+      "expect_passed": false,
+      "expect_conflict": false,
+      "expect_cycle": true
+    },
+    {
+      "requirements_yaml": "roles:\n  - name: r_one\n",
+      "role_files": {
+        "roles/r_one/meta/main.yml": "dependencies:\n  - role: r_two\n",
+        "roles/r_one/tasks/main.yml": "- debug: { msg: 1 }\n",
+        "roles/r_two/meta/main.yml": "dependencies:\n  - role: r_one\n",
+        "roles/r_two/tasks/main.yml": "- debug: { msg: 2 }\n"
+      },
+      "expect_passed": false,
+      "expect_conflict": false,
+      "expect_cycle": true
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/wg0.conf": "[Interface]\nAddress = 10.4.0.1/24\n[Peer]\nAllowedIps = 10.4.0.10/32\nPublicKey = PEER1_OLD\n[Peer]\nAllowedIps = 10.4.0.20/32\nPublicKey = PEER2_OLD\n"
+  },
+  "playbook": "- name: Update specific duplicate [Peer] section via section_has_values\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Rotate PublicKey only on second Peer with backup\n      community.general.ini_file:\n        path: /etc/wg0.conf\n        section: Peer\n        section_has_values:\n          - option: AllowedIps\n            value: 10.4.0.20/32\n        option: PublicKey\n        value: PEER2_NEW\n        backup: true\n      register: wg_res\n    - name: Remove ephemeral backup file for clean tree diff\n      ansible.builtin.file:\n        path: \"{{ wg_res.backup_file }}\"\n        state: absent\n      when: wg_res.backup_file is defined\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/wg0.conf": {
+      "exists": true,
+      "content": "[Interface]\nAddress = 10.4.0.1/24\n[Peer]\nAllowedIps = 10.4.0.10/32\nPublicKey = PEER1_OLD\n[Peer]\nAllowedIps = 10.4.0.20/32\nPublicKey = PEER2_NEW\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

@@ -1603,7 +1603,7 @@ fn modules_replace_blockinfile_ini_file_tempfile_fail_and_uri() {
     );
     assert_eq!(
         fs::read_to_string(tmp.path().join("app.ini")).expect("read"),
-        "[server]\nport = 8080\n"
+        "\n[server]\nport = 8080\n"
     );
 }
 
@@ -4461,4 +4461,448 @@ fn pass9_nested_block_rescue_always_and_meta_clear_facts_end_host() {
         fs::read_to_string(tmp.path().join("out/outer_always_h2.txt")).expect("outer"),
         "outer-always-h2\n"
     );
+}
+
+// =========================================================================
+// Pass 10: mount, ini_file, replace validate, galaxy SemVer resolver, SARIF 2.1.0 lint
+// =========================================================================
+
+#[test]
+fn pass10_mount_fstab_crud_escaping_boot_swap_and_check_diff() {
+    let tmp = TempDir::new().expect("tmp");
+    fs::create_dir_all(tmp.path().join("etc")).expect("mkdir");
+    fs::write(
+        tmp.path().join("etc/fstab"),
+        "# Base mounts\n/dev/sda1 / ext4 defaults 0 1\n/swap1 none swap sw 0 0\n/swap2 none swap sw 0 0\n/dev/sdb1 /mnt/legacy ext4 defaults\n",
+    )
+    .expect("seed fstab");
+
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Mount fstab file-mode lifecycle
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Add ext4 data mount
+      ansible.posix.mount:
+        fstab: /etc/fstab
+        path: /mnt/data
+        src: UUID=abcd-1234
+        fstype: ext4
+        opts: defaults,noatime
+        dump: "0"
+        passno: "2"
+        state: present
+    - name: Add mount with spaces, ampersand, and boot=false
+      ansible.posix.mount:
+        fstab: /etc/fstab
+        path: "/mnt/team share"
+        src: "//files/r&d"
+        fstype: cifs
+        opts: rw,vers=3.0
+        boot: false
+        opts_no_log: true
+        state: present
+      register: cifs_res
+    - name: Canonicalize 4-field fstab entry
+      ansible.posix.mount:
+        fstab: /etc/fstab
+        path: /mnt/legacy
+        src: /dev/sdb1
+        fstype: ext4
+        opts: defaults
+        dump: "0"
+        passno: "0"
+        state: present
+    - name: Remove only /swap1 leaving /swap2 intact
+      ansible.posix.mount:
+        fstab: /etc/fstab
+        path: none
+        src: /swap1
+        fstype: swap
+        state: absent_from_fstab
+"#,
+    )
+    .expect("pb");
+
+    let check_opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        check_mode: true,
+        diff_mode: true,
+        ..Default::default()
+    };
+    let check_rep = run_playbook(&inv, &pb, &check_opts).expect("check");
+    assert!(check_rep.succeeded());
+    assert_eq!(check_rep.total_changed(), 4);
+    assert!(check_rep.tasks.iter().all(|t| t.diff.is_some()));
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        diff_mode: true,
+        ..Default::default()
+    };
+    let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+    assert!(r1.succeeded(), "r1={r1:?}");
+    assert_eq!(r1.total_changed(), 4);
+    // `opts_no_log: true` suppresses `opts` from returned module data.
+    assert!(!r1.tasks[1].data.contains_key("opts"));
+
+    let fstab_text = fs::read_to_string(tmp.path().join("etc/fstab")).expect("read fstab");
+    assert_eq!(
+        fstab_text,
+        "# Base mounts\n\
+/dev/sda1 / ext4 defaults 0 1\n\
+/swap2 none swap sw 0 0\n\
+/dev/sdb1 /mnt/legacy ext4 defaults 0 0\n\
+UUID=abcd-1234 /mnt/data ext4 defaults,noatime 0 2\n\
+//files/r\\046d /mnt/team\\040share cifs rw,vers=3.0,noauto 0 0\n"
+    );
+
+    // Run 2 must be strictly idempotent (0 changed).
+    let r2 = run_playbook(&inv, &pb, &opts).expect("r2");
+    assert!(r2.succeeded());
+    assert_eq!(r2.total_changed(), 0);
+}
+
+#[test]
+fn pass10_ini_file_exclusive_modify_inactive_ignore_spaces_and_section_has_values() {
+    let tmp = TempDir::new().expect("tmp");
+    fs::create_dir_all(tmp.path().join("etc")).expect("mkdir");
+    fs::write(
+        tmp.path().join("etc/wg.conf"),
+        "[main]\n# workers = 2\nkeep=spaced\n\n[Peer]\nAllowedIps = 10.0.0.1/32\nPublicKey = OLD_A\n\n[Peer]\nAllowedIps = 10.0.0.2/32\nPublicKey = OLD_B\n",
+    )
+    .expect("seed ini");
+
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Advanced community.general.ini_file options
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Uncomment inactive workers option
+      community.general.ini_file:
+        path: /etc/wg.conf
+        section: main
+        option: workers
+        value: "8"
+    - name: Ignore spaces on already-matching key
+      community.general.ini_file:
+        path: /etc/wg.conf
+        section: main
+        option: keep
+        value: spaced
+        ignore_spaces: true
+    - name: Add multiple values with exclusive=false
+      community.general.ini_file:
+        path: /etc/wg.conf
+        section: main
+        option: allow
+        values: ["10.0.0.1", "10.0.0.2"]
+        exclusive: false
+    - name: Update second Peer using section_has_values
+      community.general.ini_file:
+        path: /etc/wg.conf
+        section: Peer
+        section_has_values:
+          - option: AllowedIps
+            value: 10.0.0.2/32
+        option: PublicKey
+        value: NEW_B
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        diff_mode: true,
+        ..Default::default()
+    };
+    let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+    assert!(r1.succeeded(), "r1={r1:?}");
+    // Task 2 (ignore_spaces) should NOT mark changed!
+    assert_eq!(r1.recap["localhost"].changed, 3);
+    let content = fs::read_to_string(tmp.path().join("etc/wg.conf")).expect("read");
+    assert!(content.contains("workers = 8\n"));
+    assert!(content.contains("keep=spaced\n"));
+    assert!(content.contains("allow = 10.0.0.1\nallow = 10.0.0.2\n"));
+    assert!(content.contains("PublicKey = OLD_A\n"));
+    assert!(content.contains("PublicKey = NEW_B\n"));
+
+    let r2 = run_playbook(&inv, &pb, &opts).expect("r2");
+    assert!(r2.succeeded());
+    assert_eq!(r2.total_changed(), 0);
+}
+
+#[test]
+fn pass10_replace_validate_named_backrefs_and_greedy_before_anchor() {
+    let tmp = TempDir::new().expect("tmp");
+    fs::create_dir_all(tmp.path().join("etc")).expect("mkdir");
+    fs::write(
+        tmp.path().join("etc/app.sh"),
+        "PORT=80\n# MARK\nPORT=81\n# MARK\nPORT=82\n",
+    )
+    .expect("seed sh");
+
+    let inv = parse_ini_inventory_full("[local]\nlocalhost\n").expect("inv");
+    let pb = parse_playbook(
+        r#"
+- name: Replace validate and backrefs
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Valid shell edit with before-only greedy anchor and named backref
+      ansible.builtin.replace:
+        path: /etc/app.sh
+        before: '# MARK'
+        regexp: '^(?P<k>PORT)=([0-9]+)$'
+        replace: '\g<k>=\g<2>00 # $usd'
+        validate: 'sh -n %s'
+    - name: Invalid shell edit rejected by validate without touching file
+      block:
+        - name: Attempt broken shell syntax
+          ansible.builtin.replace:
+            path: /etc/app.sh
+            regexp: '^PORT=82$'
+            replace: 'if [ broken'
+            validate: 'sh -n %s'
+      rescue:
+        - name: Record validate failure
+          ansible.builtin.set_fact:
+            validate_rejected: true
+"#,
+    )
+    .expect("pb");
+
+    let opts = RunOptions {
+        target_root: Some(tmp.path().to_path_buf()),
+        base_dir: Some(tmp.path().to_path_buf()),
+        allow_commands: true,
+        ..Default::default()
+    };
+    let r1 = run_playbook(&inv, &pb, &opts).expect("r1");
+    assert!(r1.succeeded(), "r1={r1:?}");
+    assert_eq!(r1.recap["localhost"].rescued, 1);
+    assert_eq!(r1.host_facts["localhost"]["validate_rejected"], json!(true));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("etc/app.sh")).expect("read"),
+        "PORT=8000 # $usd\n# MARK\nPORT=8100 # $usd\n# MARK\nPORT=82\n"
+    );
+}
+
+#[test]
+fn pass10_galaxy_semver_backtracking_conflicts_cycles_and_lockfile() {
+    use ansible_rs_core::{
+        parse_galaxy_catalog_yaml, parse_requirements_yaml, resolve_galaxy_dependencies, SemVer,
+        VersionReq,
+    };
+
+    // SemVer operators: >=, <=, >, <, ==, !=, ~=
+    let req = VersionReq::parse(">=1.2.0,<2.0.0,!=1.5.0").expect("req");
+    assert!(req.matches(&SemVer::parse("1.2.0").expect("v")));
+    assert!(req.matches(&SemVer::parse("1.9.9").expect("v")));
+    assert!(!req.matches(&SemVer::parse("1.5.0").expect("v")));
+    assert!(!req.matches(&SemVer::parse("2.0.0").expect("v")));
+
+    let compat = VersionReq::parse("~=1.4.2").expect("compat");
+    assert!(compat.matches(&SemVer::parse("1.4.2").expect("v")));
+    assert!(compat.matches(&SemVer::parse("1.4.9").expect("v")));
+    assert!(!compat.matches(&SemVer::parse("1.4.1").expect("v")));
+    assert!(!compat.matches(&SemVer::parse("1.5.0").expect("v")));
+
+    // Diamond dependency requiring backtracking from app.web 2.0.0 -> 1.5.0!
+    let catalog = parse_galaxy_catalog_yaml(
+        r#"
+collections:
+  app.web:
+    - version: "2.0.0"
+      dependencies:
+        core.net: ">=2.0.0"
+    - version: "1.5.0"
+      dependencies:
+        core.net: ">=1.0.0,<2.0.0"
+  app.db:
+    - version: "1.2.0"
+      dependencies:
+        core.net: "~=1.4.0"
+  core.net:
+    - version: "2.1.0"
+    - version: "1.4.3"
+    - version: "1.4.0"
+    - version: "1.2.0"
+"#,
+    )
+    .expect("catalog");
+    let reqs = parse_requirements_yaml(
+        r#"
+collections:
+  - name: app.web
+    version: ">=1.0.0"
+  - name: app.db
+    version: ">=1.0.0"
+"#,
+    )
+    .expect("reqs");
+
+    let lock = resolve_galaxy_dependencies(&reqs, &[], &[], Some(&catalog)).expect("resolve");
+    assert!(lock.passed, "lock={lock:?}");
+    assert_eq!(lock.resolved_collections["app.web"].version, "1.5.0");
+    assert_eq!(lock.resolved_collections["app.db"].version, "1.2.0");
+    assert_eq!(lock.resolved_collections["core.net"].version, "1.4.3");
+    let net_pos = lock
+        .install_order
+        .iter()
+        .position(|x| x == "collection:core.net")
+        .expect("core.net in install_order");
+    let web_pos = lock
+        .install_order
+        .iter()
+        .position(|x| x == "collection:app.web")
+        .expect("app.web in install_order");
+    assert!(net_pos < web_pos);
+
+    // Unsatisfiable range conflict
+    let bad_reqs = parse_requirements_yaml(
+        r#"
+collections:
+  - name: core.net
+    version: ">=2.0.0"
+  - name: core.net
+    version: "<1.5.0"
+"#,
+    )
+    .expect("bad_reqs");
+    let conflict_lock =
+        resolve_galaxy_dependencies(&bad_reqs, &[], &[], Some(&catalog)).expect("resolve conflict");
+    assert!(!conflict_lock.passed);
+    assert!(!conflict_lock.conflicts.is_empty());
+
+    // Transitive cycle detection
+    let cyc_catalog = parse_galaxy_catalog_yaml(
+        r#"
+collections:
+  acme.alpha:
+    - version: "1.0.0"
+      dependencies:
+        acme.beta: ">=1.0.0"
+  acme.beta:
+    - version: "1.0.0"
+      dependencies:
+        acme.alpha: ">=1.0.0"
+"#,
+    )
+    .expect("cyc_catalog");
+    let cyc_reqs = parse_requirements_yaml("collections:\n  - name: acme.alpha\n").expect("r");
+    let cyc_lock =
+        resolve_galaxy_dependencies(&cyc_reqs, &[], &[], Some(&cyc_catalog)).expect("cyc");
+    assert!(!cyc_lock.passed);
+    assert!(!cyc_lock.cycles.is_empty());
+}
+
+#[test]
+fn pass10_lint_sarif_210_rules_and_schema() {
+    use ansible_rs_core::{lint_playbook_str, render_lint_sarif};
+
+    let dirty = r#"---
+- name: SARIF test playbook
+  hosts: all
+  vars:
+    db_credential: "plain-sample-value"
+  tasks:
+    - ansible.builtin.copy:
+        content: "hi\n"
+        dest: /etc/hi.conf
+    - name: Unpinned octal mode
+      ansible.builtin.file:
+        path: /etc/app
+        state: directory
+        mode: '0777'
+    - name: Risky command without creates or changed_when
+      ansible.builtin.command: /usr/bin/true
+      ignore_errors: true
+"#;
+    let rep = lint_playbook_str(dirty, "site.yml");
+    assert!(!rep.passed);
+    assert!(!rep.passed_strict());
+
+    let sarif = render_lint_sarif(&rep);
+    assert_eq!(sarif["version"], "2.1.0");
+    assert!(sarif["$schema"]
+        .as_str()
+        .expect("schema")
+        .contains("sarif-2.1.0"));
+    let rules = sarif["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .expect("rules");
+    let results = sarif["runs"][0]["results"].as_array().expect("results");
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for res in results {
+        let rid = res["ruleId"].as_str().expect("ruleId");
+        let ridx = res["ruleIndex"].as_u64().expect("ruleIndex") as usize;
+        assert_eq!(rules[ridx]["id"].as_str(), Some(rid));
+        assert!(
+            res["locations"][0]["physicalLocation"]["region"]["startLine"]
+                .as_u64()
+                .expect("startLine")
+                >= 1
+        );
+        seen_ids.insert(rid.to_string());
+    }
+    assert!(seen_ids.contains("unnamed-task"), "seen={seen_ids:?}");
+    assert!(
+        seen_ids.contains("risky-file-permissions"),
+        "seen={seen_ids:?}"
+    );
+    assert!(seen_ids.contains("no-changed-when"), "seen={seen_ids:?}");
+    assert!(seen_ids.contains("ignore-errors"), "seen={seen_ids:?}");
+    assert!(seen_ids.contains("hardcoded-secret"), "seen={seen_ids:?}");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn fuzz_semver_and_version_req_never_panics(raw in ".{0,96}") {
+        let _ = ansible_rs_core::SemVer::parse(&raw);
+        let _ = ansible_rs_core::VersionReq::parse(&raw);
+    }
+
+    #[test]
+    fn prop_semver_total_order_and_compatible_range(
+        maj in 0u64..10,
+        min in 0u64..10,
+        pat in 0u64..10,
+        bump in 0u64..5,
+    ) {
+        let base = ansible_rs_core::SemVer::parse(&format!("{maj}.{min}.{pat}")).expect("base");
+        let patched = ansible_rs_core::SemVer::parse(&format!("{maj}.{min}.{}", pat + bump)).expect("patched");
+        let next_minor = ansible_rs_core::SemVer::parse(&format!("{maj}.{}.0", min + 1)).expect("next_minor");
+        let req = ansible_rs_core::VersionReq::parse(&format!("~={maj}.{min}.{pat}")).expect("req");
+        prop_assert!(req.matches(&base));
+        prop_assert!(req.matches(&patched));
+        prop_assert!(!req.matches(&next_minor));
+        prop_assert!(base <= patched);
+        prop_assert!(patched < next_minor);
+    }
+
+    #[test]
+    fn fuzz_lint_sarif_210_always_valid_schema(input in ".{0,192}") {
+        let rep = ansible_rs_core::lint_playbook_str(&input, "fuzz.yml");
+        let sarif = ansible_rs_core::render_lint_sarif(&rep);
+        prop_assert_eq!(sarif["version"].as_str(), Some("2.1.0"));
+        let rules = sarif["runs"][0]["tool"]["driver"]["rules"].as_array().expect("rules");
+        let results = sarif["runs"][0]["results"].as_array().expect("results");
+        for r in results {
+            let rid = r["ruleId"].as_str().expect("rid");
+            let ridx = r["ruleIndex"].as_u64().expect("ridx") as usize;
+            prop_assert_eq!(rules[ridx]["id"].as_str(), Some(rid));
+            let line = r["locations"][0]["physicalLocation"]["region"]["startLine"].as_u64().expect("line");
+            prop_assert!(line >= 1);
+        }
+    }
 }

@@ -1,0 +1,20 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "etc/sysctl.d"
+  ],
+  "playbook": "- name: Manage sysctl drop-in via ansible.builtin.sysctl FQCN (reload=false)\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Dry-run check mode predicts change without writing file\n      ansible.builtin.sysctl:\n        name: net.core.somaxconn\n        value: '4096'\n        sysctl_file: /etc/sysctl.d/10-net.conf\n        reload: false\n        state: present\n      check_mode: true\n      register: dry_sys\n    - name: Create net.core.somaxconn entry\n      ansible.builtin.sysctl:\n        name: net.core.somaxconn\n        value: '4096'\n        sysctl_file: /etc/sysctl.d/10-net.conf\n        reload: false\n        state: present\n    - name: Add temporary entry then remove it\n      ansible.builtin.sysctl:\n        name: net.ipv4.tcp_fin_timeout\n        value: '30'\n        sysctl_file: /etc/sysctl.d/10-net.conf\n        reload: false\n        state: present\n    - name: Update somaxconn to 8192\n      ansible.builtin.sysctl:\n        name: net.core.somaxconn\n        value: '8192'\n        sysctl_file: /etc/sysctl.d/10-net.conf\n        reload: false\n        state: present\n    - name: Remove tcp_fin_timeout entry\n      ansible.builtin.sysctl:\n        name: net.ipv4.tcp_fin_timeout\n        sysctl_file: /etc/sysctl.d/10-net.conf\n        reload: false\n        state: absent\n    - name: Assert check_mode detected initial change\n      ansible.builtin.assert:\n        that:\n          - dry_sys.changed\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 6,
+      "changed": 5,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/sysctl.d/10-net.conf": {
+      "exists": true,
+      "content": "net.core.somaxconn=8192\n"
+    }
+  }
+}

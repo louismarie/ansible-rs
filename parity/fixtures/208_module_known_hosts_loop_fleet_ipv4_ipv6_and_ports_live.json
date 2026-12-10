@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/ssh/fleet_known_hosts": "retired.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC4x8Q7gH0R3sL2aN9oK6yW5dM1uZ3iS7fX0vC2bD4eG\n"
+  },
+  "playbook": "- name: Manage fleet known_hosts entries in a loop\n  hosts: localhost\n  gather_facts: false\n  vars:\n    fleet_keys:\n      - { name: '10.10.0.1', key: '10.10.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' }\n      - { name: '[::1]:2222', key: '[::1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF' }\n      - { name: '[edge.internal]:2200', key: '[edge.internal]:2200 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC4x8Q7gH0R3sL2aN9oK6yW5dM1uZ3iS7fX0vC2bD4eG' }\n  tasks:\n    - name: Pin fleet host keys\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/fleet_known_hosts\n        name: \"{{ item.name }}\"\n        key: \"{{ item.key }}\"\n        state: present\n      loop: \"{{ fleet_keys }}\"\n    - name: Remove retired host by key\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/fleet_known_hosts\n        name: retired.internal\n        key: \"retired.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC4x8Q7gH0R3sL2aN9oK6yW5dM1uZ3iS7fX0vC2bD4eG\"\n        state: absent\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/ssh/fleet_known_hosts": {
+      "exists": true,
+      "content": "10.10.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n[::1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\n[edge.internal]:2200 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC4x8Q7gH0R3sL2aN9oK6yW5dM1uZ3iS7fX0vC2bD4eG\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

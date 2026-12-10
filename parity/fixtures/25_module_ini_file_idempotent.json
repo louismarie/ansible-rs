@@ -13,10 +13,9 @@
   "expected_files": {
     "etc/app.ini": {
       "exists": true,
-      "content": "[server]\nhost = 0.0.0.0\nport = 9090\n\n[cache]\nttl=300\n"
+      "content": "[server]\nhost = 0.0.0.0\nport = 9090\n[cache]\nttl=300\n"
     }
   },
   "verify_check_diff": true,
-  "verify_idempotent": true,
-  "skip_live_oracle_playbook": true
+  "verify_idempotent": true
 }

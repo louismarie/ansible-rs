@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/sysctl.d/30-comments.conf": "# Primary comment\n; Semicolon comment\n\nfs.file-max = 100000\nvm.dirty_ratio = 20\nfs.file-max = 200000\nkernel.sysrq = 1\n"
+  },
+  "playbook": "- name: Preserve comments and deduplicate sysctl keys\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Update fs.file-max deduplicating earlier entries\n      ansible.builtin.sysctl:\n        name: fs.file-max\n        value: '524288'\n        sysctl_file: /etc/sysctl.d/30-comments.conf\n        reload: false\n    - name: Remove kernel.sysrq\n      ansible.builtin.sysctl:\n        name: kernel.sysrq\n        sysctl_file: /etc/sysctl.d/30-comments.conf\n        reload: false\n        state: absent\n    - name: Re-assert vm.dirty_ratio unchanged\n      ansible.builtin.sysctl:\n        name: vm.dirty_ratio\n        value: '20'\n        sysctl_file: /etc/sysctl.d/30-comments.conf\n        reload: false\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/sysctl.d/30-comments.conf": {
+      "exists": true,
+      "content": "# Primary comment\n; Semicolon comment\n\nfs.file-max=524288\nvm.dirty_ratio=20\n"
+    }
+  },
+  "verify_idempotent": true
+}

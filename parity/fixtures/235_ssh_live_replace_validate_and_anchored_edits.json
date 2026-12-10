@@ -1,0 +1,8 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "playbook": "- name: Live Docker OpenSSH replace with validate and anchors\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Ensure remote root dir\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}\"\n        state: directory\n        mode: '0755'\n    - name: Seed remote shell config\n      ansible.builtin.copy:\n        content: \"#!/bin/sh\\n# BEGIN\\nMODE=dev\\nPORT=80\\n# END\\nMODE=keep\\n\"\n        dest: \"{{ ssh_root }}/service.sh\"\n        mode: '0755'\n        force: false\n    - name: Scoped replace with validate='sh -n %s' over SSH\n      ansible.builtin.replace:\n        path: \"{{ ssh_root }}/service.sh\"\n        after: '# BEGIN'\n        before: '# END'\n        regexp: '^(?P<var>MODE)=dev$'\n        replace: '\\g<var>=prod'\n        validate: 'sh -n %s'\n    - name: Reject invalid shell syntax over SSH preserving file\n      ansible.builtin.replace:\n        path: \"{{ ssh_root }}/service.sh\"\n        regexp: '^PORT=80$'\n        replace: 'if [ broken'\n        validate: 'sh -n %s'\n      ignore_errors: true\n      register: bad_rep\n    - name: Assert remote replace validate rejected broken syntax\n      ansible.builtin.assert:\n        that:\n          - bad_rep is failed\n        quiet: true\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/service.sh"
+  ]
+}

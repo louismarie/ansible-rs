@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "sarif_lint_checks": [
+    {
+      "file_name": "hardened_site.yml",
+      "yaml": "---\n- name: Hardened production playbook\n  hosts: web\n  gather_facts: false\n  vars:\n    db_password: \"{{ vault_db_password }}\"\n    ssh_private_key_file: /etc/ssh/id_ed25519\n    api_secret: !vault |\n      $ANSIBLE_VAULT;1.2;AES256;prod\n      303030\n  tasks:\n    - name: Create app directory with pinned mode\n      ansible.builtin.file:\n        path: /opt/app\n        state: directory\n        mode: '0750'\n    - name: Deploy config with pinned mode\n      ansible.builtin.copy:\n        content: \"env=prod\\n\"\n        dest: /opt/app/app.conf\n        mode: '0640'\n    - name: Run idempotent command with creates guard\n      ansible.builtin.command:\n        cmd: /usr/local/bin/init-app\n        creates: /opt/app/.initialized\n    - name: Run read-only shell pipeline with changed_when=false\n      ansible.builtin.shell: \"ps aux | grep app\"\n      changed_when: false\n    - name: Handle expected errors cleanly with block/rescue\n      block:\n        - name: Probe optional endpoint\n          ansible.builtin.command: /bin/true\n          changed_when: false\n      rescue:\n        - name: Log probe fallback\n          ansible.builtin.debug:\n            msg: \"probe fallback\"\n",
+      "expect_passed": true,
+      "expect_strict_passed": true,
+      "expected_rules": [],
+      "forbidden_rules": [
+        "syntax-error",
+        "duplicate-key",
+        "hardcoded-secret",
+        "unnamed-task",
+        "risky-file-permissions",
+        "command-instead-of-shell",
+        "no-changed-when",
+        "ignore-errors",
+        "when-truthy"
+      ],
+      "expected_exit_code": 0,
+      "expected_strict_exit_code": 0
+    }
+  ]
+}

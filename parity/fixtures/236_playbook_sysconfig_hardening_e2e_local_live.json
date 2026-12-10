@@ -1,0 +1,48 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "allow_commands": true,
+    "diff_mode": true
+  },
+  "preseed_dirs": [
+    "etc/ssh",
+    "etc/sysctl.d"
+  ],
+  "preseed_files": {
+    "etc/fstab": "# base\n/dev/sda1 / ext4 defaults 0 1\n",
+    "etc/service.ini": "[server]\n# workers = 2\nport = 8000\n",
+    "etc/boot.sh": "#!/bin/sh\nENV=staging\n"
+  },
+  "playbook": "- name: Full local sysconfig hardening stack\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Pin deploy host in known_hosts\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/known_hosts\n        name: git.internal\n        key: \"git.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n        state: present\n    - name: Configure service.ini with community.general.ini_file\n      community.general.ini_file:\n        path: /etc/service.ini\n        section: server\n        option: workers\n        value: '8'\n    - name: Persist kernel tuning via ansible.builtin.sysctl\n      ansible.builtin.sysctl:\n        name: net.core.somaxconn\n        value: '4096'\n        sysctl_file: /etc/sysctl.d/99-hardening.conf\n        reload: false\n        state: present\n    - name: Configure /mnt/data via ansible.posix.mount fstab file-mode\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: /mnt/data\n        src: UUID=dead-beef\n        fstype: ext4\n        opts: defaults,noatime\n        dump: '0'\n        passno: '2'\n        state: present\n    - name: Update boot.sh with validate='sh -n %s'\n      ansible.builtin.replace:\n        path: /etc/boot.sh\n        regexp: '^ENV=staging$'\n        replace: 'ENV=production'\n        validate: 'sh -n %s'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 5,
+      "changed": 5,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/ssh/known_hosts": {
+      "exists": true,
+      "content": "git.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
+    },
+    "etc/service.ini": {
+      "exists": true,
+      "content": "[server]\nworkers = 8\nport = 8000\n"
+    },
+    "etc/sysctl.d/99-hardening.conf": {
+      "exists": true,
+      "content": "net.core.somaxconn=4096\n"
+    },
+    "etc/fstab": {
+      "exists": true,
+      "content": "# base\n/dev/sda1 / ext4 defaults 0 1\nUUID=dead-beef /mnt/data ext4 defaults,noatime 0 2\n"
+    },
+    "etc/boot.sh": {
+      "exists": true,
+      "content": "#!/bin/sh\nENV=production\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

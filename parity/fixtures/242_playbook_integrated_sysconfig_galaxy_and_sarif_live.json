@@ -1,0 +1,73 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "allow_commands": true,
+    "diff_mode": true
+  },
+  "preseed_dirs": [
+    "etc/ssh",
+    "etc/sysctl.d"
+  ],
+  "preseed_files": {
+    "etc/fstab": "# root\n/dev/sda1 / ext4 defaults 0 1\n",
+    "etc/app.ini": "[core]\nversion = 1\n",
+    "etc/run.sh": "#!/bin/sh\nWORKERS=2\n"
+  },
+  "playbook": "- name: Integrated Pass 10 live verification playbook\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Pin release host key\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/known_hosts\n        name: release.internal\n        key: \"release.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\"\n        state: present\n    - name: Bump INI version and add feature flag\n      community.general.ini_file:\n        path: /etc/app.ini\n        section: core\n        option: version\n        value: '2'\n        mode: '0644'\n    - name: Persist fs.inotify.max_user_watches via sysctl\n      ansible.builtin.sysctl:\n        name: fs.inotify.max_user_watches\n        value: '524288'\n        sysctl_file: /etc/sysctl.d/99-app.conf\n        reload: false\n        state: present\n    - name: Add tmpfs workspace entry to fstab\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: /mnt/work\n        src: tmpfs\n        fstype: tmpfs\n        opts: size=256M\n        boot: false\n        state: present\n    - name: Update WORKERS in run.sh with sh -n validator\n      ansible.builtin.replace:\n        path: /etc/run.sh\n        regexp: '^WORKERS=2$'\n        replace: 'WORKERS=8'\n        validate: 'sh -n %s'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 5,
+      "changed": 5,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/ssh/known_hosts": {
+      "exists": true,
+      "content": "release.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\n"
+    },
+    "etc/app.ini": {
+      "exists": true,
+      "mode": "0644",
+      "content": "[core]\nversion = 2\n"
+    },
+    "etc/sysctl.d/99-app.conf": {
+      "exists": true,
+      "content": "fs.inotify.max_user_watches=524288\n"
+    },
+    "etc/fstab": {
+      "exists": true,
+      "content": "# root\n/dev/sda1 / ext4 defaults 0 1\ntmpfs /mnt/work tmpfs size=256M,noauto 0 0\n"
+    },
+    "etc/run.sh": {
+      "exists": true,
+      "content": "#!/bin/sh\nWORKERS=8\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true,
+  "galaxy_resolve_checks": [
+    {
+      "requirements_yaml": "collections:\n  - name: ansible.posix\n    version: '~=2.2.0'\n  - name: community.general\n    version: '>=14.0.0,<15.0.0'\n",
+      "catalog_yaml": "collections:\n  ansible.posix:\n    - version: '2.2.2'\n    - version: '2.1.0'\n  community.general:\n    - version: '14.1.0'\n    - version: '15.0.0'\n",
+      "expect_passed": true,
+      "expected_collections": {
+        "ansible.posix": "2.2.2",
+        "community.general": "14.1.0"
+      },
+      "expect_conflict": false,
+      "expect_cycle": false
+    }
+  ],
+  "sarif_lint_checks": [
+    {
+      "file_name": "integrated.yml",
+      "yaml": "---\n- name: Clean integrated check\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Copy file safely\n      ansible.builtin.copy:\n        content: \"ok\\n\"\n        dest: /etc/ok.conf\n        mode: '0644'\n",
+      "expect_passed": true,
+      "expect_strict_passed": true,
+      "expected_rules": [],
+      "expected_exit_code": 0,
+      "expected_strict_exit_code": 0
+    }
+  ]
+}

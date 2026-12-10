@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/fstab": ""
+  },
+  "playbook": "- name: Test boot=false and noauto mount options\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Default opts with boot=false becomes defaults,noauto\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: /mnt/backup\n        src: LABEL=BACKUP\n        fstype: ext4\n        boot: false\n        state: present\n    - name: Custom opts with boot=false appends noauto\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: /mnt/nfs\n        src: 10.0.0.10:/exports/data\n        fstype: nfs\n        opts: rw,sync,hard\n        boot: false\n        state: present\n    - name: Explicit ro,noauto with default boot=true preserves ro,noauto\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: /mnt/dvd\n        src: /dev/sr0\n        fstype: iso9660\n        opts: ro,noauto\n        state: present\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/fstab": {
+      "exists": true,
+      "content": "LABEL=BACKUP /mnt/backup ext4 defaults,noauto 0 0\n10.0.0.10:/exports/data /mnt/nfs nfs rw,sync,hard,noauto 0 0\n/dev/sr0 /mnt/dvd iso9660 ro,noauto 0 0\n"
+    }
+  },
+  "verify_idempotent": true
+}

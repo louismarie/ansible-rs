@@ -29,13 +29,14 @@ Clone and work on https://github.com/louismarie/ansible-rs.
 
 ## Live Parity Score & Benchmarks (v0.3.0)
 
-- **Live Upstream Oracle Parity (`ansible-core 2.22.1` + `ansible.posix 2.2.2` + Docker OpenSSH):** **`204/204` cases (100.0%)** — **`5,439/5,439` individual behavioral assertions passing** (`195` cases diffed live against `ansible-playbook`, `ansible` ad-hoc, `ansible-inventory`, `ansible-vault`, and `ansible-config` with `ANSIBLE_PARITY_JOBS=4`, see [PARITY.md](./PARITY.md))
+- **Live Upstream Oracle Parity (`ansible-core 2.22.1` + `ansible.posix 2.2.2` + Docker OpenSSH):** **`242/242` cases (100.0%)** — **`6,195/6,195` individual behavioral assertions passing** (`231` cases diffed live against `ansible-playbook`, `ansible` ad-hoc, `ansible-inventory`, `ansible-vault`, and `ansible-config` with `ANSIBLE_PARITY_JOBS=4`, see [PARITY.md](./PARITY.md))
 - **End-to-End Speedup vs Python `ansible-core 2.22.1`:**
-  - **Overall live suite (`195` cases, `ANSIBLE_PARITY_JOBS=4`):** **89.01 s vs 3,474.13 s** (**`39.0x` speedup**)
-  - **1,000-host Jinja2 template fleet (`45_stress_1000_hosts_template_fleet`):** **2.87 s vs 498.86 s** (**`174.1x` speedup**; standalone release CLI = **1.17 s vs 289.24 s**, **`246.2x` speedup**)
-  - **500-host × 50-task fleet (`30_fleet_500_hosts_50_tasks_scale`):** **7.47 s vs 882.20 s** (**`118.2x` speedup**; standalone release CLI = **6.92 s vs 530.56 s**, **`76.7x` speedup**)
-  - **SSH ControlMaster multiplexing (`./scripts/bench.sh`, 20 sequential live Docker OpenSSH commands):** **ControlMaster ON = 658.07 ms vs OFF = 6.40 s** (**`9.73x` speedup**, `19/19` persistent socket reuses, clean RAII socket teardown)
+  - **Overall live suite (`231` cases, `ANSIBLE_PARITY_JOBS=4`):** **86.01 s vs 3,455.16 s** (**`40.2x` speedup**)
+  - **1,000-host Jinja2 template fleet (`45_stress_1000_hosts_template_fleet`):** standalone release CLI = **480.82 ms vs 134.64 s** (**`280.0x` speedup**)
+  - **500-host × 50-task fleet (`30_fleet_500_hosts_50_tasks_scale`):** standalone release CLI = **1.52 s vs 345.87 s** (**`227.2x` speedup**)
+  - **SSH ControlMaster multiplexing (`./scripts/bench.sh`, 20 sequential live Docker OpenSSH commands):** **ControlMaster ON = 401.49 ms vs OFF = 5.20 s** (**`12.96x` speedup**, `19/19` persistent socket reuses, clean RAII socket teardown)
   - **Live Docker OpenSSH containers (`44`, `52`, `66`, `78`, `79`, `99`, `100`, `108`, `127`–`129`, `143`, `154`, `164`, `171`, `180`, `187`, `188`, `204` — 19 containers):** **872.3 ms–6.40 s vs 9.72–52.85 s** (**`7.9x–21.6x` speedup**)
+  - **`known_hosts`, `ini_file`, `sysctl`, `mount`, `replace` + `galaxy` SemVer resolver + SARIF 2.1.0 `lint` (`205`–`242` — 38 new live local & Docker OpenSSH fixtures):** full key rotation/hashed hosts, `exclusive=false`/sectionless `ini_file`, `sysctl` drop-ins, `/etc/fstab` `mount` lifecycle, `replace` `validate`/backrefs/anchors, diamond SemVer lockfile resolution, and SARIF 2.1.0 schema compliance
   - **`cron` extended lifecycle (`165`–`170`, `172` — `cron_file`, `special_time`, `env`, `insertafter`/`insertbefore`, `disabled`, marker adoption, `backup`, validation, + `171` SSH):** **3.85–371.74 ms vs 6.10–11.67 s** (**`31.4x–1,583.2x` speedup**)
   - **Pure-Rust `unarchive` (`173`–`179` — `tar.gz`, `tar.bz2`, `tar.xz`, `zip`, `exclude`, `mode`, `creates`, `remote_src`, `--check`, + `180` SSH):** **4.29–20.18 ms vs 5.60–18.22 s** (**`492.6x–2,190.1x` speedup**)
   - **`ansible.posix.synchronize` recursive mirror (`181`–`186` — push/pull, `delete`, trailing slash, `rsync_opts`/`--exclude`, perms, `--check`/`--diff`, + `187`–`188` SSH):** **8.38–13.68 ms vs 4.59–7.91 s** (**`410.1x–665.8x` speedup**)
@@ -53,8 +54,8 @@ Clone and work on https://github.com/louismarie/ansible-rs.
   - **Role `meta/main.yml` DAG dependencies & `raw`/`assert`/`ping` (`90`, `91`, `95`–`97`, `101`, `102`, `105`, `106`, `109`):** **3.20 ms–7.65 s vs 1.48–39.67 s** (**`0.7x–2,281.1x` speedup**)
   - **`assemble` / `find` / `slurp` / `tempfile` / `fetch` / `meta` (`67`–`72`, `81`):** **4.56 ms–2.86 s vs 4.90–20.47 s** (**`7.2x–2,003.7x` speedup**)
   - **`ansible-inventory` (`--list`/`--graph`/`--host`) & dynamic scripts (`73`, `74`):** **3.87–35.37 ms vs 1.06–2.31 s** (**`65.2x–273.9x` speedup**)
-  - **Release corpus throughput (`./scripts/bench.sh`):** **10 full 204-fixture iterations (2,040 runs) in 292.20 s** (**29.22 s/iter**; 500-host × 50-task fleet CLI = **6.92 s vs 530.56 s (`76.7x`)**; 1,000-host template fleet CLI = **1.17 s vs 289.24 s (`246.2x`)**; ControlMaster 20-cmd SSH = **658.07 ms vs 6.40 s (`9.73x`)**)
-- **Unit, Property & CLI Stability Suite:** **103 tests** (91 core unit & `proptest` fuzz/idempotency/quoting/vault/archive/serial/patch/galaxy/lint/sysctl/sequence/junit/ControlMaster/config/version/urlsplit/git/cron/unarchive/synchronize/nested-block invariants + 12 CLI end-to-end tests), `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()` in `ansible_rs-core`
+  - **Release corpus throughput (`./scripts/bench.sh`):** **10 full 242-fixture iterations (2,420 runs) in 91.20 s** (**9.12 s/iter**; 500-host × 50-task fleet CLI = **1.52 s vs 345.87 s (`227.2x`)**; 1,000-host template fleet CLI = **480.82 ms vs 134.64 s (`280.0x`)**; ControlMaster 20-cmd SSH = **401.49 ms vs 5.20 s (`12.96x`)**)
+- **Unit, Property & CLI Stability Suite:** **112 tests** (99 core unit & `proptest` fuzz/idempotency/quoting/vault/archive/serial/patch/galaxy/lint/sysctl/sequence/junit/ControlMaster/config/version/urlsplit/git/cron/unarchive/synchronize/nested-block invariants + 12 CLI end-to-end tests), `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()` in `ansible_rs-core`
 
 ---
 

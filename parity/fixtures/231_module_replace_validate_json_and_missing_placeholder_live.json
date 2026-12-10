@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "allow_commands": true,
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/config.json": "{\n  \"mode\": \"dev\",\n  \"retries\": 1\n}\n"
+  },
+  "playbook": "- name: Validate JSON edits and reject validate without %s\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Update JSON mode with python3 -m json.tool validator\n      ansible.builtin.replace:\n        path: /etc/config.json\n        regexp: '\"mode\": \"dev\"'\n        replace: '\"mode\": \"prod\"'\n        validate: 'python3 -m json.tool %s'\n    - name: Reject validate command missing %s placeholder\n      block:\n        - name: Attempt replace with invalid validate string\n          ansible.builtin.replace:\n            path: /etc/config.json\n            regexp: '\"retries\": 1'\n            replace: '\"retries\": 5'\n            validate: 'true'\n      rescue:\n        - name: Record missing %s rescued\n          ansible.builtin.set_fact:\n            missing_pct_s: true\n    - name: Assert missing %s error caught\n      ansible.builtin.assert:\n        that:\n          - missing_pct_s\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 1,
+      "failed": 0,
+      "rescued": 1
+    }
+  },
+  "expected_files": {
+    "etc/config.json": {
+      "exists": true,
+      "content": "{\n  \"mode\": \"prod\",\n  \"retries\": 1\n}\n"
+    }
+  }
+}

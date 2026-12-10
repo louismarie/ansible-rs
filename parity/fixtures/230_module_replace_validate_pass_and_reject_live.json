@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "allow_commands": true,
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/env.sh": "#!/bin/sh\nAPP_ENV=staging\nAPP_PORT=8000\n"
+  },
+  "playbook": "- name: Replace with validate guard pass and reject\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Valid shell edit passes sh -n validation\n      ansible.builtin.replace:\n        path: /etc/env.sh\n        regexp: '^APP_ENV=staging$'\n        replace: 'APP_ENV=production'\n        validate: 'sh -n %s'\n    - name: Invalid shell edit is rejected by validate leaving file intact\n      block:\n        - name: Attempt syntax-breaking replace\n          ansible.builtin.replace:\n            path: /etc/env.sh\n            regexp: '^APP_PORT=8000$'\n            replace: 'if [ broken_syntax'\n            validate: 'sh -n %s'\n      rescue:\n        - name: Record validation rejection\n          ansible.builtin.set_fact:\n            bad_replace_caught: true\n    - name: Assert invalid replace was rescued\n      ansible.builtin.assert:\n        that:\n          - bad_replace_caught\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 1,
+      "failed": 0,
+      "rescued": 1
+    }
+  },
+  "expected_files": {
+    "etc/env.sh": {
+      "exists": true,
+      "content": "#!/bin/sh\nAPP_ENV=production\nAPP_PORT=8000\n"
+    }
+  }
+}

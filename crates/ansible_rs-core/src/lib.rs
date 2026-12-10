@@ -31,9 +31,14 @@ pub use facts::{
     inject_facts, parse_local_fact_content, DEFAULT_FACT_PATH,
 };
 pub use galaxy::{
-    check_galaxy_requirements, detect_role_cycles, discover_installed_roles,
-    parse_requirements_file, parse_requirements_yaml, CollectionRequirement, GalaxyCheckReport,
-    GalaxyRequirements, InstalledRoleInfo, RoleRequirement,
+    check_galaxy_requirements, check_version_reqs_satisfiable, detect_role_cycles,
+    discover_installed_collections, discover_installed_roles, parse_galaxy_catalog_file,
+    parse_galaxy_catalog_yaml, parse_galaxy_manifest_file, parse_galaxy_manifest_yaml,
+    parse_requirements_file, parse_requirements_yaml, resolve_galaxy_dependencies,
+    CatalogPackageVersion, CollectionManifest, CollectionRequirement, ConstraintOrigin,
+    GalaxyCatalog, GalaxyCheckReport, GalaxyConflict, GalaxyLockManifest, GalaxyRequirements,
+    InstalledRoleInfo, LockedCollection, LockedRole, RoleRequirement, SemVer, VersionComparator,
+    VersionReq,
 };
 pub use inventory::{
     expand_host_range, parse_dynamic_inventory_json, parse_ini_inventory, parse_ini_inventory_full,
@@ -43,7 +48,10 @@ pub use inventory::{
     Inventory, ResolvedInventory,
 };
 pub use junit::{escape_xml, render_junit_xml, write_junit_xml};
-pub use lint::{lint_playbook_file, lint_playbook_str, LintFinding, LintReport, LintSeverity};
+pub use lint::{
+    lint_playbook_file, lint_playbook_str, render_lint_sarif, render_lint_sarif_pretty,
+    LintFinding, LintReport, LintSeverity,
+};
 pub use modules::{compute_unified_diff, sha256_hex, validate_archive_entry_path, ModuleOutput};
 pub use plan::{plan_playbook, ExecutionPlan, PlannedPlay, PlannedRole, PlannedTask};
 pub use playbook::{

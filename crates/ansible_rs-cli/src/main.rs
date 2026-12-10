@@ -2,10 +2,12 @@
 
 use ansible_rs_core::{
     check_galaxy_requirements, discover_installed_roles, is_vault_encrypted, lint_playbook_file,
-    parse_extra_var, parse_ini_inventory_full, parse_inventory_file_with_keyring,
-    parse_playbook_file_with_keyring, parse_requirements_file, plan_playbook, run_adhoc,
-    run_playbook, write_junit_xml, AdhocReport, AnsibleConfig, ExecutionPlan, GalaxyCheckReport,
-    LintReport, LintSeverity, PlaybookReport, RunOptions, TaskRecord, TaskStatus, VaultKeyring,
+    parse_extra_var, parse_galaxy_catalog_file, parse_ini_inventory_full,
+    parse_inventory_file_with_keyring, parse_playbook_file_with_keyring, parse_requirements_file,
+    plan_playbook, render_lint_sarif_pretty, resolve_galaxy_dependencies, run_adhoc, run_playbook,
+    write_junit_xml, AdhocReport, AnsibleConfig, ExecutionPlan, GalaxyCheckReport,
+    GalaxyLockManifest, LintReport, LintSeverity, PlaybookReport, RunOptions, TaskRecord,
+    TaskStatus, VaultKeyring,
 };
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value};
@@ -284,6 +286,27 @@ enum GalaxyAction {
         #[arg(long = "json")]
         json: bool,
     },
+    /// Resolve `requirements.yml` roles & collections with SemVer backtracking, conflict/cycle detection, and deterministic lock manifest output
+    Resolve {
+        /// Path to `requirements.yml`
+        #[arg(short = 'r', long = "requirements")]
+        requirements: PathBuf,
+        /// Roles directory path(s) to scan (defaults to `./roles`)
+        #[arg(short = 'p', long = "roles-path")]
+        roles_path: Vec<PathBuf>,
+        /// Collections directory path(s) containing `galaxy.yml` / `MANIFEST.json` (defaults to `./collections`)
+        #[arg(short = 'c', long = "collections-path")]
+        collections_path: Vec<PathBuf>,
+        /// Optional offline catalog YAML/JSON listing available collection/role versions and dependencies
+        #[arg(long = "catalog")]
+        catalog: Option<PathBuf>,
+        /// Optional path to write the deterministic JSON lock manifest
+        #[arg(long = "lockfile")]
+        lockfile: Option<PathBuf>,
+        /// Emit machine-readable JSON lock manifest to stdout
+        #[arg(long = "json")]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -322,13 +345,17 @@ struct LintArgs {
     /// Playbook YAML file path to lint
     playbook: PathBuf,
 
-    /// Output format (`json` or `text`; defaults to structured `json`)
+    /// Output format (`json`, `text`, or `sarif` for OASIS SARIF 2.1.0; defaults to structured `json`)
     #[arg(long = "format", default_value = "json")]
     format: String,
 
-    /// Only fail with non-zero exit code on `error`-severity findings (allow warnings)
+    /// Only fail with non-zero exit code on `error`-severity findings (allow warnings and notes)
     #[arg(long = "errors-only")]
     errors_only: bool,
+
+    /// Fail with non-zero exit code on `note`-severity findings too (e.g. `no-changed-when`)
+    #[arg(long = "strict")]
+    strict: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1091,6 +1118,76 @@ fn handle_galaxy(args: GalaxyArgs) -> Result<bool, Box<dyn std::error::Error>> {
             }
             Ok(report.passed)
         }
+        GalaxyAction::Resolve {
+            requirements,
+            roles_path,
+            collections_path,
+            catalog,
+            lockfile,
+            json,
+        } => {
+            let r_paths = if roles_path.is_empty() {
+                vec![PathBuf::from("roles")]
+            } else {
+                roles_path
+            };
+            let c_paths = if collections_path.is_empty() {
+                vec![PathBuf::from("collections")]
+            } else {
+                collections_path
+            };
+            let reqs = parse_requirements_file(&requirements)?;
+            let cat_opt = match catalog {
+                Some(ref p) => Some(parse_galaxy_catalog_file(p)?),
+                None => None,
+            };
+            let manifest: GalaxyLockManifest =
+                resolve_galaxy_dependencies(&reqs, &c_paths, &r_paths, cat_opt.as_ref())?;
+            let rendered_json = serde_json::to_string_pretty(&manifest)?;
+            if let Some(ref lock_path) = lockfile {
+                if let Some(parent) = lock_path.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.exists() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(lock_path, format!("{rendered_json}\n"))?;
+            }
+            if json {
+                println!("{rendered_json}");
+            } else {
+                println!(
+                    "Galaxy resolve: {} ({} collection(s), {} role(s), {} conflict(s), {} cycle(s))",
+                    if manifest.passed { "OK" } else { "FAILED" },
+                    manifest.resolved_collections.len(),
+                    manifest.resolved_roles.len(),
+                    manifest.conflicts.len(),
+                    manifest.cycles.len()
+                );
+                for (name, col) in &manifest.resolved_collections {
+                    println!(
+                        "  collection {} == {} ({})",
+                        name,
+                        col.version,
+                        &col.sha256[..12]
+                    );
+                }
+                for (name, role) in &manifest.resolved_roles {
+                    println!(
+                        "  role {} == {} ({})",
+                        name,
+                        role.version,
+                        &role.sha256[..12]
+                    );
+                }
+                if !manifest.install_order.is_empty() {
+                    println!("  install order: {}", manifest.install_order.join(" -> "));
+                }
+                for err in &manifest.errors {
+                    println!("  ERROR: {err}");
+                }
+            }
+            Ok(manifest.passed)
+        }
     }
 }
 
@@ -1211,13 +1308,22 @@ fn handle_vault(args: VaultArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 fn handle_lint(args: LintArgs) -> Result<bool, Box<dyn std::error::Error>> {
     let report = lint_playbook_file(&args.playbook)?;
-    if args.format.eq_ignore_ascii_case("text") {
-        print_lint_text(&report);
-    } else {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+    let fmt = args.format.trim().to_ascii_lowercase();
+    match fmt.as_str() {
+        "text" => print_lint_text(&report),
+        "json" => println!("{}", serde_json::to_string_pretty(&report)?),
+        "sarif" => println!("{}", render_lint_sarif_pretty(&report)?),
+        other => {
+            return Err(format!(
+                "unsupported lint format '{other}': expected 'json', 'text', or 'sarif'"
+            )
+            .into());
+        }
     }
     let ok = if args.errors_only {
         report.error_count == 0
+    } else if args.strict {
+        report.passed_strict()
     } else {
         report.passed
     };
@@ -1229,6 +1335,7 @@ fn print_lint_text(report: &LintReport) {
         let sev = match f.severity {
             LintSeverity::Error => "error",
             LintSeverity::Warning => "warning",
+            LintSeverity::Note => "note",
         };
         let loc = match f.line {
             Some(l) => format!("{}:{l}", report.file),
@@ -1237,11 +1344,14 @@ fn print_lint_text(report: &LintReport) {
         println!("{loc}: [{sev}] {}: {}", f.rule, f.message);
     }
     if report.passed {
-        println!("{}: OK (0 errors, 0 warnings)", report.file);
+        println!(
+            "{}: OK (0 errors, 0 warnings, {} notes)",
+            report.file, report.note_count
+        );
     } else {
         println!(
-            "{}: FAILED ({} errors, {} warnings)",
-            report.file, report.error_count, report.warning_count
+            "{}: FAILED ({} errors, {} warnings, {} notes)",
+            report.file, report.error_count, report.warning_count, report.note_count
         );
     }
 }

@@ -1226,6 +1226,234 @@
       "category": "ssh",
       "description": "End-to-end Pass 9 live Docker OpenSSH multi-role (config+app+web) deployment combining unarchive (.tar.bz2), synchronize, cron, block/rescue/always, meta flush_handlers, and loop changed_when",
       "fixture": "fixtures/204_ssh_live_multi_role_web_app_config_deploy_stack.json"
+    },
+    {
+      "id": "205_module_known_hosts_key_rotation_and_comments_live",
+      "category": "modules",
+      "description": "ansible.builtin.known_hosts key rotation replacing same key type while preserving other key types and comments, check/diff, and idempotency live against ansible-core",
+      "fixture": "fixtures/205_module_known_hosts_key_rotation_and_comments_live.json"
+    },
+    {
+      "id": "206_module_known_hosts_specific_key_absent_and_cert_authority_live",
+      "category": "modules",
+      "description": "ansible.builtin.known_hosts specific key removal preserving sibling key type, @cert-authority entries, check/diff, and idempotency live against ansible-core",
+      "fixture": "fixtures/206_module_known_hosts_specific_key_absent_and_cert_authority_live.json"
+    },
+    {
+      "id": "207_module_known_hosts_hash_host_upgrade_and_absent_key_live",
+      "category": "modules",
+      "description": "ansible.builtin.known_hosts upgrading plaintext entry to hash_host=true, idempotent re-check, and removing hashed entry by plaintext key live against ansible-core",
+      "fixture": "fixtures/207_module_known_hosts_hash_host_upgrade_and_absent_key_live.json"
+    },
+    {
+      "id": "208_module_known_hosts_loop_fleet_ipv4_ipv6_and_ports_live",
+      "category": "modules",
+      "description": "ansible.builtin.known_hosts managing multi-host fleet (IPv4, IPv6, custom ports) with loop, check/diff, and idempotency live against ansible-core",
+      "fixture": "fixtures/208_module_known_hosts_loop_fleet_ipv4_ipv6_and_ports_live.json"
+    },
+    {
+      "id": "209_ssh_live_known_hosts_rotation_and_hashed_lifecycle",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH container parity for ansible.builtin.known_hosts multi-type keys, key rotation, hash_host upgrade/removal, and run-2 idempotency",
+      "fixture": "fixtures/209_ssh_live_known_hosts_rotation_and_hashed_lifecycle.json"
+    },
+    {
+      "id": "210_module_ini_file_crud_create_and_modes_live",
+      "category": "modules",
+      "description": "community.general.ini_file creating new INI file from scratch, multi-section CRUD, no_extra_spaces, explicit 0640 mode, check/diff, and idempotency live against ansible-core + community.general",
+      "fixture": "fixtures/210_module_ini_file_crud_create_and_modes_live.json"
+    },
+    {
+      "id": "211_module_ini_file_exclusive_false_multivalue_live",
+      "category": "modules",
+      "description": "community.general.ini_file exclusive=false multi-value options, values list, selective absent removal, check/diff, and idempotency live against ansible-core + community.general",
+      "fixture": "fixtures/211_module_ini_file_exclusive_false_multivalue_live.json"
+    },
+    {
+      "id": "212_module_ini_file_modify_inactive_and_ignore_spaces_live",
+      "category": "modules",
+      "description": "community.general.ini_file modify_inactive_option true vs false and ignore_spaces=true idempotency live against ansible-core + community.general",
+      "fixture": "fixtures/212_module_ini_file_modify_inactive_and_ignore_spaces_live.json"
+    },
+    {
+      "id": "213_module_ini_file_sectionless_allow_no_value_and_error_rescue_live",
+      "category": "modules",
+      "description": "community.general.ini_file sectionless options, allow_no_value bare flag & empty section, absent section, and create=false error rescue live against ansible-core + community.general",
+      "fixture": "fixtures/213_module_ini_file_sectionless_allow_no_value_and_error_rescue_live.json"
+    },
+    {
+      "id": "214_module_ini_file_backup_and_section_has_values_live",
+      "category": "modules",
+      "description": "community.general.ini_file section_has_values targeting duplicate WireGuard-style [Peer] sections, backup=true, check/diff, and idempotency live against ansible-core + community.general",
+      "fixture": "fixtures/214_module_ini_file_backup_and_section_has_values_live.json"
+    },
+    {
+      "id": "215_module_ini_file_loop_and_symlink_follow_live",
+      "category": "modules",
+      "description": "community.general.ini_file batch loop updates and follow=true preserving symlinks, check/diff, and idempotency live against ansible-core + community.general",
+      "fixture": "fixtures/215_module_ini_file_loop_and_symlink_follow_live.json"
+    },
+    {
+      "id": "216_ssh_live_ini_file_multi_section_and_exclusive_modes",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH container parity for community.general.ini_file multi-section CRUD, exclusive=false, modify_inactive_option, allow_no_value, mode, and run-2 idempotency",
+      "fixture": "fixtures/216_ssh_live_ini_file_multi_section_and_exclusive_modes.json"
+    },
+    {
+      "id": "217_module_sysctl_builtin_fqcn_file_mode_crud_live",
+      "category": "modules",
+      "description": "ansible.builtin.sysctl FQCN with sysctl_file and reload=false creating, updating, checking (--check), and removing entries live against ansible-core",
+      "fixture": "fixtures/217_module_sysctl_builtin_fqcn_file_mode_crud_live.json"
+    },
+    {
+      "id": "218_module_sysctl_boolean_coercion_and_multiword_values_live",
+      "category": "modules",
+      "description": "ansible.builtin.sysctl boolean value coercions (yes/no/on/off/true/false) and multi-word values with idempotency live against ansible-core",
+      "fixture": "fixtures/218_module_sysctl_boolean_coercion_and_multiword_values_live.json"
+    },
+    {
+      "id": "219_module_sysctl_comments_semicolons_and_dedup_live",
+      "category": "modules",
+      "description": "ansible.builtin.sysctl preserving # and ; comments and blank lines while deduplicating keys and normalizing spaces live against ansible-core",
+      "fixture": "fixtures/219_module_sysctl_comments_semicolons_and_dedup_live.json"
+    },
+    {
+      "id": "220_module_sysctl_absent_noop_aliases_and_error_rescue_live",
+      "category": "modules",
+      "description": "ansible.builtin.sysctl absent on missing key/file no-op, key/val aliases, and blank value validation rescued in block/rescue live against ansible-core",
+      "fixture": "fixtures/220_module_sysctl_absent_noop_aliases_and_error_rescue_live.json"
+    },
+    {
+      "id": "221_module_sysctl_loop_multi_dropin_hardening_live",
+      "category": "modules",
+      "description": "ansible.builtin.sysctl managing multiple /etc/sysctl.d drop-ins via loop and Jinja2 variables with idempotency live against ansible-core",
+      "fixture": "fixtures/221_module_sysctl_loop_multi_dropin_hardening_live.json"
+    },
+    {
+      "id": "222_ssh_live_sysctl_builtin_file_mode_and_dropins",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH container parity for ansible.builtin.sysctl (reload=false) managing drop-in files, dedup, absent, and run-2 idempotency",
+      "fixture": "fixtures/222_ssh_live_sysctl_builtin_file_mode_and_dropins.json"
+    },
+    {
+      "id": "223_module_mount_fstab_present_create_and_update_live",
+      "category": "modules",
+      "description": "ansible.posix.mount fstab file-mode creating entries, updating opts/passno in-place, check_mode, preserving comments, and idempotency live against ansible-core + ansible.posix",
+      "fixture": "fixtures/223_module_mount_fstab_present_create_and_update_live.json"
+    },
+    {
+      "id": "224_module_mount_fstab_absent_and_absent_from_fstab_live",
+      "category": "modules",
+      "description": "ansible.posix.mount removing entries via state=absent and state=absent_from_fstab, no-op when already absent, and idempotency live against ansible-core + ansible.posix",
+      "fixture": "fixtures/224_module_mount_fstab_absent_and_absent_from_fstab_live.json"
+    },
+    {
+      "id": "225_module_mount_fstab_boot_false_and_noauto_live",
+      "category": "modules",
+      "description": "ansible.posix.mount boot=false appending noauto to default and custom opts plus explicit ro,noauto with idempotency live against ansible-core + ansible.posix",
+      "fixture": "fixtures/225_module_mount_fstab_boot_false_and_noauto_live.json"
+    },
+    {
+      "id": "226_module_mount_fstab_escaping_spaces_and_ampersands_live",
+      "category": "modules",
+      "description": "ansible.posix.mount fstab special-character escaping (space->\\040, &->\\046, \\->\\134), in-place update, and removal live against ansible-core + ansible.posix",
+      "fixture": "fixtures/226_module_mount_fstab_escaping_spaces_and_ampersands_live.json"
+    },
+    {
+      "id": "227_module_mount_fstab_swap_and_4field_canonicalization_live",
+      "category": "modules",
+      "description": "ansible.posix.mount discriminating multiple swap entries by src and canonicalizing 4-field fstab entries to 6 fields live against ansible-core + ansible.posix",
+      "fixture": "fixtures/227_module_mount_fstab_swap_and_4field_canonicalization_live.json"
+    },
+    {
+      "id": "228_module_mount_fstab_backup_loop_and_validation_rescue_live",
+      "category": "modules",
+      "description": "ansible.posix.mount backup=true, multi-volume loop, and missing required src/fstype validation caught in block/rescue live against ansible-core + ansible.posix",
+      "fixture": "fixtures/228_module_mount_fstab_backup_loop_and_validation_rescue_live.json"
+    },
+    {
+      "id": "229_ssh_live_mount_fstab_lifecycle_and_absent",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH container parity for ansible.posix.mount fstab file-mode present, update, boot=false, escaping, absent_from_fstab, and run-2 idempotency",
+      "fixture": "fixtures/229_ssh_live_mount_fstab_lifecycle_and_absent.json"
+    },
+    {
+      "id": "230_module_replace_validate_pass_and_reject_live",
+      "category": "modules",
+      "description": "ansible.builtin.replace with validate='sh -n %s' accepting valid edits and rejecting invalid syntax without mutating original file live against ansible-core",
+      "fixture": "fixtures/230_module_replace_validate_pass_and_reject_live.json"
+    },
+    {
+      "id": "231_module_replace_validate_json_and_missing_placeholder_live",
+      "category": "modules",
+      "description": "ansible.builtin.replace with validate='python3 -m json.tool %s' and missing %s placeholder error caught in block/rescue live against ansible-core",
+      "fixture": "fixtures/231_module_replace_validate_json_and_missing_placeholder_live.json"
+    },
+    {
+      "id": "232_module_replace_named_and_explicit_backrefs_live",
+      "category": "modules",
+      "description": "ansible.builtin.replace with Python named groups (?P<name>...), \\g<name>, \\g<1> followed by digits, literal $, check/diff, and idempotency live against ansible-core",
+      "fixture": "fixtures/232_module_replace_named_and_explicit_backrefs_live.json"
+    },
+    {
+      "id": "233_module_replace_before_only_and_after_only_anchors_live",
+      "category": "modules",
+      "description": "ansible.builtin.replace greedy before-only anchor, after-only anchor, non-matching anchor no-op, check/diff, and idempotency live against ansible-core",
+      "fixture": "fixtures/233_module_replace_before_only_and_after_only_anchors_live.json"
+    },
+    {
+      "id": "234_module_replace_mode_destfile_and_directory_error_live",
+      "category": "modules",
+      "description": "ansible.builtin.replace destfile alias, explicit 0640 mode, missing file and directory path errors caught in block/rescue live against ansible-core",
+      "fixture": "fixtures/234_module_replace_mode_destfile_and_directory_error_live.json"
+    },
+    {
+      "id": "235_ssh_live_replace_validate_and_anchored_edits",
+      "category": "ssh",
+      "description": "Live Docker OpenSSH container parity for ansible.builtin.replace with before/after anchors, named backrefs, validate='sh -n %s' pass & fail rescue, and run-2 idempotency",
+      "fixture": "fixtures/235_ssh_live_replace_validate_and_anchored_edits.json"
+    },
+    {
+      "id": "236_playbook_sysconfig_hardening_e2e_local_live",
+      "category": "playbook",
+      "description": "End-to-end local system configuration playbook combining known_hosts, community.general.ini_file, ansible.builtin.sysctl, ansible.posix.mount, and replace validate live against ansible-core",
+      "fixture": "fixtures/236_playbook_sysconfig_hardening_e2e_local_live.json"
+    },
+    {
+      "id": "237_galaxy_semver_resolver_diamond_and_lockfile",
+      "category": "roles",
+      "description": "ansible-rs galaxy resolve SemVer constraint solver (>=, <=, >, <, ==, !=, ~=), galaxy.yml + meta/main.yml discovery, backtracking diamond resolution, and deterministic lockfile",
+      "fixture": "fixtures/237_galaxy_semver_resolver_diamond_and_lockfile.json"
+    },
+    {
+      "id": "238_galaxy_semver_resolver_conflicts_and_cycles",
+      "category": "roles",
+      "description": "ansible-rs galaxy resolve detecting contradictory SemVer ranges, unsatisfiable transitive constraints, collection cycles, and role cycles with exit code 2",
+      "fixture": "fixtures/238_galaxy_semver_resolver_conflicts_and_cycles.json"
+    },
+    {
+      "id": "239_lint_sarif_210_full_rules_schema_compliance",
+      "category": "lint",
+      "description": "ansible-rs lint --format sarif emitting valid OASIS SARIF 2.1.0 catching unnamed tasks, unpinned/world-writable modes, shell/command without creates/changed_when, risky ignore_errors, and hardcoded credentials",
+      "fixture": "fixtures/239_lint_sarif_210_full_rules_schema_compliance.json"
+    },
+    {
+      "id": "240_lint_sarif_210_clean_playbook_and_vault_exclusions",
+      "category": "lint",
+      "description": "ansible-rs lint --format sarif on hardened production playbook (pinned modes, creates/changed_when, block/rescue, vaulted/templated secrets) producing clean SARIF 2.1.0 with 0 results",
+      "fixture": "fixtures/240_lint_sarif_210_clean_playbook_and_vault_exclusions.json"
+    },
+    {
+      "id": "241_ssh_live_full_sysconfig_hardening_e2e_stack",
+      "category": "ssh",
+      "description": "End-to-end Pass 10 live Docker OpenSSH stack combining known_hosts, community.general.ini_file, ansible.builtin.sysctl, ansible.posix.mount (fstab file-mode), and replace validate with run-2 idempotency",
+      "fixture": "fixtures/241_ssh_live_full_sysconfig_hardening_e2e_stack.json"
+    },
+    {
+      "id": "242_playbook_integrated_sysconfig_galaxy_and_sarif_live",
+      "category": "playbook",
+      "description": "Full Pass 10 integrated local playbook (known_hosts + ini_file + sysctl + mount + replace validate) verified LIVE alongside galaxy SemVer lockfile and SARIF 2.1.0 lint verification",
+      "fixture": "fixtures/242_playbook_integrated_sysconfig_galaxy_and_sarif_live.json"
     }
   ]
 }

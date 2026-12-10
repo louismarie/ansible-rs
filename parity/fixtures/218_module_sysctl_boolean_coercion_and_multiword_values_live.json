@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "etc/sysctl.d"
+  ],
+  "playbook": "- name: Sysctl boolean coercions and multi-word parameters\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Enable ip_forward with yes\n      ansible.builtin.sysctl:\n        name: net.ipv4.ip_forward\n        value: 'yes'\n        sysctl_file: /etc/sysctl.d/20-kernel.conf\n        reload: false\n    - name: Disable icmp redirects with off\n      ansible.builtin.sysctl:\n        name: net.ipv4.conf.all.accept_redirects\n        value: 'off'\n        sysctl_file: /etc/sysctl.d/20-kernel.conf\n        reload: false\n    - name: Set multi-word port range\n      ansible.builtin.sysctl:\n        name: net.ipv4.ip_local_port_range\n        value: '10240 65000'\n        sysctl_file: /etc/sysctl.d/20-kernel.conf\n        reload: false\n    - name: Set multi-word kernel.sem\n      ansible.builtin.sysctl:\n        name: kernel.sem\n        value: '250 32000 100 128'\n        sysctl_file: /etc/sysctl.d/20-kernel.conf\n        reload: false\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 4,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/sysctl.d/20-kernel.conf": {
+      "exists": true,
+      "content": "net.ipv4.ip_forward=1\nnet.ipv4.conf.all.accept_redirects=0\nnet.ipv4.ip_local_port_range=10240 65000\nkernel.sem=250 32000 100 128\n"
+    }
+  },
+  "verify_idempotent": true
+}

@@ -1,0 +1,12 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "playbook": "- name: Full Pass 10 Live Docker OpenSSH sysconfig hardening stack\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Create remote stack directories\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}/{{ item }}\"\n        state: directory\n        mode: '0755'\n      loop: [ssh, sysctl.d, etc]\n    - name: Pin git host key over SSH\n      ansible.builtin.known_hosts:\n        path: \"{{ ssh_root }}/ssh/known_hosts\"\n        name: git.corp.internal\n        key: \"git.corp.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n        state: present\n    - name: Manage app.ini over SSH with community.general.ini_file\n      community.general.ini_file:\n        path: \"{{ ssh_root }}/etc/app.ini\"\n        section: runtime\n        option: threads\n        value: '16'\n        mode: '0640'\n    - name: Persist kernel sysctl over SSH with reload=false\n      ansible.builtin.sysctl:\n        name: vm.swappiness\n        value: '10'\n        sysctl_file: \"{{ ssh_root }}/sysctl.d/99-stack.conf\"\n        reload: false\n        state: present\n    - name: Configure data mount in remote fstab via ansible.posix.mount\n      ansible.posix.mount:\n        fstab: \"{{ ssh_root }}/etc/fstab\"\n        path: /mnt/app_data\n        src: UUID=cafe-babe\n        fstype: xfs\n        opts: defaults,noatime\n        dump: '0'\n        passno: '2'\n        state: present\n    - name: Seed and validate-replace remote launcher script\n      ansible.builtin.copy:\n        content: \"#!/bin/sh\\nMODE=staging\\n\"\n        dest: \"{{ ssh_root }}/etc/launch.sh\"\n        mode: '0755'\n        force: false\n    - name: Promote launcher script with replace validate='sh -n %s'\n      ansible.builtin.replace:\n        path: \"{{ ssh_root }}/etc/launch.sh\"\n        regexp: '^MODE=staging$'\n        replace: 'MODE=production'\n        validate: 'sh -n %s'\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/ssh/known_hosts",
+    "/srv/app/etc/app.ini",
+    "/srv/app/sysctl.d/99-stack.conf",
+    "/srv/app/etc/fstab",
+    "/srv/app/etc/launch.sh"
+  ]
+}

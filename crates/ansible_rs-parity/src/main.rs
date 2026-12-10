@@ -2,9 +2,10 @@
 
 use ansible_rs_core::{
     check_galaxy_requirements, decrypt_bytes, encrypt_bytes, lint_playbook_str,
-    parse_ini_inventory_full, parse_inventory_file_with_keyring, parse_inventory_with_keyring,
-    parse_playbook_with_keyring, parse_requirements_yaml, parse_yaml_inventory_with_keyring,
-    plan_playbook, render_junit_xml, run_adhoc, run_playbook, AnsibleConfig, HostRecap, Inventory,
+    parse_galaxy_catalog_yaml, parse_ini_inventory_full, parse_inventory_file_with_keyring,
+    parse_inventory_with_keyring, parse_playbook_with_keyring, parse_requirements_yaml,
+    parse_yaml_inventory_with_keyring, plan_playbook, render_junit_xml, render_lint_sarif,
+    resolve_galaxy_dependencies, run_adhoc, run_playbook, AnsibleConfig, HostRecap, Inventory,
     MockSshTransport, PlaybookReport, RunOptions, SshConfig, SshTransport, TaskStatus,
     TemplateEngine, Transport, VaultKeyring,
 };
@@ -207,6 +208,49 @@ struct LintFixtureCheck {
     expected_exit_code: Option<i32>,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+struct SarifLintFixtureCheck {
+    yaml: String,
+    #[serde(default)]
+    file_name: Option<String>,
+    expect_passed: bool,
+    #[serde(default)]
+    expect_strict_passed: Option<bool>,
+    #[serde(default)]
+    expected_rules: Vec<String>,
+    #[serde(default)]
+    forbidden_rules: Vec<String>,
+    #[serde(default)]
+    expected_levels: BTreeMap<String, String>,
+    expected_exit_code: Option<i32>,
+    #[serde(default)]
+    expected_strict_exit_code: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct GalaxyResolveFixtureCheck {
+    requirements_yaml: String,
+    #[serde(default)]
+    catalog_yaml: Option<String>,
+    #[serde(default)]
+    collection_files: BTreeMap<String, String>,
+    #[serde(default)]
+    role_files: BTreeMap<String, String>,
+    expect_passed: bool,
+    #[serde(default)]
+    expected_collections: BTreeMap<String, String>,
+    #[serde(default)]
+    expected_roles: BTreeMap<String, String>,
+    #[serde(default)]
+    expected_install_order_before: Vec<[String; 2]>,
+    #[serde(default)]
+    expect_conflict: bool,
+    #[serde(default)]
+    expected_conflict_packages: Vec<String>,
+    #[serde(default)]
+    expect_cycle: bool,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -335,9 +379,13 @@ struct FixtureSpec {
     #[serde(default)]
     lint_checks: Vec<LintFixtureCheck>,
     #[serde(default)]
+    sarif_lint_checks: Vec<SarifLintFixtureCheck>,
+    #[serde(default)]
     adhoc_checks: Vec<AdhocFixtureCheck>,
     #[serde(default)]
     galaxy_checks: Vec<GalaxyFixtureCheck>,
+    #[serde(default)]
+    galaxy_resolve_checks: Vec<GalaxyResolveFixtureCheck>,
     expected_plan: Option<ExpectedPlanCheck>,
     expected_junit: Option<ExpectedJunitCheck>,
     #[serde(default)]
@@ -1608,6 +1656,320 @@ fn eval_fixture(
         }
         rust_ms = Some(rust_ms.unwrap_or(0.0) + t_gal.elapsed().as_secs_f64() * 1000.0);
         summary_parts.push(format!("{} galaxy checks", spec.galaxy_checks.len()));
+    }
+
+    // 8d-ii. OASIS SARIF 2.1.0 lint verification (`ansible-rs lint --format sarif`)
+    if !spec.sarif_lint_checks.is_empty() {
+        let rs_bin_opt = find_ansible_rs_binary();
+        let t_sarif = Instant::now();
+        for (idx, sc) in spec.sarif_lint_checks.iter().enumerate() {
+            let label = sc
+                .file_name
+                .clone()
+                .unwrap_or_else(|| format!("sarif_case_{idx}.yml"));
+            let rep = lint_playbook_str(&sc.yaml, &label);
+            c.check(rep.passed == sc.expect_passed, || {
+                format!(
+                    "sarif #{idx} passed expected {}, got {} (findings={:?})",
+                    sc.expect_passed, rep.passed, rep.findings
+                )
+            });
+            if let Some(exp_strict) = sc.expect_strict_passed {
+                c.check(rep.passed_strict() == exp_strict, || {
+                    format!(
+                        "sarif #{idx} strict_passed expected {exp_strict}, got {} (notes={})",
+                        rep.passed_strict(),
+                        rep.note_count
+                    )
+                });
+            }
+
+            let sarif = render_lint_sarif(&rep);
+            // Validate OASIS SARIF 2.1.0 schema invariants.
+            c.check(
+                sarif.get("version").and_then(Value::as_str) == Some("2.1.0"),
+                || format!("sarif #{idx} missing version=2.1.0"),
+            );
+            c.check(
+                sarif
+                    .get("$schema")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains("sarif-2.1.0")),
+                || format!("sarif #{idx} missing OASIS SARIF 2.1.0 $schema"),
+            );
+            let runs = sarif.get("runs").and_then(Value::as_array);
+            c.check(runs.is_some_and(|r| r.len() == 1), || {
+                format!("sarif #{idx} expected exactly 1 run")
+            });
+            if let Some(run0) = runs.and_then(|r| r.first()) {
+                let rules = run0.pointer("/tool/driver/rules").and_then(Value::as_array);
+                let results = run0.get("results").and_then(Value::as_array);
+                c.check(rules.is_some_and(|r| !r.is_empty()), || {
+                    format!("sarif #{idx} tool.driver.rules must be non-empty")
+                });
+                c.check(results.is_some(), || {
+                    format!("sarif #{idx} missing results array")
+                });
+                if let (Some(rules_arr), Some(res_arr)) = (rules, results) {
+                    let mut found_rule_ids = std::collections::BTreeSet::new();
+                    let mut level_by_rule: BTreeMap<String, String> = BTreeMap::new();
+                    for r in res_arr {
+                        let rid = r.get("ruleId").and_then(Value::as_str).unwrap_or("");
+                        let ridx = r
+                            .get("ruleIndex")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(u64::MAX) as usize;
+                        let lvl = r.get("level").and_then(Value::as_str).unwrap_or("");
+                        let start_line = r
+                            .pointer("/locations/0/physicalLocation/region/startLine")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let fp = r
+                            .pointer("/partialFingerprints/primaryLocationLineHash")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let rule_matches_idx = rules_arr
+                            .get(ridx)
+                            .and_then(|rd| rd.get("id"))
+                            .and_then(Value::as_str)
+                            == Some(rid);
+                        c.check(rule_matches_idx, || {
+                            format!(
+                                "sarif #{idx} result ruleId '{rid}' does not match rules[{ridx}]"
+                            )
+                        });
+                        c.check(matches!(lvl, "error" | "warning" | "note"), || {
+                            format!("sarif #{idx} invalid SARIF level '{lvl}'")
+                        });
+                        c.check(start_line >= 1, || {
+                            format!("sarif #{idx} invalid startLine {start_line}")
+                        });
+                        c.check(fp.len() >= 16, || {
+                            format!("sarif #{idx} missing/short primaryLocationLineHash")
+                        });
+                        found_rule_ids.insert(rid.to_string());
+                        level_by_rule.insert(rid.to_string(), lvl.to_string());
+                    }
+                    for er in &sc.expected_rules {
+                        c.check(found_rule_ids.contains(er), || {
+                            format!(
+                                "sarif #{idx} missing expected ruleId '{er}' (found={found_rule_ids:?})"
+                            )
+                        });
+                    }
+                    for fr in &sc.forbidden_rules {
+                        c.check(!found_rule_ids.contains(fr), || {
+                            format!("sarif #{idx} triggered forbidden ruleId '{fr}'")
+                        });
+                    }
+                    for (rule_k, exp_lvl) in &sc.expected_levels {
+                        c.check(
+                            level_by_rule.get(rule_k).map(String::as_str)
+                                == Some(exp_lvl.as_str()),
+                            || {
+                                format!(
+                                    "sarif #{idx} rule '{rule_k}' expected level '{exp_lvl}', got {:?}",
+                                    level_by_rule.get(rule_k)
+                                )
+                            },
+                        );
+                    }
+                }
+            }
+
+            if let Some(rs_bin) = &rs_bin_opt {
+                let tmp_s = TempDir::new()?;
+                let pb_p = tmp_s.path().join(&label);
+                fs::write(&pb_p, &sc.yaml)?;
+                let out = Command::new(rs_bin)
+                    .args(["lint", "--format", "sarif"])
+                    .arg(&pb_p)
+                    .output()?;
+                if let Some(exp_rc) = sc.expected_exit_code {
+                    c.check(out.status.code() == Some(exp_rc), || {
+                        format!(
+                            "sarif CLI #{idx} exit expected {exp_rc}, got {:?}",
+                            out.status.code()
+                        )
+                    });
+                }
+                let parsed: Result<Value, _> = serde_json::from_slice(&out.stdout);
+                c.check(
+                    parsed
+                        .as_ref()
+                        .is_ok_and(|v| v.get("version").and_then(Value::as_str) == Some("2.1.0")),
+                    || format!("sarif CLI #{idx} emitted invalid SARIF 2.1.0 JSON"),
+                );
+                if let Some(exp_strict_rc) = sc.expected_strict_exit_code {
+                    let strict_out = Command::new(rs_bin)
+                        .args(["lint", "--format", "sarif", "--strict"])
+                        .arg(&pb_p)
+                        .output()?;
+                    c.check(strict_out.status.code() == Some(exp_strict_rc), || {
+                        format!(
+                            "sarif CLI --strict #{idx} exit expected {exp_strict_rc}, got {:?}",
+                            strict_out.status.code()
+                        )
+                    });
+                }
+            }
+        }
+        rust_ms = Some(rust_ms.unwrap_or(0.0) + t_sarif.elapsed().as_secs_f64() * 1000.0);
+        summary_parts.push(format!(
+            "{} SARIF 2.1.0 lint checks",
+            spec.sarif_lint_checks.len()
+        ));
+    }
+
+    // 8d-iii. Galaxy SemVer dependency resolver & lockfile verification (`ansible-rs galaxy resolve`)
+    if !spec.galaxy_resolve_checks.is_empty() {
+        let rs_bin_opt = find_ansible_rs_binary();
+        let t_gres = Instant::now();
+        for (idx, gr) in spec.galaxy_resolve_checks.iter().enumerate() {
+            let tmp_g = TempDir::new()?;
+            let roles_dir = tmp_g.path().join("roles");
+            let cols_dir = tmp_g.path().join("collections");
+            fs::create_dir_all(&roles_dir)?;
+            fs::create_dir_all(&cols_dir)?;
+
+            for (rel, content) in &gr.collection_files {
+                let p = tmp_g.path().join(rel.trim_start_matches('/'));
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&p, content)?;
+            }
+            for (rel, content) in &gr.role_files {
+                let p = tmp_g.path().join(rel.trim_start_matches('/'));
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&p, content)?;
+            }
+
+            let reqs = parse_requirements_yaml(&gr.requirements_yaml)?;
+            let cat_opt = match &gr.catalog_yaml {
+                Some(cy) => Some(parse_galaxy_catalog_yaml(cy)?),
+                None => None,
+            };
+
+            let m1 = resolve_galaxy_dependencies(
+                &reqs,
+                std::slice::from_ref(&cols_dir),
+                std::slice::from_ref(&roles_dir),
+                cat_opt.as_ref(),
+            )?;
+            let m2 = resolve_galaxy_dependencies(
+                &reqs,
+                std::slice::from_ref(&cols_dir),
+                std::slice::from_ref(&roles_dir),
+                cat_opt.as_ref(),
+            )?;
+            c.check(m1 == m2, || {
+                format!("galaxy resolve #{idx} lock manifest is non-deterministic")
+            });
+            c.check(m1.passed == gr.expect_passed, || {
+                format!(
+                    "galaxy resolve #{idx} passed expected {}, got {} (errors={:?})",
+                    gr.expect_passed, m1.passed, m1.errors
+                )
+            });
+            for (col_name, exp_ver) in &gr.expected_collections {
+                let actual = m1
+                    .resolved_collections
+                    .get(col_name)
+                    .map(|lc| lc.version.as_str());
+                c.check(actual == Some(exp_ver.as_str()), || {
+                    format!(
+                        "galaxy resolve #{idx} collection '{col_name}' expected {exp_ver}, got {actual:?}"
+                    )
+                });
+            }
+            for (role_name, exp_ver) in &gr.expected_roles {
+                let actual = m1
+                    .resolved_roles
+                    .get(role_name)
+                    .map(|lr| lr.version.as_str());
+                c.check(actual == Some(exp_ver.as_str()), || {
+                    format!(
+                        "galaxy resolve #{idx} role '{role_name}' expected {exp_ver}, got {actual:?}"
+                    )
+                });
+            }
+            for [before, after] in &gr.expected_install_order_before {
+                let pb = m1.install_order.iter().position(|x| x == before);
+                let pa = m1.install_order.iter().position(|x| x == after);
+                c.check(
+                    matches!((pb, pa), (Some(i), Some(j)) if i < j),
+                    || {
+                        format!(
+                            "galaxy resolve #{idx} expected '{before}' before '{after}' in install_order={:?}",
+                            m1.install_order
+                        )
+                    },
+                );
+            }
+            c.check(!m1.conflicts.is_empty() == gr.expect_conflict, || {
+                format!(
+                    "galaxy resolve #{idx} expect_conflict={} got conflicts={:?}",
+                    gr.expect_conflict, m1.conflicts
+                )
+            });
+            for cpkg in &gr.expected_conflict_packages {
+                let found = m1.conflicts.iter().any(|cf| cf.package == *cpkg);
+                c.check(found, || {
+                    format!(
+                        "galaxy resolve #{idx} missing expected conflict for '{cpkg}' (conflicts={:?})",
+                        m1.conflicts
+                    )
+                });
+            }
+            c.check(!m1.cycles.is_empty() == gr.expect_cycle, || {
+                format!(
+                    "galaxy resolve #{idx} expect_cycle={} got cycles={:?}",
+                    gr.expect_cycle, m1.cycles
+                )
+            });
+
+            if let Some(rs_bin) = &rs_bin_opt {
+                let req_p = tmp_g.path().join("requirements.yml");
+                fs::write(&req_p, &gr.requirements_yaml)?;
+                let lock_p = tmp_g.path().join("galaxy.lock.json");
+                let mut cmd = Command::new(rs_bin);
+                cmd.args(["galaxy", "resolve", "-r"])
+                    .arg(&req_p)
+                    .arg("-p")
+                    .arg(&roles_dir)
+                    .arg("-c")
+                    .arg(&cols_dir)
+                    .arg("--lockfile")
+                    .arg(&lock_p)
+                    .arg("--json");
+                if let Some(cy) = &gr.catalog_yaml {
+                    let cat_p = tmp_g.path().join("catalog.yml");
+                    fs::write(&cat_p, cy)?;
+                    cmd.arg("--catalog").arg(&cat_p);
+                }
+                let cli_out = cmd.output()?;
+                let expected_code = if gr.expect_passed { 0 } else { 2 };
+                c.check(cli_out.status.code() == Some(expected_code), || {
+                    format!(
+                        "galaxy resolve CLI #{idx} exit expected {expected_code}, got {:?} (stderr={})",
+                        cli_out.status.code(),
+                        String::from_utf8_lossy(&cli_out.stderr)
+                    )
+                });
+                let parsed: Result<Value, _> = serde_json::from_slice(&cli_out.stdout);
+                c.check(parsed.is_ok() && lock_p.is_file(), || {
+                    format!("galaxy resolve CLI #{idx} invalid JSON or missing lockfile")
+                });
+            }
+        }
+        rust_ms = Some(rust_ms.unwrap_or(0.0) + t_gres.elapsed().as_secs_f64() * 1000.0);
+        summary_parts.push(format!(
+            "{} galaxy resolve checks",
+            spec.galaxy_resolve_checks.len()
+        ));
     }
 
     // 8e. Ad-Hoc CLI & Core checks (`ansible-rs adhoc` + LIVE diff vs upstream `ansible`!)

@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/ssh/known_hosts": "# Managed SSH host keys\napi.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl old@api\napi.example.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=\ndb.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\n"
+  },
+  "playbook": "- name: Rotate ed25519 key while keeping ecdsa and comments\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Rotate api.example.com ed25519 key\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/known_hosts\n        name: api.example.com\n        key: \"api.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC4x8Q7gH0R3sL2aN9oK6yW5dM1uZ3iS7fX0vC2bD4eG rotated@api\"\n        state: present\n    - name: Re-assert unchanged db.example.com key\n      ansible.builtin.known_hosts:\n        path: /etc/ssh/known_hosts\n        name: db.example.com\n        key: \"db.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\"\n        state: present\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/ssh/known_hosts": {
+      "exists": true,
+      "content": "# Managed SSH host keys\napi.example.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=\ndb.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3w7P6fG9Q2rK1zM8nJ5xV4cL0tY2hR6eW9uB1aC3dF\napi.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC4x8Q7gH0R3sL2aN9oK6yW5dM1uZ3iS7fX0vC2bD4eG rotated@api\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

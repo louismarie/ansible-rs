@@ -1,0 +1,32 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/real.ini": "[db]\nhost = 127.0.0.1\nport = 5432\n"
+  },
+  "preseed_symlinks": {
+    "etc/link.ini": "real.ini"
+  },
+  "playbook": "- name: Update INI via symlink with follow=true in a loop\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Apply db and pool settings through symlink\n      community.general.ini_file:\n        path: /etc/link.ini\n        section: \"{{ item.section }}\"\n        option: \"{{ item.option }}\"\n        value: \"{{ item.value }}\"\n        follow: true\n      loop:\n        - { section: db, option: port, value: '6432' }\n        - { section: db, option: sslmode, value: require }\n        - { section: pool, option: max_conn, value: '100' }\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 1,
+      "changed": 1,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/link.ini": {
+      "exists": true,
+      "is_symlink": true
+    },
+    "etc/real.ini": {
+      "exists": true,
+      "content": "[db]\nhost = 127.0.0.1\nport = 6432\nsslmode = require\n[pool]\nmax_conn = 100\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

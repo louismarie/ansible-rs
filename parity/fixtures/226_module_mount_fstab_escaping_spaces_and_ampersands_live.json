@@ -1,0 +1,20 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/fstab": ""
+  },
+  "playbook": "- name: Escape special characters in fstab fields and verify check_mode\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Dry-run check mode predicts adding spaced CIFS mount without writing\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: '/mnt/shared docs'\n        src: '//nas/r&d share'\n        fstype: cifs\n        opts: ro,vers=3.0\n        state: present\n      check_mode: true\n      register: mnt_dry\n    - name: Add CIFS entry with spaces and ampersand\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: '/mnt/shared docs'\n        src: '//nas/r&d share'\n        fstype: cifs\n        opts: ro,vers=3.0\n        state: present\n    - name: Update escaped entry opts in-place\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: '/mnt/shared docs'\n        src: '//nas/r&d share'\n        fstype: cifs\n        opts: rw,vers=3.0\n        state: present\n    - name: Add then remove another spaced entry\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: '/mnt/temp dir'\n        src: tmpfs\n        fstype: tmpfs\n        state: present\n    - name: Remove spaced temp entry\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: '/mnt/temp dir'\n        state: absent_from_fstab\n    - name: Assert check_mode predicted initial change\n      ansible.builtin.assert:\n        that:\n          - mnt_dry.changed\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 6,
+      "changed": 5,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/fstab": {
+      "exists": true,
+      "content": "//nas/r\\046d\\040share /mnt/shared\\040docs cifs rw,vers=3.0 0 0\n"
+    }
+  }
+}

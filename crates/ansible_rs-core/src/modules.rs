@@ -259,6 +259,10 @@ pub fn execute_module(
             let args = normalize_args_map(raw_args);
             mod_synchronize(&args, ctx)
         }
+        "mount" => {
+            let args = normalize_args_map(raw_args);
+            mod_mount(&args, ctx)
+        }
         other => Ok(ModuleOutput::failed(format!(
             "unsupported module '{other}'"
         ))),
@@ -2092,16 +2096,76 @@ fn convert_py_backrefs(rep: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         let ch = chars.get(i).copied().unwrap_or_default();
-        let next = chars.get(i + 1).copied();
-        if ch == '\\' && next.is_some_and(|c| c.is_ascii_digit()) {
-            out.push('$');
+        if ch == '$' {
+            // `$` is literal in Python `re.sub`, whereas Rust `regex` treats `$` as capture prefix.
+            out.push_str("$$");
             i += 1;
-            while let Some(&d) = chars.get(i) {
-                if d.is_ascii_digit() {
-                    out.push(d);
+            continue;
+        }
+        if ch == '\\' {
+            match chars.get(i + 1).copied() {
+                Some('\\') => {
+                    out.push('\\');
+                    i += 2;
+                }
+                Some('n') => {
+                    out.push('\n');
+                    i += 2;
+                }
+                Some('t') => {
+                    out.push('\t');
+                    i += 2;
+                }
+                Some('r') => {
+                    out.push('\r');
+                    i += 2;
+                }
+                Some('g') if chars.get(i + 2).copied() == Some('<') => {
+                    // Explicit positional or named backreference: `\g<1>`, `\g<name>`
+                    let mut j = i + 3;
+                    let mut group = String::new();
+                    let mut closed = false;
+                    while let Some(&gc) = chars.get(j) {
+                        if gc == '>' {
+                            closed = true;
+                            j += 1;
+                            break;
+                        }
+                        group.push(gc);
+                        j += 1;
+                    }
+                    if closed && !group.is_empty() {
+                        out.push_str("${");
+                        out.push_str(&group);
+                        out.push('}');
+                        i = j;
+                    } else {
+                        out.push(ch);
+                        i += 1;
+                    }
+                }
+                Some(d) if d.is_ascii_digit() => {
+                    let mut j = i + 1;
+                    let mut digits = String::new();
+                    // Python backreferences support 1..2 decimal digits (1..99).
+                    while digits.len() < 2 {
+                        if let Some(&dc) = chars.get(j) {
+                            if dc.is_ascii_digit() {
+                                digits.push(dc);
+                                j += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    out.push_str("${");
+                    out.push_str(&digits);
+                    out.push('}');
+                    i = j;
+                }
+                _ => {
+                    out.push(ch);
                     i += 1;
-                } else {
-                    break;
                 }
             }
         } else {
@@ -2143,68 +2207,96 @@ fn mod_replace(
     args: &Map<String, Value>,
     ctx: &ModuleContext<'_>,
 ) -> Result<ModuleOutput, AnsibleError> {
-    let Some(raw_path) = get_str_arg(args, &["path", "dest", "name"]) else {
+    let Some(raw_path) = get_str_arg(args, &["path", "dest", "destfile", "name"]) else {
         return Ok(ModuleOutput::failed("replace module requires 'path'"));
     };
     let Some(pattern) = get_str_arg(args, &["regexp"]) else {
         return Ok(ModuleOutput::failed("replace module requires 'regexp'"));
     };
     let replacement = get_str_arg(args, &["replace"]).unwrap_or_default();
-    let after_pat = get_str_arg(args, &["after"]);
-    let before_pat = get_str_arg(args, &["before"]);
+    let after_pat = get_str_arg(args, &["after"]).filter(|s| !s.is_empty());
+    let before_pat = get_str_arg(args, &["before"]).filter(|s| !s.is_empty());
     let backup = get_bool_arg(args, "backup", false);
+    let validate = get_str_arg(args, &["validate"]).filter(|s| !s.is_empty());
     let desired_mode = match args.get("mode") {
         Some(v) if !v.is_null() => Some(parse_mode(v)?),
         _ => None,
     };
 
+    // Match upstream `replace.py`: reject directory targets explicitly.
+    if let Some(transport) = ctx.transport {
+        let st =
+            transport.stat_path(Path::new(&raw_path), true, ctx.use_become, ctx.become_user)?;
+        if st.exists && st.isdir {
+            return Ok(ModuleOutput::failed(format!(
+                "Path {raw_path} is a directory !"
+            )));
+        }
+    } else {
+        let target = resolve_target_path(&raw_path, ctx.target_root, ctx.base_dir)?;
+        if target.is_dir() {
+            return Ok(ModuleOutput::failed(format!(
+                "Path {raw_path} is a directory !"
+            )));
+        }
+    }
+
     let Some(existing_bytes) = read_target_bytes(&raw_path, ctx)? else {
         return Ok(ModuleOutput::failed(format!(
-            "Path '{raw_path}' does not exist"
+            "Path {raw_path} does not exist !"
         )));
     };
     let before_text = String::from_utf8_lossy(&existing_bytes).into_owned();
 
-    let re = RegexBuilder::new(&pattern).multi_line(true).build()?;
-    let rust_rep = convert_py_backrefs(&replacement);
-
-    // Optional `after` / `before` section scoping (matching Ansible's replace module:
-    // upstream compiles `after`/`before` with re.DOTALL, not re.MULTILINE).
-    let section_start = if let Some(after_s) = &after_pat {
-        let are = RegexBuilder::new(after_s)
-            .dot_matches_new_line(true)
-            .build()?;
-        are.find(&before_text).map(|m| m.end())
-    } else {
-        Some(0)
-    };
-    let section_end = if let Some(before_s) = &before_pat {
-        let bre = RegexBuilder::new(before_s)
-            .dot_matches_new_line(true)
-            .build()?;
-        let search_from = section_start.unwrap_or(0);
-        before_text
-            .get(search_from..)
-            .and_then(|slice| bre.find(slice).map(|m| search_from + m.start()))
-    } else {
-        Some(before_text.len())
-    };
-
-    let (after_text, replacement_count) = match (section_start, section_end) {
-        (Some(start), Some(end)) if start <= end => {
-            let prefix = before_text.get(..start).unwrap_or("");
-            let middle = before_text.get(start..end).unwrap_or("");
-            let suffix = before_text.get(end..).unwrap_or("");
-            let count = re.find_iter(middle).count();
-            let replaced = re.replace_all(middle, rust_rep.as_str());
-            (format!("{prefix}{replaced}{suffix}"), count)
-        }
-        _ => (before_text.clone(), 0),
-    };
-
     let mut out = ModuleOutput::ok();
     out.data
         .insert("path".to_string(), Value::String(raw_path.clone()));
+
+    // Exact upstream `after`/`before` DOTALL subsection matching (`replace.py`):
+    // - both `after` and `before`: non-greedy `.*?`
+    // - only `after`: greedy `.*` to EOF
+    // - only `before`: greedy `.*` up to the LAST match of `before`
+    let scope_pattern = match (&after_pat, &before_pat) {
+        (Some(a), Some(b)) => Some(format!("{a}(?P<subsection>.*?){b}")),
+        (Some(a), None) => Some(format!("{a}(?P<subsection>.*)")),
+        (None, Some(b)) => Some(format!("(?P<subsection>.*){b}")),
+        (None, None) => None,
+    };
+
+    let (section_start, section_end) = if let Some(ref pat) = scope_pattern {
+        let section_re = RegexBuilder::new(pat).dot_matches_new_line(true).build()?;
+        if let Some(caps) = section_re.captures(&before_text) {
+            if let Some(sub) = caps.name("subsection") {
+                (sub.start(), sub.end())
+            } else {
+                out.msg = Some(format!(
+                    "Pattern for before/after params did not match the given file: {pat}"
+                ));
+                return Ok(out);
+            }
+        } else {
+            out.msg = Some(format!(
+                "Pattern for before/after params did not match the given file: {pat}"
+            ));
+            return Ok(out);
+        }
+    } else {
+        (0, before_text.len())
+    };
+
+    let re = RegexBuilder::new(&pattern).multi_line(true).build()?;
+    let rust_rep = convert_py_backrefs(&replacement);
+
+    let prefix = before_text.get(..section_start).unwrap_or("");
+    let middle = before_text.get(section_start..section_end).unwrap_or("");
+    let suffix = before_text.get(section_end..).unwrap_or("");
+    let replacement_count = re.find_iter(middle).count();
+    let replaced_middle = re.replace_all(middle, rust_rep.as_str());
+    let after_text = if replacement_count > 0 && replaced_middle.as_ref() != middle {
+        format!("{prefix}{replaced_middle}{suffix}")
+    } else {
+        before_text.clone()
+    };
 
     if after_text != before_text {
         out.changed = true;
@@ -2218,6 +2310,14 @@ fn mod_replace(
             ));
         }
         if !ctx.check_mode {
+            if let Some(ref vcmd) = validate {
+                let checksum = sha256_hex(after_text.as_bytes());
+                if let Some(failed) =
+                    run_validate_command(vcmd, after_text.as_bytes(), &checksum, ctx)?
+                {
+                    return Ok(failed);
+                }
+            }
             if backup {
                 let backup_path = format_backup_path(&raw_path);
                 let existing_mode = if ctx.transport.is_none() {
@@ -2403,6 +2503,163 @@ fn find_block_insert_pos(
 
 // ---------- Module: ini_file ----------
 
+#[derive(Debug, Clone)]
+struct IniOptionMatch {
+    comment: String,
+    sep: String,
+    value: String,
+}
+
+#[derive(Debug, Clone)]
+struct IniSectionCondition {
+    option: String,
+    values: Vec<String>,
+}
+
+fn ini_match_opt(
+    option: &str,
+    line: &str,
+    modify_inactive: bool,
+) -> Result<Option<IniOptionMatch>, AnsibleError> {
+    let stripped = strip_line_ending(line);
+    let esc = regex::escape(option);
+    let pat = if modify_inactive {
+        format!(
+            r"^(?: |\t)*(?P<comment>[#;]?)(?: |\t)*{esc}(?: |\t)*(?P<sep>=|$)(?: |\t)*(?P<value>.*)$"
+        )
+    } else {
+        format!(r"^(?: |\t)*(?P<comment>){esc}(?: |\t)*(?P<sep>=|$)(?: |\t)*(?P<value>.*)$")
+    };
+    let re = Regex::new(&pat)?;
+    Ok(re.captures(stripped).map(|caps| IniOptionMatch {
+        comment: caps
+            .name("comment")
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default(),
+        sep: caps
+            .name("sep")
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default(),
+        value: caps
+            .name("value")
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default(),
+    }))
+}
+
+fn ini_check_section_has_values(
+    conditions: &[IniSectionCondition],
+    section_lines: &[String],
+) -> Result<bool, AnsibleError> {
+    for cond in conditions {
+        let mut matched = false;
+        for line in section_lines {
+            if let Some(m) = ini_match_opt(&cond.option, line, true)? {
+                if cond.values.is_empty() || cond.values.iter().any(|v| v == &m.value) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ini_update_section_line(
+    option: &str,
+    changed: bool,
+    section_lines: &mut [String],
+    index: usize,
+    changed_lines: &mut [bool],
+    ignore_spaces: bool,
+    newline: String,
+    mut msg: String,
+) -> Result<(bool, String), AnsibleError> {
+    let current = section_lines.get(index).map(String::as_str).unwrap_or("");
+    let mut option_changed: Option<bool> = None;
+    if ignore_spaces {
+        if let Some(old_m) = ini_match_opt(option, current, true)? {
+            if old_m.comment.is_empty() {
+                if let Some(new_m) = ini_match_opt(option, &newline, true)? {
+                    option_changed = Some(old_m.value != new_m.value);
+                }
+            }
+        }
+    }
+    let is_changed = option_changed.unwrap_or_else(|| current != newline.as_str());
+    if is_changed {
+        if let Some(slot) = section_lines.get_mut(index) {
+            *slot = newline;
+        }
+        msg = "option changed".to_string();
+    }
+    if let Some(flag) = changed_lines.get_mut(index) {
+        *flag = true;
+    }
+    Ok((changed || is_changed, msg))
+}
+
+fn parse_ini_section_has_values(
+    args: &Map<String, Value>,
+) -> Result<Option<Vec<IniSectionCondition>>, AnsibleError> {
+    let Some(raw) = args.get("section_has_values").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Value::Array(arr) = raw else {
+        return Err(AnsibleError::module(
+            "ini_file",
+            "'section_has_values' must be a list of mappings",
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Value::Object(map) = item else {
+            return Err(AnsibleError::module(
+                "ini_file",
+                "each entry in 'section_has_values' must be a mapping",
+            ));
+        };
+        let Some(opt) = map
+            .get("option")
+            .filter(|v| !v.is_null())
+            .map(value_to_string)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(AnsibleError::module(
+                "ini_file",
+                "'section_has_values' entry missing required 'option'",
+            ));
+        };
+        let has_val = map.get("value").is_some_and(|v| !v.is_null());
+        let has_vals = map.get("values").is_some_and(|v| !v.is_null());
+        if has_val && has_vals {
+            return Err(AnsibleError::module(
+                "ini_file",
+                "'section_has_values' entry cannot set both 'value' and 'values'",
+            ));
+        }
+        let mut vals = Vec::new();
+        if let Some(v) = map.get("value").filter(|v| !v.is_null()) {
+            vals.push(value_to_string(v));
+        } else if let Some(Value::Array(list)) = map.get("values") {
+            for elem in list {
+                if !elem.is_null() {
+                    vals.push(value_to_string(elem));
+                }
+            }
+        }
+        out.push(IniSectionCondition {
+            option: opt,
+            values: vals,
+        });
+    }
+    Ok(Some(out))
+}
+
 fn mod_ini_file(
     args: &Map<String, Value>,
     ctx: &ModuleContext<'_>,
@@ -2410,163 +2667,416 @@ fn mod_ini_file(
     let Some(raw_path) = get_str_arg(args, &["path", "dest"]) else {
         return Ok(ModuleOutput::failed("ini_file module requires 'path'"));
     };
-    let section = get_str_arg(args, &["section"]).filter(|s| !s.is_empty());
-    let option = get_str_arg(args, &["option"]).filter(|s| !s.is_empty());
-    let value = get_str_arg(args, &["value"]);
+    let raw_section = args
+        .get("section")
+        .filter(|v| !v.is_null())
+        .map(value_to_string)
+        .filter(|s| !s.is_empty());
+    let option = args
+        .get("option")
+        .filter(|v| !v.is_null())
+        .map(value_to_string)
+        .filter(|s| !s.is_empty());
+
+    let has_value = args.get("value").is_some_and(|v| !v.is_null());
+    let has_values = args.get("values").is_some_and(|v| !v.is_null());
+    if has_value && has_values {
+        return Ok(ModuleOutput::failed(
+            "parameters are mutually exclusive: value|values".to_string(),
+        ));
+    }
+
+    let mut raw_values: Vec<String> = Vec::new();
+    if let Some(v) = args.get("value").filter(|v| !v.is_null()) {
+        raw_values.push(value_to_string(v));
+    } else if let Some(val_entry) = args.get("values").filter(|v| !v.is_null()) {
+        match val_entry {
+            Value::Array(arr) => {
+                for elem in arr {
+                    if !elem.is_null() {
+                        raw_values.push(value_to_string(elem));
+                    }
+                }
+            }
+            other => raw_values.push(value_to_string(other)),
+        }
+    }
+
+    // Deduplicate values preserving order (matching upstream `community.general.ini_file`).
+    let mut values: Vec<String> = Vec::new();
+    for v in raw_values {
+        if !values.contains(&v) {
+            values.push(v);
+        }
+    }
+    let no_value_requested = values.is_empty();
+
     let state = get_str_arg(args, &["state"]).unwrap_or_else(|| "present".to_string());
+    if state != "present" && state != "absent" {
+        return Ok(ModuleOutput::failed(format!(
+            "invalid state '{state}' for ini_file"
+        )));
+    }
+    let exclusive = get_bool_arg(args, "exclusive", true);
     let create = get_bool_arg(args, "create", true);
     let no_extra_spaces = get_bool_arg(args, "no_extra_spaces", false);
+    let ignore_spaces = get_bool_arg(args, "ignore_spaces", false);
     let allow_no_value = get_bool_arg(args, "allow_no_value", false);
+    let modify_inactive_option = get_bool_arg(args, "modify_inactive_option", true);
+    let follow = get_bool_arg(args, "follow", false);
     let backup = get_bool_arg(args, "backup", false);
+    let section_has_values = parse_ini_section_has_values(args)?;
     let desired_mode = match args.get("mode") {
         Some(v) if !v.is_null() => Some(parse_mode(v)?),
         _ => None,
     };
 
+    if state == "present" && !allow_no_value && no_value_requested {
+        return Ok(ModuleOutput::failed(
+            "Parameter 'value(s)' must be defined if state=present and allow_no_value=False."
+                .to_string(),
+        ));
+    }
+
     let mut out = ModuleOutput::ok();
     out.data
         .insert("path".to_string(), Value::String(raw_path.clone()));
 
-    let existing_bytes = read_target_bytes(&raw_path, ctx)?;
+    // Resolve target path considering `follow` for symlinks (local & SSH).
+    let effective_write_path = if follow {
+        if let Some(transport) = ctx.transport {
+            let st = transport.stat_path(
+                Path::new(&raw_path),
+                false,
+                ctx.use_become,
+                ctx.become_user,
+            )?;
+            if st.islnk {
+                let res = transport.exec_argv(
+                    &["readlink".to_string(), "-f".to_string(), raw_path.clone()],
+                    None,
+                    ctx.use_become,
+                    ctx.become_user,
+                )?;
+                let resolved = res.stdout.trim();
+                if res.rc == 0 && !resolved.is_empty() {
+                    resolved.to_string()
+                } else {
+                    raw_path.clone()
+                }
+            } else {
+                raw_path.clone()
+            }
+        } else {
+            raw_path.clone()
+        }
+    } else {
+        raw_path.clone()
+    };
+    let existing_bytes = read_target_bytes(&effective_write_path, ctx)?;
     let existed = existing_bytes.is_some();
-    if !existed {
-        if state == "absent" {
-            return Ok(out);
-        }
-        if !create {
-            return Ok(ModuleOutput::failed(format!(
-                "Destination '{raw_path}' does not exist"
-            )));
-        }
+    if !existed && !create {
+        return Ok(ModuleOutput::failed(format!(
+            "Destination {raw_path} does not exist!"
+        )));
     }
 
     let before_text = existing_bytes
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .as_ref()
+        .map(|b| {
+            let s = String::from_utf8_lossy(b);
+            s.strip_prefix('\u{feff}').unwrap_or(&s).to_string()
+        })
         .unwrap_or_default();
 
-    let mut lines: Vec<String> = if before_text.is_empty() {
+    let mut ini_lines: Vec<String> = if before_text.is_empty() {
         Vec::new()
     } else {
-        before_text.lines().map(String::from).collect()
+        split_lines_keepends(&before_text)
     };
 
-    let sep = if no_extra_spaces { "=" } else { " = " };
-
-    // Find target section span [sec_header_idx, sec_end_idx).
-    let (sec_header, sec_start, sec_end) = find_ini_section(&lines, section.as_deref());
-
-    match state.as_str() {
-        "present" => {
-            if let Some(opt_name) = &option {
-                let desired_line = match &value {
-                    Some(v) => format!("{opt_name}{sep}{v}"),
-                    None if allow_no_value => opt_name.clone(),
-                    None => format!("{opt_name}{sep}"),
-                };
-                if let Some(start) = sec_start {
-                    // Search existing option within section [start..sec_end)
-                    let mut found_idx = None;
-                    for idx in start..sec_end {
-                        if let Some(l) = lines.get(idx) {
-                            let trimmed = l.trim();
-                            if trimmed.starts_with('#') || trimmed.starts_with(';') {
-                                continue;
-                            }
-                            if let Some((k, _)) = trimmed.split_once('=') {
-                                if k.trim() == opt_name {
-                                    found_idx = Some(idx);
-                                    break;
-                                }
-                            } else if trimmed == opt_name {
-                                found_idx = Some(idx);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(idx) = found_idx {
-                        if lines.get(idx).map(String::as_str) != Some(desired_line.as_str()) {
-                            if let Some(slot) = lines.get_mut(idx) {
-                                *slot = desired_line;
-                            }
-                        }
-                    } else {
-                        // Insert right after last non-blank line in section.
-                        let mut insert_at = sec_end;
-                        while insert_at > start
-                            && lines
-                                .get(insert_at - 1)
-                                .is_some_and(|l| l.trim().is_empty())
-                        {
-                            insert_at -= 1;
-                        }
-                        lines.insert(insert_at, desired_line);
-                    }
-                } else {
-                    // Section doesn't exist yet -> append section header and option.
-                    if let Some(sec_name) = &section {
-                        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
-                            lines.push(String::new());
-                        }
-                        lines.push(format!("[{sec_name}]"));
-                    }
-                    lines.push(desired_line);
-                }
-            } else if let Some(sec_name) = &section {
-                if sec_header.is_none() {
-                    if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
-                        lines.push(String::new());
-                    }
-                    lines.push(format!("[{sec_name}]"));
-                }
-            }
-        }
-        "absent" => {
-            if let Some(opt_name) = &option {
-                if let Some(start) = sec_start {
-                    let mut to_remove = Vec::new();
-                    for idx in start..sec_end {
-                        if let Some(l) = lines.get(idx) {
-                            let trimmed = l.trim();
-                            if trimmed.starts_with('#') || trimmed.starts_with(';') {
-                                continue;
-                            }
-                            if let Some((k, _)) = trimmed.split_once('=') {
-                                if k.trim() == opt_name {
-                                    to_remove.push(idx);
-                                }
-                            } else if trimmed == opt_name {
-                                to_remove.push(idx);
-                            }
-                        }
-                    }
-                    for idx in to_remove.into_iter().rev() {
-                        lines.remove(idx);
-                    }
-                }
-            } else if let Some(hdr) = sec_header {
-                lines.drain(hdr..sec_end);
-            }
-        }
-        other => {
-            return Ok(ModuleOutput::failed(format!(
-                "invalid state '{other}' for ini_file"
-            )));
+    let mut changed = false;
+    if ini_lines.is_empty() {
+        ini_lines.push("\n".to_string());
+    }
+    if let Some(last) = ini_lines.last_mut() {
+        if last.is_empty() || !last.ends_with('\n') {
+            last.push('\n');
+            changed = true;
         }
     }
 
-    let after_text = if lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", lines.join("\n"))
-    };
+    // Match upstream `community.general.ini_file` sentinel technique for sectionless options.
+    const FAKE_SECTION_NAME: &str = "ad01e11446efb704fcdbdb21f2c43757423d91c5";
+    ini_lines.insert(0, format!("[{FAKE_SECTION_NAME}]"));
+    ini_lines.push("[".to_string());
 
-    if after_text != before_text || (!existed && create && state == "present") {
-        out.changed = true;
-        out.msg = Some(if state == "absent" {
-            "option/section removed".to_string()
+    let effective_section = raw_section
+        .as_deref()
+        .unwrap_or(FAKE_SECTION_NAME)
+        .to_string();
+
+    let mut within_section = false;
+    let mut section_start: usize = 0;
+    let mut section_end: usize = 0;
+    let mut msg = "OK".to_string();
+    let sep = if no_extra_spaces { "=" } else { " = " };
+    let mut option_no_value_present = false;
+
+    let non_blank_non_comment_re = Regex::new(r"^[ \t]*([#;].*)?$")?;
+    let sec_pat = format!(r"^\[\s*{}\s*]", regex::escape(effective_section.trim()));
+    let section_re = Regex::new(&sec_pat)?;
+
+    for (index, line) in ini_lines.iter().enumerate() {
+        if within_section && line.starts_with('[') {
+            let slice = ini_lines.get(section_start..index).unwrap_or(&[]);
+            let conds_ok = match &section_has_values {
+                Some(conds) => ini_check_section_has_values(conds, slice)?,
+                None => true,
+            };
+            if conds_ok {
+                section_end = index;
+                break;
+            } else {
+                within_section = false;
+                section_start = 0;
+                section_end = 0;
+            }
+        }
+        if section_re.is_match(strip_line_ending(line)) {
+            within_section = true;
+            section_start = index;
+        }
+    }
+
+    let before_lines: Vec<String> = ini_lines.get(0..section_start).unwrap_or(&[]).to_vec();
+    let mut section_lines: Vec<String> = ini_lines
+        .get(section_start..section_end)
+        .unwrap_or(&[])
+        .to_vec();
+    let after_lines: Vec<String> = ini_lines.get(section_end..).unwrap_or(&[]).to_vec();
+    let mut changed_lines: Vec<bool> = vec![false; section_lines.len()];
+
+    if state == "present" {
+        if let Some(ref opt) = option {
+            // Pass 1: update existing lines whose value already matches one of `values` (or no-value).
+            for index in 0..section_lines.len() {
+                let line = section_lines.get(index).cloned().unwrap_or_default();
+                if let Some(m) = ini_match_opt(opt, &line, modify_inactive_option)? {
+                    if !values.is_empty() && values.iter().any(|v| v == &m.value) {
+                        let matched_val = m.value.clone();
+                        let newline = if matched_val.is_empty() && allow_no_value {
+                            option_no_value_present = true;
+                            format!("{opt}\n")
+                        } else {
+                            format!("{opt}{sep}{matched_val}\n")
+                        };
+                        let (ch, nm) = ini_update_section_line(
+                            opt,
+                            changed,
+                            &mut section_lines,
+                            index,
+                            &mut changed_lines,
+                            ignore_spaces,
+                            newline,
+                            msg,
+                        )?;
+                        changed = ch;
+                        msg = nm;
+                        if let Some(pos) = values.iter().position(|v| v == &matched_val) {
+                            values.remove(pos);
+                        }
+                    } else if no_value_requested && allow_no_value {
+                        let newline = format!("{opt}\n");
+                        let (ch, nm) = ini_update_section_line(
+                            opt,
+                            changed,
+                            &mut section_lines,
+                            index,
+                            &mut changed_lines,
+                            ignore_spaces,
+                            newline,
+                            msg,
+                        )?;
+                        changed = ch;
+                        msg = nm;
+                        option_no_value_present = true;
+                        break;
+                    }
+                }
+            }
+
+            // Pass 2 & 3: if exclusive, replace remaining matching option lines and delete duplicates.
+            if exclusive && (!allow_no_value || !no_value_requested) {
+                if !values.is_empty() {
+                    for index in 0..section_lines.len() {
+                        if changed_lines.get(index).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let line = section_lines.get(index).cloned().unwrap_or_default();
+                        if let Some(m) = ini_match_opt(opt, &line, modify_inactive_option)? {
+                            if !(!m.comment.is_empty() && m.sep.is_empty()) {
+                                let next_val = values.remove(0);
+                                let newline = format!("{opt}{sep}{next_val}\n");
+                                let (ch, nm) = ini_update_section_line(
+                                    opt,
+                                    changed,
+                                    &mut section_lines,
+                                    index,
+                                    &mut changed_lines,
+                                    ignore_spaces,
+                                    newline,
+                                    msg,
+                                )?;
+                                changed = ch;
+                                msg = nm;
+                                if values.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Remove extra duplicate occurrences backwards (skipping section header at index 0).
+                for index in (1..section_lines.len()).rev() {
+                    if changed_lines.get(index).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let line = section_lines.get(index).cloned().unwrap_or_default();
+                    if let Some(m) = ini_match_opt(opt, &line, modify_inactive_option)? {
+                        if !(!m.comment.is_empty() && m.sep.is_empty()) {
+                            section_lines.remove(index);
+                            changed_lines.remove(index);
+                            changed = true;
+                            msg = "option changed".to_string();
+                        }
+                    }
+                }
+            }
+
+            // Pass 4: insert remaining missing option line(s) right after last non-blank/non-comment line.
+            for index in (1..=section_lines.len()).rev() {
+                let prev = section_lines
+                    .get(index - 1)
+                    .map(|l| strip_line_ending(l))
+                    .unwrap_or("");
+                if !non_blank_non_comment_re.is_match(prev) {
+                    if !values.is_empty() {
+                        for elem in values.iter().rev() {
+                            section_lines.insert(index, format!("{opt}{sep}{elem}\n"));
+                            msg = "option added".to_string();
+                            changed = true;
+                        }
+                    } else if no_value_requested && allow_no_value && !option_no_value_present {
+                        section_lines.insert(index, format!("{opt}\n"));
+                        msg = "option added".to_string();
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+        }
+    } else {
+        // state == "absent"
+        if let Some(ref opt) = option {
+            if exclusive {
+                let mut new_section_lines = Vec::with_capacity(section_lines.len());
+                let mut removed_any = false;
+                for line in &section_lines {
+                    if ini_match_opt(opt, line, false)?.is_some() {
+                        removed_any = true;
+                    } else {
+                        new_section_lines.push(line.clone());
+                    }
+                }
+                if removed_any {
+                    section_lines = new_section_lines;
+                    changed = true;
+                    msg = "option changed".to_string();
+                }
+            } else if !values.is_empty() {
+                let mut new_section_lines = Vec::with_capacity(section_lines.len());
+                let mut removed_any = false;
+                for line in &section_lines {
+                    let should_del = match ini_match_opt(opt, line, false)? {
+                        Some(m) => values.iter().any(|v| v == &m.value),
+                        None => false,
+                    };
+                    if should_del {
+                        removed_any = true;
+                    } else {
+                        new_section_lines.push(line.clone());
+                    }
+                }
+                if removed_any {
+                    section_lines = new_section_lines;
+                    changed = true;
+                    msg = "option changed".to_string();
+                }
+            }
+        } else if !section_lines.is_empty() {
+            section_lines.clear();
+            msg = "section removed".to_string();
+            changed = true;
+        }
+    }
+
+    // Reassemble `ini_lines` and strip fake top/bottom sentinels.
+    let mut assembled =
+        Vec::with_capacity(before_lines.len() + section_lines.len() + after_lines.len());
+    assembled.extend(before_lines);
+    assembled.extend(section_lines);
+    assembled.extend(after_lines);
+    if !assembled.is_empty() {
+        assembled.remove(0);
+    }
+    if !assembled.is_empty() {
+        assembled.pop();
+    }
+
+    if !within_section && state == "present" {
+        assembled.push(format!("[{effective_section}]\n"));
+        msg = "section and option added".to_string();
+        if let Some(ref conds) = section_has_values {
+            for cond in conds {
+                if option.as_deref() != Some(cond.option.as_str()) {
+                    if !cond.values.is_empty() {
+                        for v in &cond.values {
+                            assembled.push(format!("{}{sep}{v}\n", cond.option));
+                        }
+                    } else if allow_no_value {
+                        assembled.push(format!("{}\n", cond.option));
+                    }
+                } else if !exclusive {
+                    for v in &cond.values {
+                        if !values.contains(v) {
+                            values.push(v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref opt) = option {
+            if !values.is_empty() {
+                for v in &values {
+                    assembled.push(format!("{opt}{sep}{v}\n"));
+                }
+            } else if allow_no_value {
+                assembled.push(format!("{opt}\n"));
+            } else {
+                msg = "only section added".to_string();
+            }
         } else {
-            "option/section changed".to_string()
-        });
+            msg = "only section added".to_string();
+        }
+        changed = true;
+    }
+
+    let after_text = assembled.concat();
+    out.msg = Some(msg);
+
+    if changed {
+        out.changed = true;
         if ctx.diff_mode {
             out.diff = Some(compute_unified_diff(
                 &format!("before: {raw_path}"),
@@ -2577,58 +3087,40 @@ fn mod_ini_file(
         }
         if !ctx.check_mode {
             if backup && existed {
-                let backup_path = format_backup_path(&raw_path);
-                write_target_bytes(&backup_path, before_text.as_bytes(), None, ctx)?;
+                let backup_path = format_backup_path(&effective_write_path);
+                let existing_mode = if ctx.transport.is_none() {
+                    resolve_target_path(&effective_write_path, ctx.target_root, ctx.base_dir)
+                        .ok()
+                        .and_then(|p| current_mode(&p).ok())
+                } else {
+                    None
+                };
+                write_target_bytes(&backup_path, before_text.as_bytes(), existing_mode, ctx)?;
                 out.data
                     .insert("backup_file".to_string(), Value::String(backup_path));
             }
-            write_target_bytes(&raw_path, after_text.as_bytes(), desired_mode, ctx)?;
+            if !follow && ctx.transport.is_none() {
+                let target =
+                    resolve_target_path(&effective_write_path, ctx.target_root, ctx.base_dir)?;
+                if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                    fs::remove_file(&target)
+                        .map_err(|e| AnsibleError::io(target.display().to_string(), e))?;
+                }
+            }
+            write_target_bytes(
+                &effective_write_path,
+                after_text.as_bytes(),
+                desired_mode,
+                ctx,
+            )?;
         }
     } else if let Some(mode) = desired_mode {
-        if ensure_target_mode(&raw_path, mode, ctx)? {
+        if ensure_target_mode(&effective_write_path, mode, ctx)? {
             out.changed = true;
         }
     }
 
     Ok(out)
-}
-
-fn find_ini_section(
-    lines: &[String],
-    section: Option<&str>,
-) -> (Option<usize>, Option<usize>, usize) {
-    let Some(target_sec) = section else {
-        // Sectionless top-level options: [0 .. first_section_header)
-        let first_hdr = lines
-            .iter()
-            .position(|l| {
-                let t = l.trim();
-                t.starts_with('[') && t.ends_with(']')
-            })
-            .unwrap_or(lines.len());
-        return (None, Some(0), first_hdr);
-    };
-
-    let want_hdr = format!("[{target_sec}]");
-    let mut header_idx = None;
-    let mut end_idx = lines.len();
-    for (idx, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            if header_idx.is_some() {
-                end_idx = idx;
-                break;
-            }
-            if t == want_hdr {
-                header_idx = Some(idx);
-            }
-        }
-    }
-
-    match header_idx {
-        Some(h) => (Some(h), Some(h + 1), end_idx),
-        None => (None, None, lines.len()),
-    }
 }
 
 // ---------- Module: tempfile ----------
@@ -7454,7 +7946,10 @@ fn mod_known_hosts(
                 exact_found = true;
                 break;
             }
-            if found.marker == new_parsed.marker && found.key_type == new_parsed.key_type {
+            if found.marker.is_none()
+                && new_parsed.marker.is_none()
+                && found.key_type == new_parsed.key_type
+            {
                 replace_idx = Some(idx);
                 break;
             }
@@ -7488,10 +7983,18 @@ fn mod_known_hosts(
                 if !known_host_field_matches(&found.host_field, &host) {
                     continue;
                 }
-                if found.marker == target_parsed.marker
-                    && found.key_type == target_parsed.key_type
-                    && found.pubkey == target_parsed.pubkey
-                {
+                // Match upstream `known_hosts.py::search_for_host_key`:
+                // - `@cert-authority` / `@revoked` entries require exact (marker, key_type, pubkey).
+                // - Unmarked entries match exact key OR same key_type for the host.
+                if found.marker.is_some() || target_parsed.marker.is_some() {
+                    if found.marker == target_parsed.marker
+                        && found.key_type == target_parsed.key_type
+                        && found.pubkey == target_parsed.pubkey
+                    {
+                        idx_to_remove = Some(idx);
+                        break;
+                    }
+                } else if found.key_type == target_parsed.key_type {
                     idx_to_remove = Some(idx);
                     break;
                 }
@@ -10772,5 +11275,486 @@ fn mod_synchronize(
     if ctx.diff_mode && changed {
         out.diff = Some(msg_body);
     }
+    Ok(out)
+}
+
+// ---------- Module: mount (`ansible.posix.mount`) ----------
+
+fn escape_fstab_field(v: &str) -> String {
+    v.replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('&', "\\046")
+}
+
+/// `ansible.posix.mount`: idempotent `/etc/fstab` (or custom `fstab:`) entry management
+/// (`present`, `absent`, `absent_from_fstab`, plus live `mounted`/`unmounted`/`remounted`/`ephemeral`),
+/// supporting `path`, `src`, `fstype`, `opts`, `opts_no_log`, `dump`, `passno`, `boot`, `backup`,
+/// `--check`, `--diff`, and both local and SSH transport.
+fn mod_mount(
+    args: &Map<String, Value>,
+    ctx: &ModuleContext<'_>,
+) -> Result<ModuleOutput, AnsibleError> {
+    let Some(raw_name) = get_str_arg(args, &["path", "name"]).filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(ModuleOutput::failed(
+            "mount module requires 'path' (or 'name')".to_string(),
+        ));
+    };
+    let Some(state) = get_str_arg(args, &["state"]).filter(|s| !s.trim().is_empty()) else {
+        return Ok(ModuleOutput::failed(
+            "mount module requires 'state'".to_string(),
+        ));
+    };
+    if !matches!(
+        state.as_str(),
+        "absent"
+            | "absent_from_fstab"
+            | "mounted"
+            | "present"
+            | "unmounted"
+            | "remounted"
+            | "ephemeral"
+    ) {
+        return Ok(ModuleOutput::failed(format!(
+            "mount: invalid state '{state}'"
+        )));
+    }
+
+    let raw_src = args
+        .get("src")
+        .filter(|v| !v.is_null())
+        .map(value_to_string)
+        .filter(|s| !s.is_empty());
+    let raw_fstype = args
+        .get("fstype")
+        .filter(|v| !v.is_null())
+        .map(value_to_string)
+        .filter(|s| !s.is_empty());
+    if matches!(state.as_str(), "present" | "mounted" | "ephemeral")
+        && (raw_src.is_none() || raw_fstype.is_none())
+    {
+        return Ok(ModuleOutput::failed(format!(
+            "state is {state} but all of the following are missing: src, fstype"
+        )));
+    }
+
+    let raw_fstab = get_str_arg(args, &["fstab"]).unwrap_or_else(|| "/etc/fstab".to_string());
+    let boot = get_bool_arg(args, "boot", true);
+    let backup = get_bool_arg(args, "backup", false);
+    let opts_no_log = get_bool_arg(args, "opts_no_log", false);
+    let dump = args
+        .get("dump")
+        .filter(|v| !v.is_null())
+        .map(value_to_string)
+        .unwrap_or_else(|| "0".to_string());
+    let passno = args
+        .get("passno")
+        .filter(|v| !v.is_null())
+        .map(value_to_string)
+        .unwrap_or_else(|| "0".to_string());
+
+    let mut effective_opts = args
+        .get("opts")
+        .filter(|v| !v.is_null())
+        .map(value_to_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "defaults".to_string());
+    let mut boot_str = "yes".to_string();
+    if !boot {
+        boot_str = "no".to_string();
+        let mut opt_parts: Vec<&str> = effective_opts.split(',').collect();
+        opt_parts.push("noauto");
+        effective_opts = opt_parts.join(",");
+    }
+
+    let escaped_name = escape_fstab_field(&raw_name);
+    let escaped_src = raw_src.as_deref().map(escape_fstab_field);
+    let escaped_fstype = raw_fstype.as_deref().map(escape_fstab_field);
+    let escaped_opts = escape_fstab_field(&effective_opts);
+    let escaped_dump = escape_fstab_field(&dump);
+    let escaped_passno = escape_fstab_field(&passno);
+
+    let existing_bytes = if state != "ephemeral" {
+        read_target_bytes(&raw_fstab, ctx)?
+    } else {
+        None
+    };
+    let fstab_existed = existing_bytes.is_some();
+    let existing_content = existing_bytes
+        .as_ref()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+
+    let mut out = ModuleOutput::ok();
+    out.data
+        .insert("name".to_string(), Value::String(raw_name.clone()));
+    out.data
+        .insert("fstab".to_string(), Value::String(raw_fstab.clone()));
+    out.data.insert("boot".to_string(), Value::String(boot_str));
+    out.data
+        .insert("dump".to_string(), Value::String(dump.clone()));
+    out.data
+        .insert("passno".to_string(), Value::String(passno.clone()));
+    if !opts_no_log {
+        out.data
+            .insert("opts".to_string(), Value::String(effective_opts.clone()));
+    }
+    if let Some(ref s) = raw_src {
+        out.data.insert("src".to_string(), Value::String(s.clone()));
+    }
+    if let Some(ref fs_t) = raw_fstype {
+        out.data
+            .insert("fstype".to_string(), Value::String(fs_t.clone()));
+    }
+    out.data
+        .insert("backup_file".to_string(), Value::String(String::new()));
+
+    // Helper: update or insert entry in `fstab` matching upstream `_set_mount_save_old()`.
+    let compute_set_mount = |content: &str| -> (String, bool) {
+        let esc_src = escaped_src.as_deref().unwrap_or("");
+        let esc_fs = escaped_fstype.as_deref().unwrap_or("");
+        let desired_line = format!(
+            "{esc_src} {escaped_name} {esc_fs} {escaped_opts} {escaped_dump} {escaped_passno}\n"
+        );
+        let mut to_write: Vec<String> = Vec::new();
+        let mut exists = false;
+        let mut changed = false;
+
+        for raw_line in split_lines_keepends(content) {
+            let line = if raw_line.ends_with('\n') {
+                raw_line
+            } else {
+                format!("{raw_line}\n")
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                to_write.push(line);
+                continue;
+            }
+            let active_part = line.split('#').next().unwrap_or("");
+            let fields: Vec<&str> = active_part.split_whitespace().collect();
+            if !matches!(fields.len(), 4..=6) {
+                to_write.push(line);
+                continue;
+            }
+            let ld_src = fields.first().copied().unwrap_or("");
+            let ld_name = fields.get(1).copied().unwrap_or("");
+            let ld_fs = fields.get(2).copied().unwrap_or("");
+            let ld_opts = fields.get(3).copied().unwrap_or("");
+            // Note: on Linux, 4/5-field fstab lines omit dump/passno; upstream fills int 0
+            // which compares unequal to string `'0'`, canonicalizing to a 6-field entry.
+            let ld_dump = fields.get(4).copied();
+            let ld_passno = fields.get(5).copied();
+
+            let swap_src_mismatch = raw_src
+                .as_deref()
+                .is_some_and(|rs| ld_name == "none" && ld_fs == "swap" && ld_src != rs);
+            if ld_name != escaped_name || swap_src_mismatch {
+                to_write.push(line);
+                continue;
+            }
+
+            exists = true;
+            let row_differs = ld_src != esc_src
+                || ld_fs != esc_fs
+                || ld_opts != escaped_opts.as_str()
+                || ld_dump != Some(escaped_dump.as_str())
+                || ld_passno != Some(escaped_passno.as_str());
+            if row_differs {
+                changed = true;
+                to_write.push(desired_line.clone());
+            } else {
+                to_write.push(line);
+            }
+        }
+
+        if !exists {
+            to_write.push(desired_line);
+            changed = true;
+        }
+        (to_write.concat(), changed)
+    };
+
+    // Helper: remove matching entry from `fstab` matching upstream `unset_mount()`.
+    let compute_unset_mount = |content: &str| -> (String, bool) {
+        let mut to_write: Vec<String> = Vec::new();
+        let mut changed = false;
+        for line in split_lines_keepends(content) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                to_write.push(line);
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split_whitespace().collect();
+            if fields.len() != 6 {
+                to_write.push(line);
+                continue;
+            }
+            let ld_src = fields.first().copied().unwrap_or("");
+            let ld_name = fields.get(1).copied().unwrap_or("");
+            let ld_fs = fields.get(2).copied().unwrap_or("");
+            let swap_src_mismatch = raw_src
+                .as_deref()
+                .is_some_and(|rs| ld_name == "none" && ld_fs == "swap" && ld_src != rs);
+            if ld_name != escaped_name || swap_src_mismatch {
+                to_write.push(line);
+                continue;
+            }
+            changed = true;
+        }
+        (to_write.concat(), changed)
+    };
+
+    let write_fstab_checked =
+        |new_content: &str, out: &mut ModuleOutput| -> Result<(), AnsibleError> {
+            if backup && fstab_existed {
+                let backup_path = format_backup_path(&raw_fstab);
+                let existing_mode = if ctx.transport.is_none() {
+                    resolve_target_path(&raw_fstab, ctx.target_root, ctx.base_dir)
+                        .ok()
+                        .and_then(|p| current_mode(&p).ok())
+                } else {
+                    None
+                };
+                write_target_bytes(
+                    &backup_path,
+                    existing_content.as_bytes(),
+                    existing_mode,
+                    ctx,
+                )?;
+                out.data
+                    .insert("backup_file".to_string(), Value::String(backup_path));
+            }
+            write_target_bytes(&raw_fstab, new_content.as_bytes(), None, ctx)
+        };
+
+    // Match upstream `mount.py` lines 855-860: ensure `fstab` exists when not `ephemeral`
+    // and not in `--check` mode.
+    if state != "ephemeral" && !fstab_existed && !ctx.check_mode {
+        write_target_bytes(&raw_fstab, b"", None, ctx)?;
+    }
+
+    match state.as_str() {
+        "present" => {
+            let (new_content, changed) = compute_set_mount(&existing_content);
+            if changed {
+                out.changed = true;
+                if ctx.diff_mode {
+                    out.diff = Some(compute_unified_diff(
+                        &format!("before: {raw_fstab}"),
+                        &existing_content,
+                        &format!("after: {raw_fstab}"),
+                        &new_content,
+                    ));
+                }
+                if !ctx.check_mode {
+                    write_fstab_checked(&new_content, &mut out)?;
+                }
+            }
+        }
+        "absent_from_fstab" => {
+            let (new_content, changed) = compute_unset_mount(&existing_content);
+            if changed {
+                out.changed = true;
+                if ctx.diff_mode {
+                    out.diff = Some(compute_unified_diff(
+                        &format!("before: {raw_fstab}"),
+                        &existing_content,
+                        &format!("after: {raw_fstab}"),
+                        &new_content,
+                    ));
+                }
+                if !ctx.check_mode {
+                    write_fstab_checked(&new_content, &mut out)?;
+                }
+            }
+        }
+        "absent" => {
+            let (new_content, changed) = compute_unset_mount(&existing_content);
+            if changed {
+                out.changed = true;
+                if ctx.diff_mode {
+                    out.diff = Some(compute_unified_diff(
+                        &format!("before: {raw_fstab}"),
+                        &existing_content,
+                        &format!("after: {raw_fstab}"),
+                        &new_content,
+                    ));
+                }
+                if !ctx.check_mode {
+                    write_fstab_checked(&new_content, &mut out)?;
+                    // Remove empty mountpoint directory if it exists on target (matching upstream `mount.py`).
+                    if let Some(transport) = ctx.transport {
+                        let st = transport.stat_path(
+                            Path::new(&raw_name),
+                            false,
+                            ctx.use_become,
+                            ctx.become_user,
+                        )?;
+                        if st.exists && st.isdir {
+                            let res = transport.exec_argv(
+                                &["rmdir".to_string(), raw_name.clone()],
+                                None,
+                                ctx.use_become,
+                                ctx.become_user,
+                            )?;
+                            if res.rc != 0 {
+                                return Ok(ModuleOutput::failed(format!(
+                                    "Error rmdir {raw_name}: {}{}",
+                                    res.stdout, res.stderr
+                                )));
+                            }
+                        }
+                    } else {
+                        let mp_target =
+                            resolve_target_path(&raw_name, ctx.target_root, ctx.base_dir)?;
+                        if mp_target.is_dir() {
+                            fs::remove_dir(&mp_target).map_err(|e| {
+                                AnsibleError::module(
+                                    "mount",
+                                    format!("Error rmdir {raw_name}: {e}"),
+                                )
+                            })?;
+                        }
+                    }
+                }
+            }
+        }
+        "mounted" => {
+            let (new_content, fstab_changed) = compute_set_mount(&existing_content);
+            out.changed = true;
+            if ctx.diff_mode && fstab_changed {
+                out.diff = Some(compute_unified_diff(
+                    &format!("before: {raw_fstab}"),
+                    &existing_content,
+                    &format!("after: {raw_fstab}"),
+                    &new_content,
+                ));
+            }
+            if !ctx.check_mode {
+                if fstab_changed {
+                    write_fstab_checked(&new_content, &mut out)?;
+                }
+                if ctx.target_root.is_none() {
+                    let mut argv = vec!["mount".to_string()];
+                    if raw_fstab != "/etc/fstab" {
+                        argv.push("-T".to_string());
+                        argv.push(raw_fstab.clone());
+                    }
+                    argv.push(raw_name.clone());
+                    let res = if let Some(transport) = ctx.transport {
+                        transport.mkdir_all(
+                            Path::new(&raw_name),
+                            None,
+                            ctx.use_become,
+                            ctx.become_user,
+                        )?;
+                        transport.exec_argv(&argv, None, ctx.use_become, ctx.become_user)?
+                    } else {
+                        let _ = fs::create_dir_all(&raw_name);
+                        let o = Command::new("mount")
+                            .args(argv.get(1..).unwrap_or(&[]))
+                            .output()
+                            .map_err(|e| {
+                                AnsibleError::module("mount", format!("mount exec failed: {e}"))
+                            })?;
+                        crate::ssh::CommandResult {
+                            rc: o.status.code().unwrap_or(-1),
+                            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+                            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+                        }
+                    };
+                    if res.rc != 0 {
+                        if fstab_changed {
+                            let _ = write_target_bytes(
+                                &raw_fstab,
+                                existing_content.as_bytes(),
+                                None,
+                                ctx,
+                            );
+                        }
+                        return Ok(ModuleOutput::failed(format!(
+                            "Error mounting {raw_name}: {}{}",
+                            res.stdout, res.stderr
+                        )));
+                    }
+                }
+            }
+        }
+        "unmounted" => {
+            if !ctx.check_mode && ctx.target_root.is_none() {
+                let argv = vec!["umount".to_string(), raw_name.clone()];
+                let res = if let Some(transport) = ctx.transport {
+                    transport.exec_argv(&argv, None, ctx.use_become, ctx.become_user)?
+                } else {
+                    let o = Command::new("umount")
+                        .arg(&raw_name)
+                        .output()
+                        .map_err(|e| {
+                            AnsibleError::module("mount", format!("umount exec failed: {e}"))
+                        })?;
+                    crate::ssh::CommandResult {
+                        rc: o.status.code().unwrap_or(-1),
+                        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+                    }
+                };
+                if res.rc == 0 {
+                    out.changed = true;
+                }
+            }
+        }
+        "remounted" | "ephemeral" => {
+            out.changed = true;
+            if !ctx.check_mode && ctx.target_root.is_none() {
+                let mut argv = vec!["mount".to_string()];
+                if state == "remounted" {
+                    let ropts = if effective_opts == "defaults" {
+                        "remount".to_string()
+                    } else {
+                        format!("remount,{effective_opts}")
+                    };
+                    argv.push("-o".to_string());
+                    argv.push(ropts);
+                    if raw_fstab != "/etc/fstab" {
+                        argv.push("-T".to_string());
+                        argv.push(raw_fstab.clone());
+                    }
+                } else {
+                    argv.push("-t".to_string());
+                    argv.push(raw_fstype.clone().unwrap_or_default());
+                    if effective_opts != "defaults" {
+                        argv.push("-o".to_string());
+                        argv.push(effective_opts.clone());
+                    }
+                    argv.push(raw_src.clone().unwrap_or_default());
+                }
+                argv.push(raw_name.clone());
+                let res = if let Some(transport) = ctx.transport {
+                    transport.exec_argv(&argv, None, ctx.use_become, ctx.become_user)?
+                } else {
+                    let o = Command::new("mount")
+                        .args(argv.get(1..).unwrap_or(&[]))
+                        .output()
+                        .map_err(|e| {
+                            AnsibleError::module("mount", format!("mount exec failed: {e}"))
+                        })?;
+                    crate::ssh::CommandResult {
+                        rc: o.status.code().unwrap_or(-1),
+                        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+                    }
+                };
+                if res.rc != 0 {
+                    return Ok(ModuleOutput::failed(format!(
+                        "Error mounting {raw_name}: {}{}",
+                        res.stdout, res.stderr
+                    )));
+                }
+            }
+        }
+        _ => {}
+    }
+
     Ok(out)
 }

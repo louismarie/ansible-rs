@@ -1,0 +1,26 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_dirs": [
+    "etc"
+  ],
+  "playbook": "- name: Create and populate INI config from scratch\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Create app.ini with server section and mode 0640\n      community.general.ini_file:\n        path: /etc/app.ini\n        section: server\n        option: bind\n        value: 127.0.0.1:8080\n        mode: '0640'\n    - name: Add workers option to server section\n      community.general.ini_file:\n        path: /etc/app.ini\n        section: server\n        option: workers\n        value: '4'\n        mode: '0640'\n    - name: Add compact metrics section with no_extra_spaces\n      community.general.ini_file:\n        path: /etc/app.ini\n        section: metrics\n        option: enabled\n        value: 'true'\n        no_extra_spaces: true\n        mode: '0640'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 3,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/app.ini": {
+      "exists": true,
+      "mode": "0640",
+      "content": "\n[server]\nbind = 127.0.0.1:8080\nworkers = 4\n[metrics]\nenabled=true\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

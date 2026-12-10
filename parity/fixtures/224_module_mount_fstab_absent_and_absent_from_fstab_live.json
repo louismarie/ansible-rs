@@ -1,0 +1,21 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/fstab": "# Header\n/dev/sda1 / ext4 defaults 0 1\n/dev/sdc1 /mnt/old_a ext4 defaults 0 2\n/dev/sdd1 /mnt/old_b xfs ro 0 0\ntmpfs /mnt/cache tmpfs size=512M 0 0\n"
+  },
+  "playbook": "- name: Remove fstab entries via absent and absent_from_fstab\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Remove /mnt/old_a with state=absent\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: /mnt/old_a\n        state: absent\n    - name: Remove /mnt/old_b with state=absent_from_fstab\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: /mnt/old_b\n        state: absent_from_fstab\n    - name: Removing nonexistent /mnt/missing is idempotent no-op\n      ansible.posix.mount:\n        fstab: /etc/fstab\n        path: /mnt/missing\n        state: absent_from_fstab\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/fstab": {
+      "exists": true,
+      "content": "# Header\n/dev/sda1 / ext4 defaults 0 1\ntmpfs /mnt/cache tmpfs size=512M 0 0\n"
+    }
+  },
+  "verify_idempotent": true
+}

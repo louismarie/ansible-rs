@@ -1,0 +1,22 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_files": {
+    "etc/my.cnf": "top_key = old\n\n[mysqld]\nport = 3306\n\n[legacy]\ndrop_me = 1\n"
+  },
+  "playbook": "- name: Sectionless, allow_no_value, absent section, and create=false rescue\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Update sectionless top-level key\n      community.general.ini_file:\n        path: /etc/my.cnf\n        section: null\n        option: top_key\n        value: active\n    - name: Add bare flag without value in mysqld\n      community.general.ini_file:\n        path: /etc/my.cnf\n        section: mysqld\n        option: skip-name-resolve\n        allow_no_value: true\n    - name: Create empty client section with allow_no_value\n      community.general.ini_file:\n        path: /etc/my.cnf\n        section: client\n        allow_no_value: true\n    - name: Remove entire legacy section\n      community.general.ini_file:\n        path: /etc/my.cnf\n        section: legacy\n        state: absent\n    - name: Rescue create=false on missing file\n      block:\n        - name: Fail when create=false and file missing\n          community.general.ini_file:\n            path: /etc/does_not_exist.ini\n            section: app\n            option: k\n            value: v\n            create: false\n      rescue:\n        - name: Mark missing-file rescue\n          ansible.builtin.set_fact:\n            missing_rescued: true\n    - name: Assert missing-file error was rescued\n      ansible.builtin.assert:\n        that:\n          - missing_rescued\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 6,
+      "changed": 4,
+      "failed": 0,
+      "rescued": 1
+    }
+  },
+  "expected_files": {
+    "etc/my.cnf": {
+      "exists": true,
+      "content": "top_key = active\n\n[mysqld]\nport = 3306\nskip-name-resolve\n\n[client]\n"
+    }
+  },
+  "verify_idempotent": true
+}

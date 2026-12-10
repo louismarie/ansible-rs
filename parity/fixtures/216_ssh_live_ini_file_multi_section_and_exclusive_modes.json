@@ -1,0 +1,8 @@
+{
+  "inventory": "[targets]\nsshnode ansible_host=127.0.0.1 ansible_user=deploy\n",
+  "live_ssh_container": true,
+  "playbook": "- name: Live Docker OpenSSH community.general.ini_file parity\n  hosts: targets\n  gather_facts: false\n  tasks:\n    - name: Ensure remote directory\n      ansible.builtin.file:\n        path: \"{{ ssh_root }}\"\n        state: directory\n        mode: '0755'\n    - name: Seed remote INI file\n      ansible.builtin.copy:\n        content: \"[app]\\n# debug = true\\nport = 8000\\n\"\n        dest: \"{{ ssh_root }}/service.ini\"\n        mode: '0640'\n        force: false\n    - name: Uncomment debug and update port over SSH\n      community.general.ini_file:\n        path: \"{{ ssh_root }}/service.ini\"\n        section: app\n        option: \"{{ item.opt }}\"\n        value: \"{{ item.val }}\"\n        mode: '0640'\n      loop:\n        - { opt: debug, val: 'false' }\n        - { opt: port, val: '9000' }\n    - name: Add multi-value hosts with exclusive=false over SSH\n      community.general.ini_file:\n        path: \"{{ ssh_root }}/service.ini\"\n        section: cluster\n        option: node\n        values: ['n1', 'n2']\n        exclusive: false\n        no_extra_spaces: true\n        mode: '0640'\n    - name: Add bare feature flag with allow_no_value over SSH\n      community.general.ini_file:\n        path: \"{{ ssh_root }}/service.ini\"\n        section: app\n        option: tls_strict\n        allow_no_value: true\n        mode: '0640'\n",
+  "expected_mock_ssh_files": [
+    "/srv/app/service.ini"
+  ]
+}

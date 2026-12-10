@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/php.ini": "[PHP]\n; memory_limit = 128M\n# max_exec = 30\nexpose_php=Off\n"
+  },
+  "playbook": "- name: Test modify_inactive_option and ignore_spaces\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Uncomment and update memory_limit (modify_inactive_option=true default)\n      community.general.ini_file:\n        path: /etc/php.ini\n        section: PHP\n        option: memory_limit\n        value: 512M\n    - name: Leave commented max_exec untouched and append active line\n      community.general.ini_file:\n        path: /etc/php.ini\n        section: PHP\n        option: max_exec\n        value: '60'\n        modify_inactive_option: false\n    - name: Preserve compact expose_php=Off without change via ignore_spaces=true\n      community.general.ini_file:\n        path: /etc/php.ini\n        section: PHP\n        option: expose_php\n        value: 'Off'\n        ignore_spaces: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/php.ini": {
+      "exists": true,
+      "content": "[PHP]\nmemory_limit = 512M\n# max_exec = 30\nexpose_php=Off\nmax_exec = 60\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

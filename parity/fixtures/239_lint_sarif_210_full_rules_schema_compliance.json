@@ -1,0 +1,51 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "sarif_lint_checks": [
+    {
+      "file_name": "deploy_dirty.yml",
+      "yaml": "---\n- name: Playbook triggering all SARIF 2.1.0 rules\n  hosts: all\n  vars:\n    service_credential: \"plain-demo-secret\"\n    admin_password: \"demo-pass-123\"\n  tasks:\n    - ansible.builtin.copy:\n        content: \"ok\\n\"\n        dest: /etc/unpinned.conf\n    - name: Unquoted decimal mode on template\n      ansible.builtin.template:\n        src: app.j2\n        dest: /etc/app.conf\n        mode: 644\n    - name: World-writable directory mode on file\n      ansible.builtin.file:\n        path: /var/app/data\n        state: directory\n        mode: '0777'\n    - name: Command without creates or changed_when and risky ignore_errors\n      ansible.builtin.command: /usr/bin/id\n      ignore_errors: true\n    - name: Plain shell without shell features\n      ansible.builtin.shell: /usr/bin/uptime\n      when: yes\n",
+      "expect_passed": false,
+      "expect_strict_passed": false,
+      "expected_rules": [
+        "unnamed-task",
+        "risky-file-permissions",
+        "no-changed-when",
+        "ignore-errors",
+        "hardcoded-secret",
+        "command-instead-of-shell",
+        "when-truthy"
+      ],
+      "forbidden_rules": [
+        "syntax-error"
+      ],
+      "expected_levels": {
+        "hardcoded-secret": "error",
+        "unnamed-task": "warning",
+        "risky-file-permissions": "warning",
+        "ignore-errors": "warning",
+        "no-changed-when": "note"
+      },
+      "expected_exit_code": 2,
+      "expected_strict_exit_code": 2
+    },
+    {
+      "file_name": "note_only.yml",
+      "yaml": "---\n- name: Playbook with only no-changed-when note\n  hosts: all\n  gather_facts: false\n  tasks:\n    - name: Shell pipe without creates or changed_when\n      ansible.builtin.shell: \"cat /etc/hosts | wc -l\"\n",
+      "expect_passed": true,
+      "expect_strict_passed": false,
+      "expected_rules": [
+        "no-changed-when"
+      ],
+      "forbidden_rules": [
+        "command-instead-of-shell",
+        "hardcoded-secret",
+        "ignore-errors"
+      ],
+      "expected_levels": {
+        "no-changed-when": "note"
+      },
+      "expected_exit_code": 0,
+      "expected_strict_exit_code": 2
+    }
+  ]
+}

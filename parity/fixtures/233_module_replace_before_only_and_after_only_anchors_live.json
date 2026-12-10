@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/anchors.conf": "K=old\n# SPLIT\nK=old\n# SPLIT\nK=keep\n# TAIL\nT=old\n"
+  },
+  "playbook": "- name: Test before-only (greedy), after-only, and unmatched anchors\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Replace K=old before last # SPLIT (greedy before-only)\n      ansible.builtin.replace:\n        path: /etc/anchors.conf\n        before: '# SPLIT'\n        regexp: '^K=old$'\n        replace: 'K=new'\n    - name: Replace T=old after # TAIL (after-only)\n      ansible.builtin.replace:\n        path: /etc/anchors.conf\n        after: '# TAIL'\n        regexp: '^T=old$'\n        replace: 'T=done'\n    - name: Unmatched after/before anchor returns changed=false\n      ansible.builtin.replace:\n        path: /etc/anchors.conf\n        after: '# NONEXISTENT'\n        regexp: '^K=new$'\n        replace: 'K=broken'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 3,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/anchors.conf": {
+      "exists": true,
+      "content": "K=new\n# SPLIT\nK=new\n# SPLIT\nK=keep\n# TAIL\nT=done\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

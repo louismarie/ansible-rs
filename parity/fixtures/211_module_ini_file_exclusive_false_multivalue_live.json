@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/acl.ini": "[firewall]\nallow = 10.0.0.1\nallow = 10.0.0.99\n"
+  },
+  "playbook": "- name: Manage multi-value INI entries with exclusive=false\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Add two more allow entries using values list\n      community.general.ini_file:\n        path: /etc/acl.ini\n        section: firewall\n        option: allow\n        values:\n          - 10.0.0.2\n          - 10.0.0.3\n        exclusive: false\n    - name: Remove only obsolete 10.0.0.99 leaving other allow lines\n      community.general.ini_file:\n        path: /etc/acl.ini\n        section: firewall\n        option: allow\n        value: 10.0.0.99\n        exclusive: false\n        state: absent\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/acl.ini": {
+      "exists": true,
+      "content": "[firewall]\nallow = 10.0.0.1\nallow = 10.0.0.2\nallow = 10.0.0.3\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}

@@ -1,0 +1,26 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "preseed_dirs": [
+    "etc/sub"
+  ],
+  "preseed_files": {
+    "etc/dest.txt": "ver=1\n"
+  },
+  "playbook": "- name: Replace destfile alias, mode, and error handling\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Replace using destfile alias and mode 0640\n      ansible.builtin.replace:\n        destfile: /etc/dest.txt\n        regexp: '^ver=1$'\n        replace: 'ver=2'\n        mode: '0640'\n    - name: Rescue directory target error\n      block:\n        - name: Fail when path is a directory\n          ansible.builtin.replace:\n            path: /etc/sub\n            regexp: 'a'\n            replace: 'b'\n      rescue:\n        - name: Record dir failure\n          ansible.builtin.set_fact:\n            dir_err: true\n    - name: Rescue missing file error\n      block:\n        - name: Fail when path does not exist\n          ansible.builtin.replace:\n            path: /etc/nope.txt\n            regexp: 'a'\n            replace: 'b'\n      rescue:\n        - name: Record missing failure\n          ansible.builtin.set_fact:\n            miss_err: true\n    - name: Assert both errors caught\n      ansible.builtin.assert:\n        that:\n          - dir_err\n          - miss_err\n        quiet: true\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 4,
+      "changed": 1,
+      "failed": 0,
+      "rescued": 2
+    }
+  },
+  "expected_files": {
+    "etc/dest.txt": {
+      "exists": true,
+      "mode": "0640",
+      "content": "ver=2\n"
+    }
+  },
+  "verify_idempotent": true
+}

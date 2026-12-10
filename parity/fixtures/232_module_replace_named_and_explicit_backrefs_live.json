@@ -1,0 +1,25 @@
+{
+  "inventory": "[local]\nlocalhost\n",
+  "options": {
+    "diff_mode": true
+  },
+  "preseed_files": {
+    "etc/sshd_snippet": "ListenAddress 192.168.1.5\nPort 22\nBanner /etc/issue\n"
+  },
+  "playbook": "- name: Named groups, explicit positional backrefs, and literal dollar\n  hosts: localhost\n  gather_facts: false\n  tasks:\n    - name: Rewrite ListenAddress using named group and \\g<dctv>\n      ansible.builtin.replace:\n        path: /etc/sshd_snippet\n        regexp: '^(?P<dctv>ListenAddress[ ]+)192\\.168\\.1\\.5$'\n        replace: '\\g<dctv>0.0.0.0'\n    - name: Rewrite Port using \\g<1> followed by digits and literal $\n      ansible.builtin.replace:\n        path: /etc/sshd_snippet\n        regexp: '^(Port )22$'\n        replace: '\\g<1>2200 # $ssh_port'\n",
+  "expected_recap": {
+    "localhost": {
+      "ok": 2,
+      "changed": 2,
+      "failed": 0
+    }
+  },
+  "expected_files": {
+    "etc/sshd_snippet": {
+      "exists": true,
+      "content": "ListenAddress 0.0.0.0\nPort 2200 # $ssh_port\nBanner /etc/issue\n"
+    }
+  },
+  "verify_check_diff": true,
+  "verify_idempotent": true
+}
