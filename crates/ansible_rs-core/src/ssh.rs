@@ -214,7 +214,7 @@ fi"
         let path_str = remote_path.display().to_string();
         validate_no_nul(&path_str, "set_mode")?;
         let escaped = shell_escape(&path_str);
-        let cmd = format!("chmod {:04o} -- {escaped}", mode & 0o7777);
+        let cmd = format!("chmod -- {:04o} {escaped}", mode & 0o7777);
         let res = self.exec_command(&cmd, None, use_become, become_user)?;
         if res.rc != 0 {
             return Err(AnsibleError::Ssh(format!(
@@ -260,7 +260,7 @@ for d in reversed(to_mk):
                 format!(
                     "if command -v python3 >/dev/null 2>&1; then \
 python3 -c {escaped_py} {escaped} {:04o}; \
-else mkdir -p -- {escaped} && chmod {:04o} -- {escaped}; fi",
+else mkdir -p -- {escaped} && chmod -- {:04o} {escaped}; fi",
                     m & 0o7777,
                     m & 0o7777
                 )
@@ -349,7 +349,7 @@ else mkdir -p -- {escaped} && chmod {:04o} -- {escaped}; fi",
             .map(|p| format!("mkdir -p -- {} && ", shell_escape(&p.display().to_string())))
             .unwrap_or_default();
         let chmod_cmd = mode
-            .map(|m| format!(" && chmod {:04o} -- {escaped}", m & 0o7777))
+            .map(|m| format!(" && chmod -- {:04o} {escaped}", m & 0o7777))
             .unwrap_or_default();
         let cmd = format!("{parent_cmd}touch -- {escaped}{chmod_cmd}");
         let res = self.exec_command(&cmd, None, use_become, become_user)?;
@@ -1014,9 +1014,9 @@ impl SshTransport {
             .map(|p| format!("mkdir -p -- {} && ", shell_escape(&p.display().to_string())))
             .unwrap_or_default();
         let mode_cmd = match mode {
-            Some(m) => format!("chmod {:04o} -- {escaped_tmp}", m & 0o7777),
+            Some(m) => format!("chmod -- {:04o} {escaped_tmp}", m & 0o7777),
             None => format!(
-                "(if [ -e {escaped_path} ] && [ ! -L {escaped_path} ]; then _m=$(stat -c '%a' -- {escaped_path} 2>/dev/null); if [ -n \"$_m\" ]; then chmod \"$_m\" -- {escaped_tmp}; else chmod 0644 -- {escaped_tmp}; fi; else chmod 0644 -- {escaped_tmp}; fi)"
+                "(if [ -e {escaped_path} ] && [ ! -L {escaped_path} ]; then _m=$(stat -c '%a' -- {escaped_path} 2>/dev/null); if [ -n \"$_m\" ]; then chmod -- \"$_m\" {escaped_tmp}; else chmod -- 0644 {escaped_tmp}; fi; else chmod -- 0644 {escaped_tmp}; fi)"
             ),
         };
         format!(
@@ -1038,9 +1038,9 @@ impl SshTransport {
             .map(|p| format!("mkdir -p -- {} && ", shell_escape(&p.display().to_string())))
             .unwrap_or_default();
         let mode_cmd = match mode {
-            Some(m) => format!("chmod {:04o} -- {escaped_tmp}", m & 0o7777),
+            Some(m) => format!("chmod -- {:04o} {escaped_tmp}", m & 0o7777),
             None => format!(
-                "(if [ -e {escaped_path} ] && [ ! -L {escaped_path} ]; then _m=$(stat -c '%a' -- {escaped_path} 2>/dev/null); if [ -n \"$_m\" ]; then chmod \"$_m\" -- {escaped_tmp}; else chmod 0644 -- {escaped_tmp}; fi; else chmod 0644 -- {escaped_tmp}; fi)"
+                "(if [ -e {escaped_path} ] && [ ! -L {escaped_path} ]; then _m=$(stat -c '%a' -- {escaped_path} 2>/dev/null); if [ -n \"$_m\" ]; then chmod -- \"$_m\" {escaped_tmp}; else chmod -- 0644 {escaped_tmp}; fi; else chmod -- 0644 {escaped_tmp}; fi)"
             ),
         };
         format!(
@@ -1722,7 +1722,7 @@ impl Transport for MockSshTransport {
         become_user: Option<&str>,
     ) -> Result<(), AnsibleError> {
         let cmd = format!(
-            "chmod {:04o} -- {}",
+            "chmod -- {:04o} {}",
             mode & 0o7777,
             shell_escape(&remote_path.display().to_string())
         );

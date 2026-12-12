@@ -664,7 +664,7 @@ fn mod_file(
                             if !check_res.stdout.trim().is_empty() {
                                 out.changed = true;
                                 if !ctx.check_mode {
-                                    let chmod_cmd = format!("chmod -R {want} -- {esc_p}");
+                                    let chmod_cmd = format!("chmod -R -- {want} {esc_p}");
                                     let ch = transport.exec_command(
                                         &chmod_cmd,
                                         None,

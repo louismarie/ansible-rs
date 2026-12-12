@@ -1490,7 +1490,7 @@ fn ssh_transport_config_wrapping_and_mock_execution() {
     let cmds = mock.recorded();
     assert_eq!(cmds.len(), 1);
     assert!(cmds[0].contains("base64 -d"));
-    assert!(cmds[0].contains("chmod 0640"));
+    assert!(cmds[0].contains("chmod -- 0640 "));
 }
 
 #[test]
@@ -1694,10 +1694,10 @@ fn ssh_option_injection_and_adversarial_posix_quoting_safety() {
     let b64_cmd =
         SshTransport::build_base64_write_command(&hostile_file, payload.as_bytes(), Some(0o600));
     assert!(b64_cmd.contains("umask 077"));
-    assert!(b64_cmd.contains("chmod 0600 -- "));
+    assert!(b64_cmd.contains("chmod -- 0600 "));
     assert!(b64_cmd.contains("mv -f -- "));
     assert!(
-        b64_cmd.find("chmod 0600 -- ").expect("chmod") < b64_cmd.find("mv -f -- ").expect("mv"),
+        b64_cmd.find("chmod -- 0600 ").expect("chmod") < b64_cmd.find("mv -f -- ").expect("mv"),
         "chmod must happen BEFORE atomic mv to prevent TOCTOU secret leak"
     );
 
