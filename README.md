@@ -23,6 +23,18 @@ Both web hosts should match. The plan reports two host-task executions and makes
 
 [Example inputs](examples/) · [More commands and examples](REFERENCE.md)
 
+## Ansible vs ansible-rs on 1,000 hosts
+
+[![ansible-rs 4.23 ms compared with ansible-playbook 580.33 ms.](benchmarks/comparison.svg)](benchmarks/comparison.json)
+
+Both commands read the same inventory and [playbook](examples/site.yml). The Rust JSON plan and `ansible-playbook --list-hosts --list-tasks` returned the same 1,000 host names and task name. The output formats differ. Neither command executes the play.
+
+The median was **4.23 ms** for `ansible-rs` and **580.33 ms** for ansible-playbook [core 2.22.1]. Each command ran once to warm up, then ten times in alternating order on the same Linux runner (AMD EPYC 7763 64-Core Processor). These times include process startup. A long-running service can behave differently.
+
+[View the run](https://github.com/louismarie/ansible-rs/actions/runs/49001664175) · [Raw samples](benchmarks/comparison.json) · [Comparison script](scripts/compare.py)
+
+To repeat the comparison, install `ansible-core==2.22.1`, build the release binary and run `python3 scripts/compare.py`.
+
 ## Performance benchmark
 
 The planner reads an INI inventory, matches the `web` group and counts one task per host. This measures local planning only. It opens no SSH connections.

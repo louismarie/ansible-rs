@@ -1,0 +1,57 @@
+{
+  "source": "da3494c95853acb45e9380e2f4069a19492fc4d6",
+  "reference": "ansible-playbook [core 2.22.1]",
+  "args": {
+    "ansible-rs": [
+      "plan",
+      "-i",
+      "inventory.ini",
+      "site.yml",
+      "--json"
+    ],
+    "ansible-playbook": [
+      "-i",
+      "inventory.ini",
+      "site.yml",
+      "--list-hosts",
+      "--list-tasks"
+    ]
+  },
+  "verified": {
+    "matched_hosts": 1000,
+    "tasks": [
+      "Show the target"
+    ]
+  },
+  "warmups": 1,
+  "wall_ns": {
+    "ansible-rs": [
+      4494193,
+      4021479,
+      4384298,
+      4070671,
+      4429923,
+      4056465,
+      4429883,
+      3991343,
+      4638413,
+      4072495
+    ],
+    "ansible-playbook": [
+      586662237,
+      570251362,
+      590647400,
+      584200245,
+      587564195,
+      575258985,
+      568815848,
+      576453228,
+      594967695,
+      573801230
+    ]
+  },
+  "median_ms": {
+    "ansible-rs": 4.2283965,
+    "ansible-playbook": 580.3267365
+  }
+}
