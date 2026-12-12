@@ -622,6 +622,11 @@ impl MockHttpServer {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // BSD sockets inherit O_NONBLOCK from the listening socket.
+                        // Wait for the request instead of treating WouldBlock as EOF.
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let mut raw = Vec::new();
                         let mut buf = [0u8; 4096];
@@ -3837,8 +3842,17 @@ fn verify_sandbox_files(
         if exp.content.is_some() || !exp.contains.is_empty() {
             let text = fs::read_to_string(&path).unwrap_or_default();
             if let Some(exp_content) = &exp.content {
-                c.check(&text == exp_content, || {
-                    format!("file '{rel}': expected content {exp_content:?}, got {text:?}")
+                let expected = if exp_content.contains("${UNAME_S}") {
+                    let output = Command::new("uname").arg("-s").output()?;
+                    if !output.status.success() || output.stdout.is_empty() {
+                        return Err("could not determine the local kernel name".into());
+                    }
+                    exp_content.replace("${UNAME_S}", std::str::from_utf8(&output.stdout)?.trim())
+                } else {
+                    exp_content.clone()
+                };
+                c.check(text == expected, || {
+                    format!("file '{rel}': expected content {expected:?}, got {text:?}")
                 });
             }
             for sub in &exp.contains {

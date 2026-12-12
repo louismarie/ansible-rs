@@ -12,9 +12,7 @@
   "expected_files": {
     "etc/implicit_facts.txt": {
       "exists": true,
-      "contains": [
-        "os=Linux"
-      ]
+      "content": "os=${UNAME_S}\n"
     }
   },
   "verify_idempotent": true,

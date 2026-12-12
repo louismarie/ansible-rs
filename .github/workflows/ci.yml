@@ -28,3 +28,7 @@ jobs:
         run: cargo run --locked -p ansible_rs-parity -- verify --strict
       - name: Release build check
         run: cargo build --release --workspace
+      - name: Verify the README example
+        run: |
+          ./target/release/ansible-rs plan -i examples/inventory.ini examples/site.yml --json > target/demo.json
+          jq -e '.total_unique_hosts == 2 and .total_host_task_executions == 2' target/demo.json

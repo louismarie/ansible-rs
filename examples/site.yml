@@ -1,0 +1,7 @@
+- name: Preview the rollout
+  hosts: web
+  gather_facts: false
+  tasks:
+    - name: Show the target
+      ansible.builtin.debug:
+        msg: "Deploying to {{ inventory_hostname }}"
